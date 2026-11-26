@@ -35,7 +35,7 @@ import ia
 st.set_page_config(page_title="Ads Command Center", layout="wide")
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v149 · 2026-11-26"
+APP_VERSION = "v150 · 2026-11-26"
 
 # --------------------------------------------------------------------------- #
 #  Paleta editorial (tema "papel"). Estos colores se usan en los estilos inline
@@ -3288,6 +3288,10 @@ def _inject_responsive_css():
         button[kind="segmented_control"] p, button[kind="segmented_controlActive"] p{
             font-size:13px !important; }
         .stButton button{ min-height:44px; }
+        /* Menú lateral en celular: capa opaca por encima del contenido, con sombra */
+        [data-testid="stSidebar"]{ z-index:999 !important; background:var(--sbar) !important;
+            box-shadow:14px 0 40px rgba(0,0,0,.35); }
+        [data-testid="stSidebar"] > div, [data-testid="stSidebarContent"]{ background:var(--sbar) !important; }
         /* Dashboard | Gráficos en una sola línea */
         [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stLayoutWrapper"] [data-testid="stHorizontalBlock"],
         [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stHorizontalBlock"]{
@@ -3314,7 +3318,7 @@ def _inject_css():
     [data-testid="stHeader"]{ background:transparent !important; }
     [data-testid="stMainBlockContainer"], .block-container{ position:relative; z-index:1;
         padding-top:1.2rem !important; }
-    [data-testid="stSidebar"]{ position:relative; z-index:1; }
+    [data-testid="stSidebar"]{ z-index:2; }  /* sin tocar position: en celular Streamlit la pone fija como capa */
 
     /* Scrollbar delgado neutro */
     ::-webkit-scrollbar{ width:9px; height:9px; }
