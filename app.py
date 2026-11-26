@@ -35,7 +35,7 @@ import ia
 st.set_page_config(page_title="Ads Command Center", layout="wide")
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v152 · 2026-11-26"
+APP_VERSION = "v153 · 2026-11-26"
 
 # --------------------------------------------------------------------------- #
 #  Paleta editorial (tema "papel"). Estos colores se usan en los estilos inline
@@ -405,8 +405,6 @@ def sidebar_estado(pagina: str = "dashboard"):
 _PAGINAS = {
     "dashboard": ("Dashboard", ":material/dashboard:"),
     "graficos": ("Gráficos", ":material/insights:"),
-    "productos": ("Productos", ":material/category:"),
-    "ventas": ("Ventas (3 días)", ":material/receipt_long:"),
     "actividad": ("Bitácora", ":material/history:"),
     "configuracion": ("Configuración", ":material/settings:"),
 }
@@ -4263,6 +4261,16 @@ def pagina_graficos():
                                 default="14 días", key="graf_dias") or "14 días"
     ndias, preset = {"7 días": (7, "last_7d"), "14 días": (14, "last_14d"),
                      "30 días": (30, "last_30d")}[rlbl]
+    # Filtro por producto (columna 'producto' de las ventas). Afecta a las cifras de VENTAS;
+    # el gasto de Facebook no viene por producto, así que sigue siendo el total.
+    _prods = db.productos_distintos()
+    prods_sel = st.multiselect("Producto", _prods, key="graf_productos",
+                               placeholder=("Todos los productos" if _prods
+                                            else "Sin productos aún: llegan con las ventas"),
+                               disabled=not _prods) or None
+    if prods_sel:
+        st.caption("Ventas e ingresos filtrados por producto. El gasto de Facebook es el total "
+                   "de todas las campañas (Facebook no lo separa por producto).")
     medianoche = ahora.replace(hour=0, minute=0, second=0, microsecond=0)
     manana = medianoche + timedelta(days=1)
     desde = medianoche - timedelta(days=ndias - 1)   # ndias calendario, incluye hoy
@@ -4284,10 +4292,10 @@ def pagina_graficos():
                             help="Elige cualquier día anterior para compararlo con hoy, hora por hora.")
     horas = [f"{h:02d}" for h in range(24)]
     xh = [f"{h}:00" for h in horas]
-    vh = db.ventas_por_hora(medianoche, manana)                       # hoy
+    vh = db.ventas_por_hora(medianoche, manana, prods_sel)            # hoy
     y_hoy = [vh.get(h, {}).get("num", 0) for h in horas]
     cmp_ini = datetime.combine(cmp_dia, datetime.min.time())
-    vh_cmp = db.ventas_por_hora(cmp_ini, cmp_ini + timedelta(days=1))  # día elegido
+    vh_cmp = db.ventas_por_hora(cmp_ini, cmp_ini + timedelta(days=1), prods_sel)  # día elegido
     y_cmp = [vh_cmp.get(h, {}).get("num", 0) for h in horas]
     f1 = go.Figure()
     f1.add_trace(go.Bar(x=xh, y=y_hoy, name="Hoy", marker_color=C_GREEN,
@@ -4335,7 +4343,7 @@ def pagina_graficos():
         for d, sp in serie.items():
             if d in gasto_dia:
                 gasto_dia[d] += (sp or 0.0) * r
-    vdt = db.ventas_diarias_totales(desde, manana)   # {dia: {num, ingreso_nat, por_moneda}}
+    vdt = db.ventas_diarias_totales(desde, manana, prods_sel)   # {dia: {num, ingreso_nat, por_moneda}}
     # Cada venta se convierte con SU moneda (país); '?' usa el respaldo mv.
     ing_dia = {d: sum(val * _rc(mv if mon == "?" else mon)
                       for mon, val in (vdt.get(d, {}).get("por_moneda") or {}).items())
