@@ -31,12 +31,11 @@ import supabase_source as supa
 import gsheets as gs
 import fx
 import ia
-import capi
 
 st.set_page_config(page_title="Ads Command Center", layout="wide")
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v147 · 2026-11-26"
+APP_VERSION = "v148 · 2026-11-26"
 
 # --------------------------------------------------------------------------- #
 #  Paleta editorial (tema "papel"). Estos colores se usan en los estilos inline
@@ -3411,11 +3410,34 @@ def _inject_css():
         background:#18181B !important;
     }
 
-    /* Tabs (Configuración) */
-    .stTabs [data-baseweb="tab-list"]{ gap:6px; border-bottom:1px solid var(--card-brd); }
-    .stTabs [data-baseweb="tab"]{ border-radius:10px 10px 0 0; color:var(--sub); }
-    .stTabs [aria-selected="true"]{ color:var(--txt) !important; }
-    .stTabs [data-baseweb="tab-highlight"]{ background:var(--signal) !important; height:3px; }
+    /* Tabs (Configuración): dos niveles.
+       Nivel 1 (grupos) = segmentos dentro de una banda; nivel 2 (dentro de un grupo) =
+       texto con subrayado. Así se ve a simple vista qué pestañas son "hermanas". */
+    .stTabs [data-baseweb="tab-list"]{ gap:6px; flex-wrap:wrap; padding:5px;
+        background:var(--surf2); border:1px solid var(--card-brd); border-radius:14px; }
+    .stTabs [data-baseweb="tab"]{ border-radius:10px; color:var(--sub); padding:9px 16px;
+        margin:0 !important; background:transparent; }
+    .stTabs [data-baseweb="tab"] p{ font-size:14px !important; font-weight:500; }
+    .stTabs [data-baseweb="tab"]:hover{ color:var(--txt); background:rgba(128,128,128,.10); }
+    .stTabs [aria-selected="true"]{ color:var(--txt) !important; background:var(--card) !important;
+        box-shadow:0 0 0 1px var(--brd2), 0 1px 2px rgba(0,0,0,.18); }
+    .stTabs [aria-selected="true"] p{ font-weight:600 !important; }
+    .stTabs [data-baseweb="tab-highlight"], .stTabs [data-baseweb="tab-border"]{ display:none !important; }
+    .stTabs [data-baseweb="tab-panel"]{ padding-top:18px; }
+    /* Nivel 2 */
+    .stTabs .stTabs [data-baseweb="tab-list"]{ gap:22px; padding:0; background:transparent;
+        border:none; border-bottom:1px solid var(--card-brd); border-radius:0; }
+    .stTabs .stTabs [data-baseweb="tab"]{ padding:10px 2px 12px; border-radius:0; background:transparent !important;
+        box-shadow:none !important; position:relative; }
+    .stTabs .stTabs [data-baseweb="tab"] p{ font-size:14px !important; }
+    .stTabs .stTabs [data-baseweb="tab"]:hover{ background:transparent; }
+    .stTabs .stTabs [aria-selected="true"]::after{ content:""; position:absolute; left:0; right:0; bottom:-1px;
+        height:2px; background:var(--txt); }
+    .stTabs .stTabs [data-baseweb="tab-panel"]{ padding-top:16px; }
+    @media (max-width:768px){
+        .stTabs [data-baseweb="tab"]{ padding:8px 12px; }
+        .stTabs .stTabs [data-baseweb="tab-list"]{ gap:16px; }
+    }
 
     [data-testid="stAlert"]{ border-radius:14px; }
     [data-testid="stMetricValue"]{ font-family:'Archivo',sans-serif; color:var(--txt); }
@@ -4032,7 +4054,7 @@ def pagina_tutoriales():
     st.markdown(
         "Para no tener una gu\u00eda en cada lado, el paso a paso de **Reporte de anuncios** "
         "\u2014conectar Facebook (token de Usuario del Sistema), un 2\u00ba Business, Supabase, "
-        "la atribuci\u00f3n con CAPI (`ctwa_clid`) y la facturaci\u00f3n por pa\u00eds\u2014 vive ahora en el "
+        "y la facturaci\u00f3n por pa\u00eds\u2014 vive ahora en el "
         "**Tutorial de Datibot**, en la secci\u00f3n **\u00abReporte de anuncios\u00bb**."
     )
     st.link_button(
@@ -4042,113 +4064,12 @@ def pagina_tutoriales():
     st.caption("Se abre en una pesta\u00f1a nueva, con tu misma sesi\u00f3n.")
 
 
-def _panel_capi():
-    st.subheader("Pixel / Conversions API (CAPI)")
-    st.caption("Envía las **COMPRAS** a tu Pixel/Conjunto de datos para que Facebook las "
-               "registre (Click-to-WhatsApp ocurre fuera de la web y el pixel no las ve solo). "
-               "Se mandan servidor→servidor con `ctwa_clid` + teléfono/email **hasheados**, "
-               "y se deduplican por el id de cada venta.")
-    pix = db.get_config(capi.K_PIXEL, "") or ""
-    tok = db.get_config(capi.K_TOKEN, "") or ""
-    if capi.configurado():
-        st.success(f"✅ Configurado · Pixel …{pix[-6:]} · token …{tok[-4:]}")
-    else:
-        st.info("Aún no configurado. Pega tu **Pixel/Dataset ID** y el **token CAPI** abajo.")
-
-    with st.form("form_capi"):
-        n_pix = st.text_input("Pixel / Dataset ID", value=pix,
-                              help="Events Manager → tu conjunto de datos → Configuración → Id.")
-        n_tok = st.text_input("Token de acceso CAPI", value="", type="password",
-                              placeholder="(déjalo vacío para NO cambiar el guardado)",
-                              help="Events Manager → Configuración → Conversions API → "
-                                   "Generar token de acceso.")
-        n_test = st.text_input("Código de evento de prueba (opcional)",
-                               value=db.get_config(capi.K_TEST, "") or "",
-                               help="Events Manager → Eventos de prueba. Para ver eventos en "
-                                    "vivo sin tocar los reales.")
-        st.markdown("**Columnas de tu tabla `compradores` para el match** (nombre EXACTO en Supabase):")
-        c1, c2 = st.columns(2)
-        n_ctwa = c1.text_input("Columna ctwa_clid", value=db.get_config(capi.K_COL_CTWA, "") or "",
-                               help="El id del clic de WhatsApp (lo mejor para atribuir CTWA).")
-        n_fbc = c2.text_input("Columna fbc (opcional)", value=db.get_config(capi.K_COL_FBC, "") or "")
-        n_phone = c1.text_input("Columna teléfono", value=db.get_config(capi.K_COL_PHONE, "") or "")
-        n_email = c2.text_input("Columna email", value=db.get_config(capi.K_COL_EMAIL, "") or "")
-        guardado = st.form_submit_button("Guardar configuración CAPI", type="primary")
-    if guardado:
-        db.set_config(capi.K_PIXEL, n_pix.strip())
-        if n_tok.strip():
-            db.set_config(capi.K_TOKEN, n_tok.strip())
-        db.set_config(capi.K_TEST, n_test.strip())
-        db.set_config(capi.K_COL_CTWA, n_ctwa.strip())
-        db.set_config(capi.K_COL_FBC, n_fbc.strip())
-        db.set_config(capi.K_COL_PHONE, n_phone.strip())
-        db.set_config(capi.K_COL_EMAIL, n_email.strip())
-        st.success("Guardado.")
-        st.rerun()
-
-    if st.button("Ver columnas de mi tabla de compradores"):
-        r = supa.probar_conexion()
-        if r.get("ok"):
-            if r["columnas"]:
-                st.caption("Columnas detectadas: " + ", ".join(f"`{c}`" for c in r["columnas"]))
-            if r.get("vacia"):
-                st.warning("La tabla devolvió 0 filas (probable RLS: usa la key `service_role`, "
-                           "o revisa el nombre de la tabla).")
-        else:
-            st.error(r.get("error"))
-
-    st.divider()
-    st.markdown("**Probar y enviar**")
-    cc1, cc2 = st.columns(2)
-    if cc1.button("🧪 Enviar evento de PRUEBA", use_container_width=True):
-        tc = db.get_config(capi.K_TEST, "") or ""
-        if not tc:
-            st.warning("Primero pon el **Código de evento de prueba** arriba "
-                       "(Events Manager → Eventos de prueba) y guarda.")
-        else:
-            r = capi.enviar_evento_prueba(tc)
-            if r.get("ok"):
-                st.success(f"Enviado. Facebook recibió **{r['recibidos']}** evento(s). "
-                           "Míralo en **Events Manager → Eventos de prueba**.")
-                with st.expander("Respuesta de Facebook"):
-                    st.json(r.get("respuesta"))
-            else:
-                st.error(r.get("error"))
-    if cc2.button("📤 Enviar compras pendientes", type="primary", use_container_width=True):
-        with st.spinner("Enviando compras a la Conversions API..."):
-            r = capi.enviar_compras()
-        if r.get("ok"):
-            st.success(f"Enviadas **{r.get('enviados', 0)}** · Facebook recibió "
-                       f"**{r.get('recibidos', 0)}**.")
-            extra = []
-            if r.get("viejas"):
-                extra.append(f"{r['viejas']} muy viejas (>7 días; Meta no las acepta)")
-            if r.get("sin_match"):
-                extra.append(f"{r['sin_match']} sin datos de match")
-            if extra:
-                st.caption("No enviadas: " + " · ".join(extra))
-            if r.get("nota"):
-                st.info(r["nota"])
-            with st.expander("Respuesta de Facebook"):
-                st.json(r.get("respuesta"))
-        else:
-            st.error(r.get("error"))
-    st.caption("Flujo recomendado: **1)** guarda Pixel + token + columnas · **2)** manda un "
-               "**evento de PRUEBA** con el código de Events Manager y verifícalo en vivo · "
-               "**3)** cuando llegue bien, **Enviar compras pendientes** (reales).")
-    st.markdown("**👀 ¿Se registran otros eventos?** Míralo en "
-                "**Events Manager → tu conjunto de datos → Descripción general**: ahí ves TODOS "
-                "los eventos que llegan (Purchase, Lead, etc.), su origen (pixel/CAPI) y la "
-                "calidad de coincidencia. Aquí abajo, la 'Respuesta de Facebook' te dice cuántos "
-                "recibió de este envío.")
-
-
 def pagina_configuracion():
     st.title("Configuración")
     st.caption("Organizada por tipo: de dónde entran tus ventas, cómo conectas tus Business "
                "de Facebook, y cómo conectas la IA. Cada grupo tiene sus propias pestañas.")
     grupos = st.tabs(["📥 Fuentes de ventas", "🔗 Conectar Business",
-                      "📡 Pixel / CAPI", "🤖 Inteligencia Artificial", "🛠️ Herramientas"])
+                      "🤖 Inteligencia Artificial", "🛠️ Herramientas"])
 
     # --- Grupo 1: de dónde entran las ventas ---
     with grupos[0]:
@@ -4175,18 +4096,14 @@ def pagina_configuracion():
         with t[1]:
             _panel_cuentas()
 
-    # --- Grupo 3: Pixel / Conversions API ---
+    # --- Grupo 3: IA ---
     with grupos[2]:
-        _panel_capi()
-
-    # --- Grupo 4: IA ---
-    with grupos[3]:
         st.caption("Conecta el asistente de IA (OpenAI o Anthropic) que responde preguntas "
                    "sobre tus anuncios.")
         _panel_ia()
 
-    # --- Grupo 5: herramientas / diagnóstico ---
-    with grupos[4]:
+    # --- Grupo 4: herramientas / diagnóstico ---
+    with grupos[3]:
         t = st.tabs(["Auditoría de ventas", "Limpieza de ventas", "Diagnóstico API"])
         with t[0]:
             _panel_auditoria_ventas()
