@@ -53,6 +53,10 @@ APP_PASSWORD = os.getenv("APP_PASSWORD", "").strip()
 # La URL del proyecto y la API key van como env vars (secretas). La tabla y el
 # mapeo de columnas se configuran dentro de la app (Configuración → Supabase).
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+# Se acepta también la URL copiada con la ruta de la API (…supabase.co/rest/v1): la app
+# añade /rest/v1 por su cuenta, así que se recorta para no pedir /rest/v1/rest/v1 (404).
+if SUPABASE_URL.endswith("/rest/v1"):
+    SUPABASE_URL = SUPABASE_URL[: -len("/rest/v1")]
 SUPABASE_KEY = os.getenv("SUPABASE_KEY", "").strip()
 
 
