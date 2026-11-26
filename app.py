@@ -36,7 +36,7 @@ import capi
 st.set_page_config(page_title="Ads Command Center", layout="wide")
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v144 · 2026-09-20"
+APP_VERSION = "v145 · 2026-11-26"
 
 # --------------------------------------------------------------------------- #
 #  Paleta editorial (tema "papel"). Estos colores se usan en los estilos inline
@@ -406,6 +406,7 @@ _PAGINAS = {
     "productos": ("Productos", ":material/category:"),
     "ventas": ("Ventas (3 días)", ":material/receipt_long:"),
     "actividad": ("Bitácora", ":material/history:"),
+    "configuracion": ("Configuración", ":material/settings:"),
 }
 
 
@@ -2924,71 +2925,119 @@ def _gate_password():
 # --------------------------------------------------------------------------- #
 #  Sección — Conexiones (multi-Business / tokens)
 # --------------------------------------------------------------------------- #
+def _limpiar_cache_insights():
+    try:
+        _insights_cache.clear()
+    except Exception:
+        pass
+
+
+def _guardar_conexion_probada(alias: str, token: str, app_id: str, app_secret: str,
+                              conexion_id: "int | None" = None) -> bool:
+    """Prueba token + App ID + App Secret contra Facebook y, si funcionan, guarda.
+    Devuelve True si guardó. Así nunca queda guardada una conexión rota (p. ej. un
+    token de un Business con el App Secret de otra app → 'Invalid appsecret_proof')."""
+    r = fb.probar_conexion(token, app_id, app_secret)
+    if not r["ok"]:
+        st.error(f"Facebook rechazó los datos: {r['error']}\n\n"
+                 "Revisa que el **token**, el **App ID** y el **App Secret** sean de la "
+                 "**misma app** y del **mismo Business**.")
+        return False
+    if conexion_id is None:
+        conexion_id = db.agregar_conexion(alias, token, app_id, app_secret)
+    else:
+        db.actualizar_conexion(conexion_id, alias=alias, token=token, app_id=app_id,
+                               app_secret=app_secret, ultimo_error=None)
+    _limpiar_cache_insights()
+    nombres = ", ".join(x["name"] for x in r["cuentas"][:12])
+    st.success(f"Business **{alias}** guardado (#{conexion_id}) · "
+               f"{len(r['cuentas'])} cuenta(s): {nombres}. Pulsa **Recargar anuncios de "
+               "Facebook** (barra lateral) para traer sus anuncios.")
+    return True
+
+
 def seccion_conexiones():
-    st.header("Conexiones (Business / tokens)")
-    st.caption("Agrega un token de **Usuario del Sistema** por cada Business. La app "
-               "descubre sus cuentas automáticamente. Los tokens se guardan solo en "
-               "este servidor (volumen /data), nunca en el repositorio.")
+    st.header("Business conectados")
+    st.caption("Un registro por cada **Business Manager**, con la **app de Meta que creaste "
+               "para ese Business**: su **token** de Usuario del Sistema, su **App ID** y su "
+               "**App Secret**. Los tres deben ser de la misma app. Se guardan solo en este "
+               "servidor (volumen /data), nunca en el repositorio.")
 
     cons = db.obtener_conexiones()
-    if cons:
-        for c in cons:
-            with st.container(border=True):
-                col = st.columns([4, 2, 2, 2])
-                tok = c.get("token") or ""
-                col[0].markdown(f"**{c.get('alias') or 'Conexión'}**  ·  id {c['id']}")
-                col[0].caption(f"token …{tok[-6:]}" + ("  ·  app propia" if c.get("app_id") else ""))
-                if c.get("ultimo_error"):
-                    col[0].caption(f"{c['ultimo_error']}")
-                col[1].write("activa" if c["activo"] else "inactiva")
-                if col[2].button("Probar", key=f"probar_{c['id']}"):
-                    r = fb.probar_conexion(tok, c.get("app_id"), c.get("app_secret"))
-                    if r["ok"]:
-                        nombres = ", ".join(x["name"] for x in r["cuentas"][:12])
-                        st.success(f"OK · {len(r['cuentas'])} cuenta(s): {nombres}")
-                    else:
-                        st.error(r["error"])
-                if col[3].button("Eliminar", key=f"del_{c['id']}"):
+    if not cons:
+        st.info("Aún no hay ningún Business conectado. Agrega el primero abajo.")
+    for c in cons:
+        with st.container(border=True):
+            col = st.columns([5, 2, 2, 2])
+            tok = c.get("token") or ""
+            col[0].markdown(f"**{_html.escape(c.get('alias') or 'Business')}**  ·  #{c['id']}")
+            col[0].caption(f"App ID {c.get('app_id') or '— (sin App ID)'}  ·  token …{tok[-6:]}")
+            if c.get("ultimo_error"):
+                col[0].caption(f"⚠️ {c['ultimo_error']}")
+            activa = bool(c["activo"])
+            if col[1].button("Desactivar" if activa else "Activar", key=f"act_{c['id']}"):
+                db.actualizar_conexion(c["id"], activo=0 if activa else 1)
+                _limpiar_cache_insights()
+                st.rerun()
+            if col[2].button("Probar", key=f"probar_{c['id']}"):
+                r = fb.probar_conexion(tok, c.get("app_id"), c.get("app_secret"))
+                if r["ok"]:
+                    nombres = ", ".join(x["name"] for x in r["cuentas"][:12])
+                    st.success(f"OK · {len(r['cuentas'])} cuenta(s): {nombres}")
+                else:
+                    st.error(r["error"])
+            if col[3].button("Eliminar", key=f"del_{c['id']}"):
+                st.session_state[f"_confirm_del_{c['id']}"] = True
+            if st.session_state.get(f"_confirm_del_{c['id']}"):
+                st.warning(f"¿Eliminar **{c.get('alias') or 'Business'}**? Sus anuncios dejarán "
+                           "de actualizarse.")
+                k1, k2 = st.columns(2)
+                if k1.button("Sí, eliminar", key=f"del_ok_{c['id']}", type="primary"):
                     db.eliminar_conexion(c["id"])
+                    st.session_state.pop(f"_confirm_del_{c['id']}", None)
+                    _limpiar_cache_insights()
                     st.rerun()
-    else:
-        st.info("Aún no hay conexiones guardadas. Si definiste credenciales en el .env, "
-                "se usa esa única cuenta por defecto.")
+                if k2.button("Cancelar", key=f"del_no_{c['id']}"):
+                    st.session_state.pop(f"_confirm_del_{c['id']}", None)
+                    st.rerun()
+            with st.expander("Editar (cambiar token, App ID o App Secret)"):
+                with st.form(f"form_edit_{c['id']}"):
+                    e_alias = st.text_input("Nombre del Business", value=c.get("alias") or "")
+                    e_app_id = st.text_input("App ID", value=c.get("app_id") or "")
+                    e_secret = st.text_input("App Secret", type="password",
+                                             placeholder="(déjalo vacío para conservar el actual)")
+                    e_token = st.text_area("Token", height=80,
+                                           placeholder="(déjalo vacío para conservar el actual)")
+                    if st.form_submit_button("Probar y guardar cambios", type="primary"):
+                        n_token = e_token.strip() or tok
+                        n_secret = e_secret.strip() or (c.get("app_secret") or "")
+                        if not (e_app_id.strip() and n_secret and n_token):
+                            st.error("Faltan datos: App ID, App Secret y token son obligatorios.")
+                        elif _guardar_conexion_probada(e_alias.strip() or "Business", n_token,
+                                                       e_app_id.strip(), n_secret, c["id"]):
+                            time.sleep(1.0)
+                            st.rerun()
 
-    st.subheader("Agregar conexión")
-    with st.form("form_conexion"):
-        alias = st.text_input("Alias (ej. BM Tienda MX)")
-        token = st.text_area("Token de Usuario del Sistema", height=90,
-                             help="Business Settings → Usuarios del sistema → Generar token")
-        with st.expander("App propia (opcional, solo si no usas la app central del .env)"):
-            app_id = st.text_input("APP_ID (opcional)")
-            app_secret = st.text_input("APP_SECRET (opcional)", type="password")
-        cc1, cc2 = st.columns(2)
-        probar = cc1.form_submit_button("Probar y descubrir cuentas")
-        guardar = cc2.form_submit_button("Guardar conexión", type="primary")
+    st.subheader("➕ Conectar un Business")
+    with st.form("form_conexion", clear_on_submit=False):
+        alias = st.text_input("Nombre del Business *", placeholder="ej. BM Amigurumis")
+        app_id = st.text_input("App ID *", help="developers.facebook.com → tu app → "
+                               "Configuración → Básica → Identificador de la app")
+        app_secret = st.text_input("App Secret *", type="password",
+                                   help="Misma pantalla → Clave secreta de la app → Mostrar")
+        token = st.text_area("Token de Usuario del Sistema *", height=90,
+                             help="business.facebook.com → Configuración del negocio → Usuarios "
+                                  "del sistema → Generar token (elige ESTA app; permisos "
+                                  "ads_management, ads_read, business_management)")
+        guardar = st.form_submit_button("Probar y guardar", type="primary")
 
-    if probar:
-        if not token.strip():
-            st.error("Pega primero el token.")
-        else:
-            r = fb.probar_conexion(token.strip(), app_id or None, app_secret or None)
-            if r["ok"]:
-                st.success(f"{len(r['cuentas'])} cuenta(s) encontradas:")
-                st.dataframe(pd.DataFrame(r["cuentas"]), use_container_width=True, hide_index=True)
-            else:
-                st.error(f"{r['error']}")
     if guardar:
-        if not token.strip():
-            st.error("Pega el token.")
-        else:
-            cid = db.agregar_conexion(alias or "Business", token.strip(),
-                                      app_id or None, app_secret or None)
-            try:
-                _insights_cache.clear()
-            except Exception:
-                pass
-            st.success(f"Conexión #{cid} guardada. Pulsa **Recargar anuncios de "
-                       "Facebook** (barra lateral) para cargar sus cuentas.")
+        faltan = [n for n, v in (("Nombre", alias), ("App ID", app_id),
+                                 ("App Secret", app_secret), ("Token", token)) if not v.strip()]
+        if faltan:
+            st.error("Faltan: " + ", ".join(faltan))
+        elif _guardar_conexion_probada(alias.strip(), token.strip(), app_id.strip(),
+                                       app_secret.strip()):
             time.sleep(1.0)
             st.rerun()
 
