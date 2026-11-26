@@ -1,4 +1,67 @@
-# Guía: ventas de Scalechat → n8n → Supabase → Ads Command Center
+# Guía: ventas de Scalechat → Supabase → Ads Command Center
+
+> **Actualizado el 26/11/2026: ya no hace falta n8n.** Scalechat llama directamente a una
+> función de Supabase (`registrar-venta`) desde el nodo **API externa** de un flujo. La
+> función limpia los datos y guarda la venta en la tabla `ventas`. El resto de este
+> documento (secciones 3 en adelante, con n8n) queda solo como alternativa.
+
+## Camino recomendado (sin n8n)
+
+```
+Anuncio clic a WhatsApp (API oficial) → Scalechat guarda Ad ID
+→ la IA valida la captura de pago → disparador de IA lanza el flujo "Venta confirmada"
+→ nodo API externa (POST) → https://kuomsnjrvymjngvxwouj.supabase.co/functions/v1/registrar-venta?token=TU_TOKEN
+→ tabla public.ventas → vista ventas_confirmadas → la app la lee cada pocos minutos
+```
+
+### Paso 1 · Crear el token (una vez)
+Supabase → proyecto *Ventas por WhatsApp* → **Edge Functions → Secrets** (o *Project Settings →
+Edge Functions*) → **Add new secret**: nombre `VENTAS_TOKEN`, valor un texto largo inventado
+(por ejemplo, generado con `openssl rand -hex 24`). Sin ese secreto la función rechaza todo.
+
+### Paso 2 · Nodo API externa en Scalechat
+En el flujo que corre cuando la IA aprueba el pago:
+- Método **POST** · URL `https://kuomsnjrvymjngvxwouj.supabase.co/functions/v1/registrar-venta?token=TU_TOKEN`
+- Cuerpo JSON (los nombres son flexibles; la función entiende sinónimos):
+
+```json
+{
+  "nombre_cliente": "{{nombre}}",
+  "celular": "{{telefono}}",
+  "producto": "{{producto-interes}}",
+  "valor": "{{valor}}",
+  "fecha_compra": "{{fecha_de_compra}}",
+  "medio_pago": "{{banco}}",
+  "numero_vendedor": "NÚMERO DE WHATSAPP API QUE VENDE",
+  "pais": "{{country}}",
+  "ad_id": "{{ad_id}}",
+  "contact_id": "{{contact_id}}",
+  "comprobante_url": "{{comprobante}}",
+  "validado_por": "ia"
+}
+```
+
+Lo que hace la función: valor `$89.900` → 89900; celular solo dígitos; si falta país lo
+deduce del prefijo (+57 CO, +52 MX, +51 PE, +56 CL, +593 EC…) y la moneda del país; fecha
+`26/11/2026` o ISO; `ad_id` solo dígitos; `venta_ref` = contacto + producto + día (un webhook
+repetido no duplica). Guarda el JSON crudo en la columna `payload` para revisar el formato.
+Respuestas: `200 {"ok":true,…}` · `401` token inválido · `400` sin valor legible (lista los
+campos que llegaron).
+
+### Paso 3 · Probar
+```bash
+curl -X POST "https://kuomsnjrvymjngvxwouj.supabase.co/functions/v1/registrar-venta?token=TU_TOKEN" -H "Content-Type: application/json" -d '{"nombre_cliente":"Prueba","celular":"+57 300 123 4567","producto":"Amigurumis","valor":"$92.000","ad_id":"120212345678901234","contact_id":"prueba-1"}'
+```
+Debe responder `"ok":true` con `valor: 92000, moneda: COP, pais: CO`. Luego borra la prueba en
+Supabase (Table Editor → ventas) y, en la app, Configuración → Supabase → Sincronizar ahora.
+
+### Paso 4 · La app (ya configurado)
+Configuración → Fuentes de ventas → Supabase ya apunta a `ventas_confirmadas` con
+`ad_id`, `valor`, `fecha_compra`, `producto`, `venta_ref` (dedup), `pais` y `moneda`.
+
+---
+
+# Anexo: versión con n8n (alternativa)
 
 Objetivo: que cada venta cerrada por WhatsApp (embudo en Scalechat) quede escrita en
 Supabase y que esta app la lea, la cruce con el anuncio de Facebook que la originó y la
