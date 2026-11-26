@@ -36,7 +36,7 @@ import capi
 st.set_page_config(page_title="Ads Command Center", layout="wide")
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v146 · 2026-11-26"
+APP_VERSION = "v147 · 2026-11-26"
 
 # --------------------------------------------------------------------------- #
 #  Paleta editorial (tema "papel"). Estos colores se usan en los estilos inline
@@ -78,8 +78,11 @@ _WAVES_SVG = (
     "</g></svg>"
 )
 _WAVES_URI = "data:image/svg+xml," + _urlparse.quote(_WAVES_SVG)
-C_WARN = "#F59E0B"      # ámbar/naranja legible sobre papel
-C_BAD = "#E11D48"       # rojo legible sobre papel
+# Colores semánticos (verde/rojo/ámbar/azul/púrpura/cian). Los fija _inject_theme_vars()
+# según el tema: en oscuro se usan tintes más claros para que contrasten (>= 4.5:1).
+C_GREEN, C_RED, C_AMBER, C_BLUE, C_PURPLE, C_CYAN = "#1F8A4C", "#E11D48", "#B45309", "#1D4ED8", "#6D28D9", "#0E7490"
+SUB_HEX = "#71717A"
+C_WARN, C_BAD = C_AMBER, C_RED   # alias históricos
 
 
 # --------------------------------------------------------------------------- #
@@ -137,9 +140,9 @@ def _norm_txt(s) -> str:
 
 def _roas_color(r):
     if r is None:
-        return "#9a968c"
+        return SUB_HEX
     if r >= 2:
-        return "#1F8A4C"      # bueno → verde normal
+        return C_GREEN      # bueno → verde normal
     if r >= 1:
         return C_WARN         # medio → ámbar
     return C_BAD              # malo → crimson
@@ -149,7 +152,7 @@ def _roas_pill(r):
     """Badge tipo pill para el ROAS sobre papel: verde / ámbar / rojo (tinta legible)."""
     r = r or 0.0
     if r > 2:
-        bg, c = "rgba(31,138,76,.15)", "#1F8A4C"     # bueno → verde normal
+        bg, c = "rgba(31,138,76,.15)", C_GREEN     # bueno → verde normal
     elif r >= 1:
         bg, c = "rgba(245,158,11,.16)", C_WARN
     else:
@@ -180,9 +183,9 @@ def _spark_svg(serie, color="#22c55e", w=78, h=26):
 def _salud_color_vivo(r):
     """Color de las barras del mini-gráfico según salud."""
     if r is None:
-        return "#9a968c"
+        return SUB_HEX
     if r >= 2:
-        return "#1F8A4C"      # bueno → verde normal
+        return C_GREEN      # bueno → verde normal
     if r >= 1:
         return C_WARN         # ámbar
     return C_BAD              # rojo
@@ -1462,20 +1465,20 @@ def _render_totales(filas, sin_adid=None):
     # Paleta uniforme: tinta para números de venta, cobalto para inversión (Gasto),
     # semáforo (ámbar/crimson) solo para señalar. Sin neón como texto, sin efectos.
     tarjetas = [
-        ("Gasto total", _usd(gasto), "#1D4ED8"),          # cobalto = inversión
-        ("Ventas", f"{num:,}".replace(",", "."), "#6D28D9"),  # púrpura
-        ("Ingresos", _usd(ingresos), "#1F8A4C"),          # verde
+        ("Gasto total", _usd(gasto), C_BLUE),          # cobalto = inversión
+        ("Ventas", f"{num:,}".replace(",", "."), C_PURPLE),  # púrpura
+        ("Ingresos", _usd(ingresos), C_GREEN),          # verde
         ("ROAS", f"{roas:.2f}x", _roas_color(roas)),      # semáforo (verde bueno)
-        ("Costo/venta", _usd(costo_venta), "#F59E0B"),    # ámbar
-        ("Costo/conv", _usd(costo_conv), "#06B6D4"),      # cian
+        ("Costo/venta", _usd(costo_venta), C_AMBER),    # ámbar
+        ("Costo/conv", _usd(costo_conv), C_CYAN),      # cian
         ("Ganancia", ("+" if ganancia >= 0 else "") + _usd(ganancia),
-         "#1F8A4C" if ganancia >= 0 else "#E11D48"),      # verde / crimson
+         C_GREEN if ganancia >= 0 else C_RED),      # verde / crimson
     ]
     # Tasa de conversión: % de conversaciones que terminan en compra (ventas/conv * 100).
     # Va como línea pequeña bajo la tarjeta de Ganancia (UTIL.).
     conv_pct = (num / conv * 100.0) if conv > 0 else 0.0
     extras = {
-        "Ganancia": (f'<div class="tnat" style="color:#6D28D9" '
+        "Ganancia": (f'<div class="tnat" style="color:var(--c-purple)" '
                      f'title="Conversaciones que terminan en compra (ventas ÷ conversaciones)">'
                      f'Conv→compra {conv_pct:.1f}%</div>'),
     }
@@ -1840,9 +1843,9 @@ def _render_lista_nativa(filas, nivel):
         # ¿Este anuncio está EN VIGILANCIA? (cualquiera de sus ad_ids marcado).
         es_vig = any(str(a) in vigilados for a in f.get("ad_ids", []))
         # Subrayado de atención + ojo cuando está vigilado.
-        vig_style = ("text-decoration:underline;text-decoration-color:#6D28D9;"
+        vig_style = ("text-decoration:underline;text-decoration-color:var(--c-purple);"
                      "text-decoration-thickness:2px;text-underline-offset:3px;") if es_vig else ""
-        ojo_html = ('<span title="En vigilancia" style="color:#6D28D9;margin-right:5px;'
+        ojo_html = ('<span title="En vigilancia" style="color:var(--c-purple);margin-right:5px;'
                     'font-size:14px;vertical-align:middle">👁️</span>') if es_vig else ""
         # Punto de estado JUNTO al nombre (verde activo / rojo apagado / ámbar mixto).
         dot_html = (f'<span title="{est_txt}" style="color:{est_col};font-size:12px;'
@@ -1903,7 +1906,7 @@ def _render_lista_nativa(filas, nivel):
             costov,
             _money_html(f["ingresos"], "m-mint",
                         sub=(_sub_local(f["ingresos"]) if f.get("ingresos_cop") else None)),
-            f'<div class="big" style="color:{"#1F8A4C" if g>=0 else "#E11D48"};font-weight:700">'
+            f'<div class="big" style="color:{C_GREEN if g>=0 else C_RED};font-weight:700">'
             f'{"+" if g>=0 else ""}{_usd(g)}</div>',
             _roas_pill(f["roas"] or 0.0)
             + (f'<div class="sub" style="font-size:11px;margin-top:3px" '
@@ -2029,7 +2032,7 @@ def _dialog_info():
     fig = go.Figure()
     fig.add_trace(go.Bar(x=etiquetas, y=gastos, name="Gasto (USD)", marker_color=TXT_HEX))
     fig.add_trace(go.Scatter(x=etiquetas, y=ingresos, name="Ingresos (USD)", mode="lines+markers",
-                             line=dict(color="#1F8A4C", width=3)))
+                             line=dict(color=C_GREEN, width=3)))
     fig.update_layout(height=280, margin=dict(t=10, b=10, l=10, r=10),
                       legend=dict(orientation="h", y=1.15),
                       paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
@@ -2212,12 +2215,12 @@ table.ads td { padding:11px 12px; border-bottom:1px solid var(--card-brd); verti
 table.ads tbody tr:hover td { background:rgba(128,128,128,.08); }
 .big { font-size:17px; font-weight:600; color:var(--txt); line-height:1.15; }
 .sub { font-size:13.5px; color:var(--sub); }
-.m-mint{ color:#1F8A4C; } .m-lav{ color:var(--txt); } .m-peri{ color:var(--txt); }
+.m-mint{ color:var(--c-green); } .m-lav{ color:var(--txt); } .m-peri{ color:var(--txt); }
 /* Alerta: solo el nombre, con difuminado rojo hacia la derecha */
 .name-alert{ background:linear-gradient(90deg, rgba(192,57,43,.16), rgba(192,57,43,0) 88%);
     border-radius:8px; padding:3px 10px; margin:-3px -10px; }
 .alert-badge{ display:inline-flex; align-items:center; justify-content:center;
-    width:20px; height:20px; border-radius:50%; background:#E11D48; color:#fff;
+    width:20px; height:20px; border-radius:50%; background:var(--c-red); color:#fff;
     font-weight:800; font-size:12px; cursor:help; }
 .ok-dot{ display:inline-block; width:8px; height:8px; border-radius:50%;
     background:rgba(94,140,0,.6); }
@@ -2232,7 +2235,7 @@ table.ads tbody tr:hover td { background:rgba(128,128,128,.08); }
 .bar > span { display:block; height:100%; background:var(--txt); }
 .chip { display:inline-block; background:rgba(215,255,58,.5); color:#18181B; border-radius:6px;
     padding:2px 8px; font-size:10px; font-weight:600; }
-.up { color:var(--txt); } .down { color:#E11D48; } .flat { color:var(--sub); }
+.up { color:var(--txt); } .down { color:var(--c-red); } .flat { color:var(--sub); }
 .hcol { color:var(--sub); font-size:10px; font-weight:700; text-transform:uppercase;
     letter-spacing:.06em; padding:4px 0 2px; }
 hr.rowline { margin:2px 0; border:none; border-top:1px solid var(--card-brd); }
@@ -2583,7 +2586,7 @@ def seccion_detalle():
             st.subheader("ROAS por período")
             df_bar = df.copy()
             df_bar["Etiqueta"] = df_bar["Período"].astype(str) + " ($" + df_bar["Presupuesto"].round(0).astype(int).astype(str) + ")"
-            colores = ["#2ecc71" if r > 2 else "#f1c40f" if r >= 1 else "#e74c3c" for r in df_bar["ROAS"]]
+            colores = [C_GREEN if r > 2 else C_AMBER if r >= 1 else C_RED for r in df_bar["ROAS"]]
             fig = go.Figure(go.Bar(x=df_bar["Etiqueta"], y=df_bar["ROAS"],
                                    marker_color=colores, text=df_bar["ROAS"].round(2)))
             fig.add_hline(y=1, line_dash="dot", line_color="gray")
@@ -2603,7 +2606,7 @@ def seccion_detalle():
                 fin = m["hora_fin"] or ahora
                 xs += [m["hora_inicio"], fin, None]
                 ys += [m["presupuesto"], m["presupuesto"], None]
-            fig2.add_trace(go.Scatter(x=xs, y=ys, mode="lines", line=dict(width=3, color="#3498db"),
+            fig2.add_trace(go.Scatter(x=xs, y=ys, mode="lines", line=dict(width=3, color=C_BLUE),
                                       name="Presupuesto"))
             # Marcadores en cada cambio (inicio de período)
             mx = [m["hora_inicio"] for m in metricas if m["hora_inicio"]]
@@ -2611,7 +2614,7 @@ def seccion_detalle():
             mt = [f"${m['presupuesto']:.0f}" for m in metricas if m["hora_inicio"]]
             fig2.add_trace(go.Scatter(x=mx, y=my, mode="markers+text", text=mt,
                                       textposition="top center",
-                                      marker=dict(size=12, color="#e67e22"), name="Cambio"))
+                                      marker=dict(size=12, color=C_AMBER), name="Cambio"))
             fig2.update_layout(xaxis_title="Hora", yaxis_title="Presupuesto diario ($)",
                                height=380, margin=dict(t=20, b=20), showlegend=False)
             st.plotly_chart(fig2, use_container_width=True)
@@ -2746,8 +2749,8 @@ _LOGIN_CSS = """
       radial-gradient(35% 35% at 82% 20%, rgba(215,255,58,.22) 0%, transparent 60%);
     filter:blur(70px); animation:aurora 22s ease-in-out infinite alternate; }
 .login-bg .grid{ position:absolute; inset:0;
-    background-image:linear-gradient(rgba(17,17,17,.03) 1px, transparent 1px),
-        linear-gradient(90deg, rgba(17,17,17,.03) 1px, transparent 1px);
+    background-image:linear-gradient(rgba(128,128,128,.10) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(128,128,128,.10) 1px, transparent 1px);
     background-size:46px 46px;
     -webkit-mask:radial-gradient(circle at 50% 42%, #000 0%, transparent 78%);
     mask:radial-gradient(circle at 50% 42%, #000 0%, transparent 78%); }
@@ -2769,63 +2772,66 @@ _LOGIN_CSS = """
 /* ---------- Logo + título ---------- */
 .login-brand{ text-align:center; margin:0 0 22px; animation:fadeInDown .6s cubic-bezier(.2,.7,.3,1) both; }
 .login-logo{ width:76px; height:76px; margin:0 auto 20px; border-radius:22px;
-    background:#18181B; display:flex; align-items:center; justify-content:center; }
+    background:#D7FF3A; display:flex; align-items:center; justify-content:center; }
 .login-logo svg{ width:40px; height:40px; }
-.login-title{ font-family:'Archivo',sans-serif; font-weight:400; font-size:40px; line-height:.92; margin:0;
-    text-transform:uppercase; letter-spacing:-.02em; color:#18181B; }
-.login-sub{ font-family:'Archivo',sans-serif; color:#71717A; font-size:12px; margin:12px 0 0;
-    text-transform:uppercase; letter-spacing:.12em; }
+.login-title, .login-title *{ font-family:'Archivo',sans-serif !important; font-stretch:75% !important; font-weight:800 !important;
+    font-size:40px !important; line-height:1 !important; margin:0; letter-spacing:-.01em;
+    color:var(--txt) !important; -webkit-text-fill-color:var(--txt) !important; }
+/* Botón del ojo (mostrar contraseña): misma superficie que el campo */
+.stTextInput button{ background:var(--card) !important; color:var(--sub) !important;
+    border:1px solid var(--brd2) !important; border-left:none !important; }
+.stTextInput button svg{ fill:var(--sub) !important; }
+.login-sub{ font-family:'Inter',sans-serif; color:var(--sub); font-size:14px; margin:10px 0 0; }
 
 /* ---------- Tarjeta blanca ---------- */
-div[data-testid="stVerticalBlockBorderWrapper"]{
-    position:relative; overflow:hidden;
+div[data-testid="stVerticalBlockBorderWrapper"], .st-key-login_card{
+    position:relative; overflow:hidden; padding:18px 18px 8px;
     background:var(--card) !important; backdrop-filter:none;
     border:1px solid var(--card-brd) !important; border-radius:20px !important;
     box-shadow:0 24px 60px -30px rgba(17,17,17,.25);
-    animation:fadeInUp .8s cubic-bezier(.2,.7,.3,1) .15s both; }
-div[data-testid="stVerticalBlockBorderWrapper"]::before{
+    animation:fadeInUp .5s cubic-bezier(.2,.7,.3,1) both; }
+div[data-testid="stVerticalBlockBorderWrapper"]::before, .st-key-login_card::before{
     content:""; position:absolute; top:0; left:0; right:0; height:3px;
     background:#D7FF3A; }
-.login-cardtitle{ font-family:'Archivo',sans-serif; font-weight:400; font-size:26px; color:#18181B;
-    text-transform:uppercase; letter-spacing:-.01em; margin:4px 0 14px; }
+.login-cardtitle{ font-family:'Archivo',sans-serif; font-stretch:75%; font-weight:800; font-size:24px; color:var(--txt);
+    margin:4px 0 14px; }
 
 /* Campos */
-.stTextInput{ animation:fadeInUp .5s ease both; }
-.stTextInput:nth-of-type(1){ animation-delay:.30s; }
-.stTextInput:nth-of-type(2){ animation-delay:.40s; }
-.stTextInput label p, .stTextInput label{ color:#71717A !important; font-family:'Archivo',sans-serif;
-    font-size:11px !important; font-weight:400 !important; text-transform:uppercase; letter-spacing:.1em; }
+.stTextInput label p, .stTextInput label{ color:var(--sub) !important; font-family:'Inter',sans-serif;
+    font-size:13px !important; font-weight:500 !important; }
 .stTextInput div[data-baseweb="input"], .stTextInput input{ background:var(--card) !important;
     border-radius:10px !important; }
-.stTextInput input{ border:1px solid var(--brd2) !important; color:#18181B !important;
+.stTextInput input{ border:1px solid var(--brd2) !important; color:var(--txt) !important;
     padding:13px 14px !important; font-family:'Inter',sans-serif; }
-.stTextInput input:focus{ border-color:#18181B !important;
+.stTextInput input:focus{ border-color:var(--txt) !important;
     box-shadow:0 0 0 3px rgba(215,255,58,.55) !important; }
 .stTextInput div[data-baseweb="input"]{ border:none !important; }
 
 /* Botón: PÍLDORA neón lima (mismo look que el resto de la app) */
-.stButton{ animation:fadeInUp .5s ease .5s both; }
 .stButton>button{ position:relative; overflow:hidden; width:100%;
     border:1px solid #18181B !important; border-radius:9999px !important;
     background:#D7FF3A !important; color:#18181B !important;
-    font-family:'Archivo',sans-serif; font-weight:700 !important; text-transform:uppercase;
-    letter-spacing:.06em; padding:12px 0 !important;
+    font-family:'Inter',sans-serif; font-weight:600 !important; font-size:15px;
+    padding:12px 0 !important;
     box-shadow:none !important; transition:transform .3s ease-out, box-shadow .3s ease-out; }
 .stButton>button:hover{ transform:translateY(-2px); box-shadow:0 10px 22px -10px rgba(17,17,17,.4) !important; }
 .stButton>button p{ color:#18181B !important; }
 
 /* Features abajo */
 .login-feats2{ display:flex; align-items:center; justify-content:center; gap:14px; flex-wrap:wrap;
-    margin:20px auto 0; animation:fadeInUp .6s ease .7s both; }
-.login-feats2 .feat{ display:flex; align-items:center; gap:7px; color:#71717A;
-    font-family:'Archivo',sans-serif; font-size:10.5px; text-transform:uppercase; letter-spacing:.06em; }
-.login-feats2 .feat svg{ width:15px; height:15px; stroke:#5E8C00; opacity:.9; }
+    margin:20px auto 0; animation:fadeInUp .5s ease both; }
+.login-feats2 .feat{ display:flex; align-items:center; gap:7px; color:var(--sub);
+    font-family:'Inter',sans-serif; font-size:12px; }
+.login-feats2 .feat svg{ width:15px; height:15px; stroke:var(--c-green); opacity:.9; }
 .login-feats2 .sep{ width:1px; height:14px; background:var(--card-brd); }
 .login-foot{ position:fixed; left:0; right:0; bottom:14px; text-align:center;
-    font-family:'Archivo',sans-serif; color:#9a968c; font-size:11px; z-index:3; line-height:1.7; }
-.login-foot .ver{ color:#b3ac9e; font-size:10.5px; }
-.login-foot .hp{ color:#5E8C00; }
+    font-family:'Inter',sans-serif; color:var(--sub); font-size:11px; z-index:3; line-height:1.7; }
+.login-foot .ver{ color:var(--sub); font-size:10.5px; }
+.login-foot .hp{ color:var(--c-green); }
 
+@media (prefers-reduced-motion: reduce){ .login-brand, .login-feats2, .st-key-login_card, .login-bg *{ animation:none !important; } }
+/* Celular: el pie deja de ser fijo para no montarse sobre la lista de abajo */
+@media (max-width:768px){ .login-foot{ position:static; margin-top:18px; } .login-title, .login-title *{ font-size:34px !important; } }
 @keyframes fadeInDown{ 0%{opacity:0; transform:translateY(-18px)} 100%{opacity:1; transform:translateY(0)} }
 @keyframes fadeInUp{ 0%{opacity:0; transform:translateY(18px)} 100%{opacity:1; transform:translateY(0)} }
 </style>
@@ -2835,9 +2841,9 @@ _LOGIN_HEADER = """
 <div class="login-brand">
   <div class="login-logo">
     <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-      <path d="M12 2 3 7v10l9 5 9-5V7l-9-5Z" fill="#fff" opacity=".14"/>
-      <path d="M12 2 3 7v10l9 5 9-5V7l-9-5Z" stroke="#fff" stroke-width="1.3"/>
-      <path d="M7 14l3-4 2 2.4L15 8l2 3" stroke="#fff" stroke-width="1.7"
+      <path d="M12 2 3 7v10l9 5 9-5V7l-9-5Z" fill="#18181B" opacity=".10"/>
+      <path d="M12 2 3 7v10l9 5 9-5V7l-9-5Z" stroke="#18181B" stroke-width="1.3"/>
+      <path d="M7 14l3-4 2 2.4L15 8l2 3" stroke="#18181B" stroke-width="1.7"
             stroke-linecap="round" stroke-linejoin="round" fill="none"/>
     </svg>
   </div>
@@ -2905,7 +2911,7 @@ def _gate_password():
     st.markdown(_LOGIN_CSS, unsafe_allow_html=True)
     st.markdown(_login_bg_html(), unsafe_allow_html=True)
     st.markdown(_LOGIN_HEADER, unsafe_allow_html=True)
-    with st.container(border=True):
+    with st.container(border=True, key="login_card"):
         st.markdown('<div class="login-cardtitle">Iniciar sesión</div>', unsafe_allow_html=True)
         usuario = st.text_input("Usuario", key="_user", placeholder="usuario")
         pwd = st.text_input("Contraseña", type="password", key="_pwd", placeholder="••••••••")
@@ -3058,17 +3064,31 @@ def _inject_theme_vars():
     if theme not in ("light", "dark"):
         theme = "dark"
     # Sincroniza los HEX de Plotly/SVG con el tema (esas capas NO resuelven var(--…)).
-    global TXT_HEX, GRID_HEX, TER_HEX
+    global TXT_HEX, GRID_HEX, TER_HEX, SUB_HEX
+    global C_GREEN, C_RED, C_AMBER, C_BLUE, C_PURPLE, C_CYAN, C_WARN, C_BAD
+    if theme == "light":
+        # Tonos más oscuros que los originales: sobre crema/blanco (y dentro de las píldoras
+        # de ROAS) el verde #1F8A4C y el rojo #E11D48 se quedaban en 3.9–4.3:1.
+        C_GREEN, C_RED, C_AMBER = "#166534", "#9F1239", "#92400E"
+        C_BLUE, C_PURPLE, C_CYAN = "#1D4ED8", "#6D28D9", "#0E7490"
+        SUB_HEX = "#5F5F68"
+    else:
+        C_GREEN, C_RED, C_AMBER = "#5BD48A", "#FF7A95", "#F5B942"
+        C_BLUE, C_PURPLE, C_CYAN = "#7FA6FF", "#B79CFF", "#5FD3E8"
+        SUB_HEX = "#a3a396"
+    C_WARN, C_BAD = C_AMBER, C_RED
+    sem = (f"--c-green:{C_GREEN};--c-red:{C_RED};--c-amber:{C_AMBER};--c-blue:{C_BLUE};"
+           f"--c-purple:{C_PURPLE};--c-cyan:{C_CYAN};")
     if theme == "light":
         pal = ("--bg:#F3F1EC;--card:#FFFFFF;--surf2:#F1EEE6;--sbar:#ECE9E1;"
-               "--card-brd:#DED9D0;--brd2:#CDC8BE;--txt:#18181B;--sub:#71717A;--ter:#9a968c;")
-        TXT_HEX, GRID_HEX, TER_HEX = "#18181B", "#DED9D0", "#9a968c"
+               "--card-brd:#DED9D0;--brd2:#CDC8BE;--txt:#18181B;--sub:#5F5F68;--ter:#8a8680;")
+        TXT_HEX, GRID_HEX, TER_HEX = "#18181B", "#DED9D0", "#8a8680"
     else:
         pal = ("--bg:#12150e;--card:#1c2016;--surf2:#22271b;--sbar:#171a12;"
                "--card-brd:#2f3427;--brd2:#3a4030;--txt:#ece9df;--sub:#a3a396;--ter:#6f6f64;")
         TXT_HEX, GRID_HEX, TER_HEX = "#ece9df", "#2f3427", "#a3a396"
     st.markdown(
-        f"<style>:root{{{pal}--p1:#18181B;--p2:#18181B;--ok:#5E8C00;--warn:#E11D48;"
+        f"<style>:root{{{pal}{sem}--p1:#18181B;--p2:#18181B;--ok:#5E8C00;--warn:var(--c-red);"
         f"--plight:#18181B;--signal:#D7FF3A;}}</style>",
         unsafe_allow_html=True)
 
@@ -3133,6 +3153,29 @@ def _inject_responsive_css():
     button[data-variant="segmented_control"],
     button[kind="segmented_control"] *, button[kind="segmented_controlActive"] *,
     button[data-variant="segmented_control"] *{ text-transform:none !important; letter-spacing:0 !important; }
+    /* Iconos Material: en botones secundarios/terciarios, expanders y el control de la barra
+       lateral heredan tinta oscura (#18181B) -> invisibles en oscuro. Tinta del tema. */
+    .stApp button[kind="secondary"] [data-testid="stIconMaterial"],
+    .stApp button[kind="tertiary"] [data-testid="stIconMaterial"],
+    .stApp [data-testid="stBaseButton-secondary"] [data-testid="stIconMaterial"],
+    [data-testid="stExpander"] [data-testid="stIconMaterial"],
+    [data-testid="stSidebarCollapseButton"] [data-testid="stIconMaterial"],
+    [data-testid="stSidebarCollapsedControl"] [data-testid="stIconMaterial"],
+    [data-testid="stSidebarCollapsedControl"] svg, [data-testid="stSidebarCollapseButton"] svg{
+        color:var(--txt) !important; fill:var(--txt) !important; opacity:1 !important; }
+    /* Placeholder de los filtros (multiselect): "Todos los Business" era tinta oscura al 60 %. */
+    [data-testid="stMultiSelect"] [data-baseweb="select"] > div > div > div:not([data-baseweb="tag"]),
+    [data-testid="stSelectbox"] [data-baseweb="select"] > div > div > div{ color:var(--sub) !important; }
+    [data-testid="stSelectbox"] [data-baseweb="select"] [aria-selected], [data-baseweb="select"] input{ color:var(--txt) !important; }
+    /* Botón de un popover ABIERTO (Filtros, Registrar venta…): Streamlit le pone fondo
+       claro y el texto del tema queda invisible en oscuro. Misma superficie que cerrado. */
+    [data-testid="stPopover"] > button, [data-testid="stPopover"] > div > button,
+    [data-testid="stPopoverButton"], [data-testid="stPopoverButton"][aria-expanded="true"],
+    [data-testid="stPopover"] button[aria-expanded="true"]{
+        background:var(--card) !important; background-color:var(--card) !important;
+        border:1px solid var(--brd2) !important; color:var(--txt) !important; }
+    [data-testid="stPopover"] button[aria-expanded="true"] *,
+    [data-testid="stPopoverButton"][aria-expanded="true"] *{ color:var(--txt) !important; }
     /* Foco visible con teclado */
     .stApp button:focus-visible, .stApp input:focus-visible, .stApp textarea:focus-visible{
         outline:2px solid var(--signal) !important; outline-offset:2px !important; }
@@ -3358,7 +3401,7 @@ def _inject_css():
     }
     /* Toggle On/Off: OFF gris claro, ON neón lima (mismo verde de los botones);
        perilla oscura para que se vea sobre el neón. */
-    [data-testid="stCheckbox"] label > div:first-of-type{
+    [data-testid="stCheckbox"] label > div:first-of-type:not(:has(p)){
         background:#C7C2B8 !important; transition:background .2s ease, box-shadow .2s ease;
     }
     [data-testid="stCheckbox"] label:has(input:checked) > div:first-of-type{
@@ -4198,10 +4241,10 @@ def pagina_graficos():
     vh_cmp = db.ventas_por_hora(cmp_ini, cmp_ini + timedelta(days=1))  # día elegido
     y_cmp = [vh_cmp.get(h, {}).get("num", 0) for h in horas]
     f1 = go.Figure()
-    f1.add_trace(go.Bar(x=xh, y=y_hoy, name="Hoy", marker_color="#1F8A4C",
+    f1.add_trace(go.Bar(x=xh, y=y_hoy, name="Hoy", marker_color=C_GREEN,
                         hovertemplate="%{x} · %{y} venta(s)<extra>Hoy</extra>"))
     f1.add_trace(go.Scatter(x=xh, y=y_cmp, name=cmp_dia.strftime("%d/%m"),
-                            mode="lines+markers", line=dict(color="#6D28D9", width=2),
+                            mode="lines+markers", line=dict(color=C_PURPLE, width=2),
                             hovertemplate="%{x} · %{y} venta(s)<extra>" + cmp_dia.strftime("%d/%m") + "</extra>"))
     f1.update_layout(yaxis_title="Ventas")
     st.plotly_chart(_fig_editorial(f1), use_container_width=True)
@@ -4249,13 +4292,13 @@ def pagina_graficos():
                         name="Gasto (USD)", marker_color=TXT_HEX))
     f2.add_trace(go.Scatter(x=etq, y=[round(ing_dia[d], 2) for d in dias],
                             name="Ingresos (USD)", mode="lines+markers",
-                            line=dict(color="#1F8A4C", width=3)))
+                            line=dict(color=C_GREEN, width=3)))
     st.plotly_chart(_fig_editorial(f2, 320), use_container_width=True)
 
     # ---------- 4) Ganancia a través de los días ----------
     st.subheader("Ganancia por día")
     gan = [round(ing_dia[d] - gasto_dia[d], 2) for d in dias]
-    cols = ["#1F8A4C" if g >= 0 else "#E11D48" for g in gan]
+    cols = [C_GREEN if g >= 0 else C_RED for g in gan]
     f4 = go.Figure(go.Bar(x=etq, y=gan, marker_color=cols,
                           hovertemplate="%{x} · %{y:$,.2f}<extra></extra>"))
     f4.update_layout(yaxis_title="Ganancia (USD)")
@@ -4283,7 +4326,7 @@ def pagina_graficos():
         y=["Impresiones", "Clics", "Conversaciones", "Ventas"],
         x=[int(impresiones), int(clics), int(conversaciones), int(ventas_rango)],
         textinfo="value+percent initial",
-        marker=dict(color=["#1D4ED8", "#06B6D4", "#F59E0B", "#1F8A4C"])))
+        marker=dict(color=[C_BLUE, C_CYAN, C_AMBER, C_GREEN])))
     st.plotly_chart(_fig_editorial(f5, 340), use_container_width=True)
     if impresiones == 0:
         st.caption("Impresiones/Clics/Conversaciones vienen de Facebook (conecta y pulsa "
@@ -4410,7 +4453,7 @@ def pagina_productos():
     # Gráfica: ganancia por producto (verde gana, rojo pierde).
     if not df.empty:
         dch = df.sort_values("Ganancia (USD)", ascending=True)
-        cols = ["#1F8A4C" if g >= 0 else "#E11D48" for g in dch["Ganancia (USD)"]]
+        cols = [C_GREEN if g >= 0 else C_RED for g in dch["Ganancia (USD)"]]
         fig = go.Figure(go.Bar(x=dch["Ganancia (USD)"], y=dch["Producto"], orientation="h",
                                marker_color=cols))
         fig.update_layout(height=max(240, 42 * len(df)), margin=dict(t=20, b=10, l=10, r=10),
