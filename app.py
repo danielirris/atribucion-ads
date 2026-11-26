@@ -36,7 +36,7 @@ import capi
 st.set_page_config(page_title="Ads Command Center", layout="wide")
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v145 · 2026-11-26"
+APP_VERSION = "v146 · 2026-11-26"
 
 # --------------------------------------------------------------------------- #
 #  Paleta editorial (tema "papel"). Estos colores se usan en los estilos inline
@@ -415,7 +415,7 @@ def _top_tabs(active: str):
     La activa se ve en tinta; las otras en gris y clicables para cambiar de vista."""
     st.markdown('<span class="toptabs-anchor"></span>', unsafe_allow_html=True)
     cols = st.columns([1.35, 1.35, 4], vertical_alignment="bottom")
-    for i, (key, label) in enumerate([("dashboard", "DASHBOARD"), ("graficos", "GRÁFICOS")]):
+    for i, (key, label) in enumerate([("dashboard", "Dashboard"), ("graficos", "Gráficos")]):
         with cols[i]:
             if key == active:
                 st.markdown(f'<div class="toptab active">{label}</div>', unsafe_allow_html=True)
@@ -1333,7 +1333,10 @@ def seccion_vista_general():
     filas = _ordenar_filas(filas)
     st.markdown(_TABLA_CSS, unsafe_allow_html=True)
     _barra_acciones_conjunto(filas)
-    _render_lista_nativa(filas, nivel)
+    # Contenedor con key -> clase .st-key-tabla_ads: en celular la tabla se desliza
+    # de lado en vez de apilar cada celda (ver _inject_responsive_css).
+    with st.container(key="tabla_ads"):
+        _render_lista_nativa(filas, nivel)
 
 
 # Columnas ordenables: etiqueta -> (clave del dato, es_texto)
@@ -1487,10 +1490,10 @@ def _render_totales(filas, sin_adid=None):
         '<style>.trow{display:flex;gap:12px;flex-wrap:wrap;margin:2px 0 10px;}'
         '.tcard{flex:1;min-width:120px;background:var(--card);'
         'border:1px solid var(--card-brd);border-radius:16px;padding:16px 16px 14px;}'
-        ".tlbl{font-family:'Space Mono',monospace;font-size:10.5px;text-transform:uppercase;"
+        ".tlbl{font-family:'Archivo',sans-serif;font-size:10.5px;text-transform:uppercase;"
         'letter-spacing:.1em;color:var(--sub);font-weight:400;}'
-        ".tval{font-family:Anton,sans-serif;font-weight:400;font-size:39px;margin-top:8px;line-height:1;}"
-        ".tnat{font-family:'Space Mono',monospace;font-size:11px;font-weight:400;"
+        ".tval{font-family:'Archivo',sans-serif;font-weight:400;font-size:39px;margin-top:8px;line-height:1;}"
+        ".tnat{font-family:'Archivo',sans-serif;font-size:11px;font-weight:400;"
         'color:var(--sub);margin-top:6px;}</style>'
         f'<div class="trow">{cards}</div>', unsafe_allow_html=True)
 
@@ -1498,7 +1501,7 @@ def _render_totales(filas, sin_adid=None):
     if sa_num:
         st.markdown(
             f'<div style="font-size:11px;color:var(--sub);margin:-4px 0 10px;'
-            f"font-family:'Space Mono',monospace;\" "
+            f"font-family:'Archivo',sans-serif;\" "
             f'title="Sí están incluidas en el total; no se pudieron atribuir a un anuncio '
             f'(fila sin POST ID o ID que no coincide).">'
             f'🏷️ Sin ad id: <b style="color:{C_WARN};">{sa_num}</b> venta(s) · {_usd(sa_ing)}'
@@ -1739,7 +1742,7 @@ def _render_lista_nativa(filas, nivel):
                            "Si la línea va por debajo de las barras, ese día hubo ganancia.")}
     st.markdown(
         "<style>.meta-mini{font-size:11px;color:var(--sub);line-height:1.25;margin-top:1px;"
-        "font-family:'Space Mono',monospace;}"
+        "font-family:'Archivo',sans-serif;}"
         '.meta-mini b{color:var(--txt);font-weight:600;}'
         # Datos centrados en cada columna (igual que sus títulos).
         '.gcell,.gcell .big,.gcell .sub,.gcell .meta-mini{text-align:center !important;}'
@@ -1754,7 +1757,7 @@ def _render_lista_nativa(filas, nivel):
         '.stButton button[kind="tertiary"] div[data-testid="stMarkdownContainer"]'
         '{width:100% !important;text-align:center !important;}'
         ".stButton button[kind=\"tertiary\"] p{font-size:10px !important;font-weight:700 !important;"
-        "font-family:'Space Mono',monospace;"
+        "font-family:'Archivo',sans-serif;"
         'text-transform:uppercase;margin:0 !important;white-space:nowrap;text-align:center !important;'
         'color:var(--sub) !important;}'  # <- sin esto el <p> hereda #18181B del rule global y en oscuro es invisible
         '.stButton button[kind="tertiary"]:hover p{color:var(--txt) !important;}</style>',
@@ -1777,7 +1780,7 @@ def _render_lista_nativa(filas, nivel):
             if key == "serie7":
                 col.markdown(
                     f'<div style="text-align:center;font-size:10px;font-weight:700;'
-                    f'font-family:\'Space Mono\',monospace;'
+                    f'font-family:\'Archivo\',sans-serif;'
                     f'color:var(--sub);text-transform:uppercase;letter-spacing:.06em" '
                     f'title="{esc(ayudas.get(label, ""))}">{esc(label)}</div>',
                     unsafe_allow_html=True)
@@ -1846,7 +1849,7 @@ def _render_lista_nativa(filas, nivel):
                     f'margin-right:7px;vertical-align:middle;line-height:1">●</span>')
         # Identificador del anuncio/conjunto/campaña, en chico (mono), debajo del nombre.
         id_html = (f'<div class="sub" style="font-size:12px;color:var(--sub);'
-                   f"font-family:'Space Mono',monospace;"
+                   f"font-family:'Archivo',sans-serif;"
                    f'margin-top:2px;letter-spacing:.02em">{esc(str(f["sub"]))}</div>')
         nombre_html = (f'<div class="ad-name" style="{borde}color:{nombre_col};font-weight:600;'
                        f'font-size:17px;line-height:1.18;white-space:normal;word-break:break-word">'
@@ -2203,7 +2206,7 @@ table.ads { width:100%; border-collapse:collapse; font-size:12px; color:var(--tx
     background:transparent; min-width:1080px; }
 table.ads thead th { text-align:left; font-weight:700; color:var(--sub); font-size:10px;
     text-transform:uppercase; letter-spacing:.08em; padding:12px 12px; white-space:nowrap;
-    font-family:'Space Mono',monospace;
+    font-family:'Archivo',sans-serif;
     background:transparent; border-bottom:1px solid var(--card-brd); }
 table.ads td { padding:11px 12px; border-bottom:1px solid var(--card-brd); vertical-align:middle; }
 table.ads tbody tr:hover td { background:rgba(128,128,128,.08); }
@@ -2724,7 +2727,7 @@ def seccion_manual():
 # --------------------------------------------------------------------------- #
 _LOGIN_CSS = """
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Anton&family=Inter:wght@400;500;600&family=Space+Mono:wght@400;700&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..800&family=Inter:wght@400;500;600&display=swap');
 [data-testid="stSidebar"], [data-testid="stSidebarCollapsedControl"],
 [data-testid="collapsedControl"], header[data-testid="stHeader"], [data-testid="stToolbar"]{ display:none !important; }
 [data-testid="stAppViewContainer"], .stApp{ background:var(--bg) !important; overflow:hidden; }
@@ -2768,9 +2771,9 @@ _LOGIN_CSS = """
 .login-logo{ width:76px; height:76px; margin:0 auto 20px; border-radius:22px;
     background:#18181B; display:flex; align-items:center; justify-content:center; }
 .login-logo svg{ width:40px; height:40px; }
-.login-title{ font-family:'Anton',sans-serif; font-weight:400; font-size:40px; line-height:.92; margin:0;
+.login-title{ font-family:'Archivo',sans-serif; font-weight:400; font-size:40px; line-height:.92; margin:0;
     text-transform:uppercase; letter-spacing:-.02em; color:#18181B; }
-.login-sub{ font-family:'Space Mono',monospace; color:#71717A; font-size:12px; margin:12px 0 0;
+.login-sub{ font-family:'Archivo',sans-serif; color:#71717A; font-size:12px; margin:12px 0 0;
     text-transform:uppercase; letter-spacing:.12em; }
 
 /* ---------- Tarjeta blanca ---------- */
@@ -2783,14 +2786,14 @@ div[data-testid="stVerticalBlockBorderWrapper"]{
 div[data-testid="stVerticalBlockBorderWrapper"]::before{
     content:""; position:absolute; top:0; left:0; right:0; height:3px;
     background:#D7FF3A; }
-.login-cardtitle{ font-family:'Anton',sans-serif; font-weight:400; font-size:26px; color:#18181B;
+.login-cardtitle{ font-family:'Archivo',sans-serif; font-weight:400; font-size:26px; color:#18181B;
     text-transform:uppercase; letter-spacing:-.01em; margin:4px 0 14px; }
 
 /* Campos */
 .stTextInput{ animation:fadeInUp .5s ease both; }
 .stTextInput:nth-of-type(1){ animation-delay:.30s; }
 .stTextInput:nth-of-type(2){ animation-delay:.40s; }
-.stTextInput label p, .stTextInput label{ color:#71717A !important; font-family:'Space Mono',monospace;
+.stTextInput label p, .stTextInput label{ color:#71717A !important; font-family:'Archivo',sans-serif;
     font-size:11px !important; font-weight:400 !important; text-transform:uppercase; letter-spacing:.1em; }
 .stTextInput div[data-baseweb="input"], .stTextInput input{ background:var(--card) !important;
     border-radius:10px !important; }
@@ -2805,7 +2808,7 @@ div[data-testid="stVerticalBlockBorderWrapper"]::before{
 .stButton>button{ position:relative; overflow:hidden; width:100%;
     border:1px solid #18181B !important; border-radius:9999px !important;
     background:#D7FF3A !important; color:#18181B !important;
-    font-family:'Space Mono',monospace; font-weight:700 !important; text-transform:uppercase;
+    font-family:'Archivo',sans-serif; font-weight:700 !important; text-transform:uppercase;
     letter-spacing:.06em; padding:12px 0 !important;
     box-shadow:none !important; transition:transform .3s ease-out, box-shadow .3s ease-out; }
 .stButton>button:hover{ transform:translateY(-2px); box-shadow:0 10px 22px -10px rgba(17,17,17,.4) !important; }
@@ -2815,11 +2818,11 @@ div[data-testid="stVerticalBlockBorderWrapper"]::before{
 .login-feats2{ display:flex; align-items:center; justify-content:center; gap:14px; flex-wrap:wrap;
     margin:20px auto 0; animation:fadeInUp .6s ease .7s both; }
 .login-feats2 .feat{ display:flex; align-items:center; gap:7px; color:#71717A;
-    font-family:'Space Mono',monospace; font-size:10.5px; text-transform:uppercase; letter-spacing:.06em; }
+    font-family:'Archivo',sans-serif; font-size:10.5px; text-transform:uppercase; letter-spacing:.06em; }
 .login-feats2 .feat svg{ width:15px; height:15px; stroke:#5E8C00; opacity:.9; }
 .login-feats2 .sep{ width:1px; height:14px; background:var(--card-brd); }
 .login-foot{ position:fixed; left:0; right:0; bottom:14px; text-align:center;
-    font-family:'Space Mono',monospace; color:#9a968c; font-size:11px; z-index:3; line-height:1.7; }
+    font-family:'Archivo',sans-serif; color:#9a968c; font-size:11px; z-index:3; line-height:1.7; }
 .login-foot .ver{ color:#b3ac9e; font-size:10.5px; }
 .login-foot .hp{ color:#5E8C00; }
 
@@ -3070,10 +3073,117 @@ def _inject_theme_vars():
         unsafe_allow_html=True)
 
 
+def _inject_responsive_css():
+    """Capa final de estilo (v146): tipografía Archivo, botones secundarios en contorno
+    y diseño RESPONSIVE para celular. Va DESPUÉS de _inject_css para ganarle sin tocar
+    las reglas previas; si algo se ve mal, basta con no llamar a esta función."""
+    st.markdown("""
+    <style>
+    /* ---- Tipografía: Archivo condensada para cifras y títulos, números tabulares ---- */
+    h1, .stMarkdown h1, h2, .stMarkdown h2, .toptab.active, .tval, .acc-name,
+    [data-testid="stMetricValue"], .login-title, .login-cardtitle,
+    [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stHorizontalBlock"] button p,
+    [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stLayoutWrapper"] button p{
+        font-family:'Archivo',sans-serif !important; font-stretch:75% !important;
+        font-weight:800 !important; letter-spacing:-.01em !important;
+        font-variant-numeric:tabular-nums lining-nums; }
+    .toptab.active,
+    [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stHorizontalBlock"] button p,
+    [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stLayoutWrapper"] button p{
+        text-transform:none !important; font-size:clamp(28px,3.4vw,46px) !important;
+        line-height:1 !important; white-space:nowrap !important; }
+    h1, .stMarkdown h1{ text-transform:none !important; font-size:clamp(28px,3.6vw,48px) !important;
+        line-height:1 !important; }
+    /* Etiquetas: sin MAYÚSCULAS forzadas ni tracking ancho (se leen mejor). */
+    .tlbl, .hcol, table.ads thead th, [data-testid="stMetricLabel"],
+    .stButton button[kind="tertiary"] p, .acc-name small, .meta-mini{
+        text-transform:none !important; letter-spacing:0 !important; }
+    .tlbl{ font-size:12.5px !important; font-weight:600 !important; }
+    .stButton button[kind="tertiary"] p{ font-size:11px !important; font-weight:600 !important; }
+    .big, .sub, .meta-mini, .gcell{ font-variant-numeric:tabular-nums; }
+
+    /* ---- Tarjetas de cifras: el número nunca se parte en dos líneas ---- */
+    .tcard{ container-type:inline-size; min-width:0 !important; }
+    .tval{ white-space:normal !important; word-break:keep-all; overflow-wrap:normal;
+        font-size:clamp(17px,12.5cqi,38px) !important; line-height:1.05 !important; }
+    /* Cifras de la tabla: solo se parten en el espacio ("80,00 / US$"), nunca a mitad. */
+    .big, .sub, .gcell{ word-break:keep-all !important; overflow-wrap:normal !important; }
+    /* Barra lateral y marca sin MAYÚSCULAS forzadas */
+    [data-testid="stSidebar"] *, .acc-name{ text-transform:none !important; }
+    [data-testid="stSidebar"] label, [data-testid="stSidebar"] .stButton p{ letter-spacing:0 !important; }
+
+    /* ---- Botones: lima solo para la acción principal; secundarios en contorno ---- */
+    html body .stApp .stButton button[kind="secondary"],
+    html body .stApp [data-testid="stBaseButton-secondary"]{
+        background:transparent !important; background-color:transparent !important;
+        border:1px solid var(--brd2) !important; box-shadow:none !important; }
+    html body .stApp .stButton button[kind="secondary"] p,
+    html body .stApp [data-testid="stBaseButton-secondary"] p{ color:var(--txt) !important; }
+    html body .stApp .stButton button[kind="secondary"]:hover,
+    html body .stApp [data-testid="stBaseButton-secondary"]:hover{
+        border-color:var(--txt) !important; background:var(--surf2) !important; }
+    /* Las pestañas Dashboard/Gráficos son botones-título: sin contorno ni fondo. */
+    html body .stApp [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stHorizontalBlock"] button,
+    html body .stApp [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stLayoutWrapper"] button{
+        border:none !important; background:transparent !important; background-color:transparent !important; }
+    /* Streamlit pone margin-bottom:-16px al markdown: desalineaba "Dashboard" de "Gráficos". */
+    [data-testid="stMarkdownContainer"]:has(> .toptab.active){ margin-bottom:0 !important; }
+    /* Controles segmentados (Ver por / Estado) en minúsculas normales */
+    button[kind="segmented_control"], button[kind="segmented_controlActive"],
+    button[data-variant="segmented_control"],
+    button[kind="segmented_control"] *, button[kind="segmented_controlActive"] *,
+    button[data-variant="segmented_control"] *{ text-transform:none !important; letter-spacing:0 !important; }
+    /* Foco visible con teclado */
+    .stApp button:focus-visible, .stApp input:focus-visible, .stApp textarea:focus-visible{
+        outline:2px solid var(--signal) !important; outline-offset:2px !important; }
+    @media (prefers-reduced-motion: reduce){
+        *, *::before, *::after{ animation:none !important; transition:none !important; } }
+
+    /* ===================== CELULAR / TABLET (≤ 768 px) ===================== */
+    @media (max-width: 768px){
+        [data-testid="stMainBlockContainer"], .block-container{
+            padding-left:14px !important; padding-right:14px !important; padding-top:.6rem !important; }
+        /* Cifras clave en cuadrícula de 2 columnas */
+        .trow{ display:grid !important; grid-template-columns:1fr 1fr; gap:10px !important; }
+        .trow .tcard{ padding:12px 12px 11px !important; border-radius:14px !important; }
+        .trow .tcard:last-child:nth-child(odd){ grid-column:1 / -1; }
+        .tval{ font-size:clamp(20px,12cqi,30px) !important; }
+        /* Tabla de anuncios: se desliza de lado; las celdas NO se apilan */
+        .st-key-tabla_ads{ overflow-x:auto !important; -webkit-overflow-scrolling:touch;
+            overscroll-behavior-x:contain; padding-bottom:8px; }
+        .st-key-tabla_ads [data-testid="stHorizontalBlock"]{ flex-wrap:nowrap !important; }
+        .st-key-tabla_ads [data-testid="stColumn"]{ min-width:0 !important; }
+        .st-key-tabla_ads > div > [data-testid="stHorizontalBlock"],
+        .st-key-tabla_ads > [data-testid="stHorizontalBlock"],
+        .st-key-tabla_ads > div > [data-testid="stLayoutWrapper"],
+        .st-key-tabla_ads > [data-testid="stLayoutWrapper"],
+        .st-key-tabla_ads hr.rowline{ min-width:1500px !important; }
+        .st-key-tabla_ads .big, .st-key-tabla_ads .sub{ white-space:nowrap !important; }
+        .st-key-tabla_ads .big{ font-size:14px !important; }
+        /* Títulos/pestañas y controles más compactos */
+        .toptab.active,
+        [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stHorizontalBlock"] button p,
+        [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stLayoutWrapper"] button p{
+            font-size:30px !important; }
+        button[kind="segmented_control"] p, button[kind="segmented_controlActive"] p{
+            font-size:13px !important; }
+        .stButton button{ min-height:44px; }
+        /* Dashboard | Gráficos en una sola línea */
+        [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stLayoutWrapper"] [data-testid="stHorizontalBlock"],
+        [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stHorizontalBlock"]{
+            flex-wrap:nowrap !important; gap:18px !important; align-items:baseline !important; }
+        [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stLayoutWrapper"] [data-testid="stColumn"],
+        [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stHorizontalBlock"] [data-testid="stColumn"]{
+            min-width:0 !important; width:auto !important; flex:0 0 auto !important; }
+    }
+    </style>
+    """, unsafe_allow_html=True)
+
+
 def _inject_css():
     st.markdown("""
     <style>
-    @import url('https://fonts.googleapis.com/css2?family=Anton&family=Inter:wght@400;500;600;700&family=Space+Mono:wght@400;700&display=swap');
+    @import url('https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..800&family=Inter:wght@400;500;600;700&display=swap');
     /* La paleta (:root con --bg/--card/--txt/… por tema) se inyecta ANTES en
        _inject_theme_vars() según ?theme=light|dark que manda Datibot. */
     /* Contenedores TRANSPARENTES para que se vea el fondo (glow + ::before). */
@@ -3094,11 +3204,11 @@ def _inject_css():
 
     body, .stMarkdown, p, label, input, textarea, button, li, td, th{ font-family:'Inter',sans-serif; color:var(--txt); }
     /* Títulos masivos estilo editorial (Anton condensada) */
-    h1,.stMarkdown h1{ font-family:'Anton',sans-serif !important; font-weight:400 !important;
+    h1,.stMarkdown h1{ font-family:'Archivo',sans-serif !important; font-weight:400 !important;
         text-transform:uppercase; letter-spacing:-.02em; line-height:.92;
         color:var(--txt) !important; -webkit-text-fill-color:var(--txt) !important;
         background:none !important; font-size:clamp(34px,4.4vw,60px); }
-    h2,.stMarkdown h2{ font-family:'Anton',sans-serif !important; font-weight:400 !important;
+    h2,.stMarkdown h2{ font-family:'Archivo',sans-serif !important; font-weight:400 !important;
         text-transform:uppercase; letter-spacing:-.01em; color:var(--txt) !important;
         -webkit-text-fill-color:var(--txt) !important; background:none !important; }
     h3,h4,.stMarkdown h3,.stMarkdown h4{ font-family:'Inter',sans-serif !important; font-weight:600;
@@ -3118,24 +3228,24 @@ def _inject_css():
     .acc-logo{ width:42px; height:42px; border-radius:12px; flex:none;
         background:#18181B; display:flex; align-items:center; justify-content:center; }
     .acc-logo svg{ width:23px; height:23px; }
-    .acc-name{ font-family:'Anton',sans-serif; font-weight:400; font-size:18px; line-height:1;
+    .acc-name{ font-family:'Archivo',sans-serif; font-weight:400; font-size:18px; line-height:1;
         text-transform:uppercase; letter-spacing:-.01em; color:var(--txt); }
-    .acc-name small{ display:block; font-family:'Space Mono',monospace; font-size:8.5px; font-weight:400;
+    .acc-name small{ display:block; font-family:'Archivo',sans-serif; font-size:8.5px; font-weight:400;
         letter-spacing:.16em; color:var(--sub); -webkit-text-fill-color:var(--sub); margin-top:4px; }
     [data-testid="stSidebar"] h3{ color:var(--sub); text-transform:uppercase; font-size:12px;
-        letter-spacing:.12em; font-weight:600; font-family:'Space Mono',monospace; }
+        letter-spacing:.12em; font-weight:600; font-family:'Archivo',sans-serif; }
     /* "Letras" de la columna izquierda: etiquetas de filtros/inputs en mono editorial */
     [data-testid="stSidebar"] label, [data-testid="stSidebar"] label p{
-        font-family:'Space Mono',monospace !important; text-transform:uppercase;
+        font-family:'Archivo',sans-serif !important; text-transform:uppercase;
         letter-spacing:.08em; font-size:11px !important; font-weight:400 !important; color:var(--sub) !important; }
     [data-testid="stSidebar"] [data-testid="stCaptionContainer"], [data-testid="stSidebar"] small{
-        font-family:'Space Mono',monospace; color:var(--sub) !important; }
+        font-family:'Archivo',sans-serif; color:var(--sub) !important; }
     /* Encabezados de expanders del sidebar (Filtros, Cuadre…): mono uppercase */
     [data-testid="stSidebar"] [data-testid="stExpander"] summary p{
-        font-family:'Space Mono',monospace !important; text-transform:uppercase;
+        font-family:'Archivo',sans-serif !important; text-transform:uppercase;
         letter-spacing:.06em; font-size:12px !important; font-weight:700 !important; }
     /* Navegación del pie (Dashboard/Config/Bitácora): mono uppercase */
-    [data-testid="stSidebar"] .stButton>button p{ font-family:'Space Mono',monospace !important;
+    [data-testid="stSidebar"] .stButton>button p{ font-family:'Archivo',sans-serif !important;
         text-transform:uppercase; letter-spacing:.05em; font-size:12px !important; }
     [data-testid="stStatusWidget"]{ display:none !important; }
 
@@ -3194,7 +3304,7 @@ def _inject_css():
     button[kind="segmented_control"], button[data-variant="segmented_control"]{ color:var(--sub) !important;
         background:transparent !important; background-color:transparent !important;
         border:1px solid transparent !important; border-radius:9999px !important;
-        font-family:'Space Mono',monospace; text-transform:uppercase; letter-spacing:.06em; font-size:12px; }
+        font-family:'Archivo',sans-serif; text-transform:uppercase; letter-spacing:.06em; font-size:12px; }
     button[kind="segmented_control"] *{ color:var(--sub) !important; -webkit-text-fill-color:var(--sub) !important; }
     button[kind="segmented_control"]:hover, button[data-variant="segmented_control"]:hover{
         color:var(--txt) !important; background-color:rgba(255,255,255,.06) !important; }
@@ -3202,7 +3312,7 @@ def _inject_css():
     button[kind="segmented_controlActive"], button[data-variant="segmented_control"][data-selected="true"]{
         background:var(--signal) !important; background-color:var(--signal) !important; border:1px solid var(--signal) !important;
         color:#18181B !important; font-weight:700 !important; border-radius:9999px !important;
-        font-family:'Space Mono',monospace; text-transform:uppercase; letter-spacing:.06em; font-size:12px; }
+        font-family:'Archivo',sans-serif; text-transform:uppercase; letter-spacing:.06em; font-size:12px; }
     /* El texto interno (Streamlit lo pinta con el primaryColor lima -> ilegible sobre
        la píldora lima). Lo forzamos a negro. */
     button[kind="segmented_controlActive"] *,
@@ -3265,12 +3375,12 @@ def _inject_css():
     .stTabs [data-baseweb="tab-highlight"]{ background:var(--signal) !important; height:3px; }
 
     [data-testid="stAlert"]{ border-radius:14px; }
-    [data-testid="stMetricValue"]{ font-family:'Anton',sans-serif; color:var(--txt); }
-    [data-testid="stMetricLabel"]{ font-family:'Space Mono',monospace; text-transform:uppercase;
+    [data-testid="stMetricValue"]{ font-family:'Archivo',sans-serif; color:var(--txt); }
+    [data-testid="stMetricLabel"]{ font-family:'Archivo',sans-serif; text-transform:uppercase;
         letter-spacing:.08em; color:var(--sub); }
     /* Pestañas grandes arriba (DASHBOARD | GRÁFICOS) con tipografía de título Anton.
        La activa es un <div>; las inactivas son <button> estilizados como título gris. */
-    .toptab.active{ font-family:'Anton',sans-serif; text-transform:uppercase; letter-spacing:-.02em;
+    .toptab.active{ font-family:'Archivo',sans-serif; text-transform:uppercase; letter-spacing:-.02em;
         font-size:clamp(30px,4.2vw,56px); line-height:.92; color:var(--txt); }
     /* Streamlit 1.57 envuelve st.columns en stLayoutWrapper (antes stHorizontalBlock
        directo). Targeteamos AMBOS para que el toptab GRÁFICOS no caiga al estilo de
@@ -3282,7 +3392,7 @@ def _inject_css():
         justify-content:flex-start !important; transform:none !important; min-height:0 !important; }
     [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stHorizontalBlock"] button p,
     [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stLayoutWrapper"] button p{
-        font-family:'Anton',sans-serif !important; text-transform:uppercase; letter-spacing:-.02em;
+        font-family:'Archivo',sans-serif !important; text-transform:uppercase; letter-spacing:-.02em;
         font-size:clamp(30px,4.2vw,56px) !important; line-height:.92 !important; font-weight:400 !important;
         color:var(--sub) !important; }
     [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stHorizontalBlock"] button:hover p,
@@ -4580,7 +4690,7 @@ def _timer_actualizacion():
     st.markdown(
         '<style>.tb-row{display:flex;flex-wrap:wrap;align-items:center;gap:4px;margin:2px 0 4px;}'
         '.tb-pill{background:var(--card);border:1px solid var(--card-brd);'
-        "border-radius:7px;padding:2px 9px;font-size:11px;color:var(--sub);font-family:'Space Mono',monospace;}"
+        "border-radius:7px;padding:2px 9px;font-size:11px;color:var(--sub);font-family:'Archivo',sans-serif;}"
         '.tb-dot{color:var(--ter);margin:0 2px;}</style>'
         f'<div class="tb-row">{pills}</div>', unsafe_allow_html=True)
 
@@ -4668,7 +4778,7 @@ def pagina_dashboard():
         _timer_actualizacion()
     with top2:
         st.write("")
-        # Tres botones de datos, arriba a la derecha, mismo estilo (gradiente).
+        # Tres botones de datos: Recargar es la acción principal (lima); los otros dos, secundarios.
         b1, b2, b3 = st.columns(3)
         if b1.button("🔄 Recargar Facebook", use_container_width=True, type="primary",
                      help="COMPLETO y pesado (unos segundos): vuelve a descubrir cuentas, "
@@ -4677,7 +4787,7 @@ def pagina_dashboard():
                           "en el Administrador de Anuncios y quieres que aparezca aquí. La app "
                           "también lo hace sola cada 30 min."):
             _recargar_facebook()
-        if b2.button("↻ Actualizar cifras", use_container_width=True, type="primary",
+        if b2.button("↻ Actualizar cifras", use_container_width=True, type="secondary",
                      help="RÁPIDO: refresca solo el gasto/CPM/conversaciones y recalcula la "
                           "tabla, SIN volver a descubrir cuentas ni re-listar anuncios. Úsalo "
                           "para ver cifras al día sin la espera del Recargar completo."):
@@ -4687,7 +4797,7 @@ def pagina_dashboard():
             except Exception:
                 pass
             st.rerun()
-        if b3.button("🧾 Leer ventas del Sheet", use_container_width=True, type="primary",
+        if b3.button("🧾 Leer ventas del Sheet", use_container_width=True, type="secondary",
                      help="Lee Google Sheets e importa las ventas NUEVAS (no toca Facebook). "
                           "Úsalo cuando registras o editas una venta a mano en el Sheet y quieres "
                           "verla al instante, sin esperar la sincronización automática."):
@@ -4713,6 +4823,7 @@ def main():
     _inject_theme_vars()   # paleta según ?theme= (sigue el tema de Datibot)
     _gate_password()
     _inject_css()
+    _inject_responsive_css()
     # Página por query param (?pagina=…) — permite abrir la Configuración desde
     # Datibot aunque ya no esté en el menú. Se aplica una vez; luego manda la navegación.
     _qp = st.query_params.get("pagina")
