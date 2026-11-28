@@ -48,7 +48,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v154 · 2026-11-27"
+APP_VERSION = "v155 · 2026-11-27"
 
 # --------------------------------------------------------------------------- #
 #  Paleta editorial (tema "papel"). Estos colores se usan en los estilos inline
@@ -4039,36 +4039,90 @@ _BIZ_COLORS = ["#1e3a5f", "#3b2f5f", "#5f1e3a", "#1e5f4f", "#5f4a1e", "#2f5f1e",
                "#5f1e1e", "#1e2f5f", "#4a1e5f", "#5f5f1e", "#1e5f5f", "#5f2f1e"]
 
 
+@st.cache_data(ttl=600, show_spinner=False)
+def _cuentas_de_conexion(conexion_id, token, app_id, app_secret):
+    """Cuentas publicitarias que Facebook dice que tiene un Business (cache 10 min)."""
+    return fb.probar_conexion(token, app_id, app_secret)
+
+
 def _panel_cuentas():
     st.subheader("Cuentas publicitarias detectadas")
-    st.caption("El color de cada fila indica su **Business**. Así ves de un vistazo qué "
-               "cuentas pertenecen a cada uno.")
+    st.caption("Cada Business conectado aparece aquí aunque todavía no hayas cargado sus "
+               "anuncios. El color de cada fila indica su **Business**.")
     todos = db.obtener_anuncios(solo_activos=False)
-    if not todos:
-        st.info("Aún no hay cuentas. Agrega una conexión y pulsa **Recargar** en la barra lateral.")
-        return
     conexiones = db.obtener_conexiones()
-    filas = {}
+    if not todos and not conexiones:
+        st.info("Aún no hay ningún Business conectado. Agrégalo en **Conexiones (tokens)**.")
+        return
+    if st.button("Actualizar desde Facebook", icon=":material/refresh:", key="cuentas_refresh"):
+        _cuentas_de_conexion.clear()
+
+    # Anuncios ya descargados, agrupados por (Business, cuenta).
+    cargados = {}
     for a in todos:
-        c = a.get("cuenta_nombre") or "—"
-        if c not in filas:
-            filas[c] = {"Business": _alias_conexion(a.get("conexion_id"), conexiones),
-                        "Cuenta": c, "Moneda": a.get("cuenta_moneda") or "—",
-                        "Anuncios": 0, "Activos": 0}
-        filas[c]["Anuncios"] += 1
-        if _es_activo(a):
-            filas[c]["Activos"] += 1
-    df = pd.DataFrame(list(filas.values())).sort_values(["Business", "Cuenta"])
-    # Un color por Business.
-    biz = list(dict.fromkeys(df["Business"]))
-    cmap = {b: _BIZ_COLORS[i % len(_BIZ_COLORS)] for i, b in enumerate(biz)}
+        k = (str(a.get("conexion_id") or 0), a.get("cuenta_id") or a.get("cuenta_nombre") or "—")
+        d = cargados.setdefault(k, {"nombre": a.get("cuenta_nombre") or "—",
+                                    "moneda": a.get("cuenta_moneda") or "—",
+                                    "Anuncios": 0, "Activos": 0})
+        d["Anuncios"] += 1
+        d["Activos"] += 1 if _es_activo(a) else 0
 
-    def _fila_color(row):
-        col = cmap.get(row["Business"], "")
-        return [f"background-color: {col}; color: #fff"] * len(row)
+    filas, resumen, vistos = [], [], set()
+    for c in conexiones:
+        alias = _alias_conexion(c["id"], conexiones)
+        if not c.get("activo"):
+            resumen.append(("⏸️", alias, "pausado (no se consulta)"))
+            continue
+        with st.spinner(f"Consultando {alias} en Facebook…"):
+            r = _cuentas_de_conexion(c["id"], c.get("token") or "", c.get("app_id"),
+                                     c.get("app_secret"))
+        if not r.get("ok"):
+            resumen.append(("❌", alias, f"Facebook rechazó la conexión: {r.get('error')}"))
+            continue
+        cuentas = r.get("cuentas") or []
+        sin_ads = 0
+        for cta in cuentas:
+            k = (str(c["id"]), cta["act_id"])
+            vistos.add(k)
+            d = cargados.get(k, {})
+            if not d.get("Anuncios"):
+                sin_ads += 1
+            filas.append({"Business": alias, "Cuenta": cta.get("name") or cta["act_id"],
+                          "Moneda": cta.get("moneda") or d.get("moneda") or "—",
+                          "Anuncios": d.get("Anuncios", 0), "Activos": d.get("Activos", 0),
+                          "Estado": "Con anuncios" if d.get("Anuncios") else "Sin anuncios cargados"})
+        if not cuentas:
+            resumen.append(("⚠️", alias, "conectado, pero el token no ve ninguna cuenta "
+                                          "publicitaria (asígnale cuentas al usuario del sistema)"))
+        elif sin_ads == len(cuentas):
+            resumen.append(("🟡", alias, f"conectado · {len(cuentas)} cuenta(s) · aún sin anuncios: "
+                                          "pulsa **Recargar** en la barra lateral"))
+        else:
+            resumen.append(("✅", alias, f"conectado · {len(cuentas)} cuenta(s)"))
 
-    st.dataframe(df.style.apply(_fila_color, axis=1),
-                 use_container_width=True, hide_index=True)
+    # Cuentas con anuncios descargados que Facebook no listó (ENV, o ya sin acceso).
+    for k, d in cargados.items():
+        if k in vistos:
+            continue
+        filas.append({"Business": _alias_conexion(k[0], conexiones), "Cuenta": d["nombre"],
+                      "Moneda": d["moneda"], "Anuncios": d["Anuncios"], "Activos": d["Activos"],
+                      "Estado": "Con anuncios"})
+
+    for icono, alias, texto in resumen:
+        st.markdown(f"{icono} **{_html.escape(alias)}** — {texto}")
+    if not filas:
+        st.info("Ningún Business devolvió cuentas todavía.")
+    else:
+        df = pd.DataFrame(filas).sort_values(["Business", "Cuenta"])
+        biz = list(dict.fromkeys(df["Business"]))
+        cmap = {b: _BIZ_COLORS[i % len(_BIZ_COLORS)] for i, b in enumerate(biz)}
+
+        def _fila_color(row):
+            col = cmap.get(row["Business"], "")
+            return [f"background-color: {col}; color: #fff"] * len(row)
+
+        st.dataframe(df.style.apply(_fila_color, axis=1),
+                     use_container_width=True, hide_index=True)
 
     # Limpieza de anuncios de conexiones ya eliminadas (los que salían como "Conexión N").
     _cx_ids = {str(c["id"]) for c in conexiones}
