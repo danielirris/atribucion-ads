@@ -1141,19 +1141,37 @@ def _crear_adset_manual(api, act: str, src: dict, presupuesto_nat=None,
 
     if dry_run:
         return {"dry_run": True, "endpoint": f"{act}/adsets", "params": _params()}
-    try:
-        return _con_backoff(lambda: AdAccount(act, api=api).create_ad_set(params=_params()))
-    except FacebookRequestError as e:
+    # Meta acepta en conjuntos VIEJOS ajustes que ya no permite en conjuntos NUEVOS. Si
+    # rechaza la copia por uno de ellos, se reintenta sin ese campo para que Meta ponga
+    # el que sí admite. Se quita SOLO el campo culpable (uno por reintento).
+    omitir = set()
+    while True:
         try:
-            sub = e.api_error_subcode()
-        except Exception:
-            sub = None
-        msg = (getattr(e, "api_error_message", lambda: "")() or "").lower()
-        if sub == 2490408 or "performance goal" in msg or "objetivo de rendimiento" in msg:
-            _log("Adset: optimization_goal incompatible; reintento sin ese campo.")
             return _con_backoff(lambda: AdAccount(act, api=api).create_ad_set(
-                params=_params(omit=("optimization_goal", "bid_amount"))))
-        raise
+                params=_params(omit=tuple(omitir))))
+        except FacebookRequestError as e:
+            try:
+                sub = e.api_error_subcode()
+            except Exception:
+                sub = None
+            msg = (getattr(e, "api_error_message", lambda: "")() or "").lower()
+            # 1885423 — intervalo de atribución no válido para el objetivo (p. ej. 7 días
+            # después del clic en un conjunto viejo; los nuevos de mensajes solo admiten
+            # 1 día). Va PRIMERO: su mensaje dice "objetivo de rendimiento" y antes se
+            # confundía con el 2490408 y se quitaba el optimization_goal sin motivo.
+            if "attribution_spec" not in omitir and (
+                    sub == 1885423 or "atribución" in msg or "attribution" in msg):
+                _log("Adset: intervalo de atribución no admitido; reintento sin él "
+                     "(Meta pone el permitido).")
+                omitir.add("attribution_spec")
+                continue
+            # 2490408 — objetivo de rendimiento incompatible.
+            if "optimization_goal" not in omitir and (
+                    sub == 2490408 or "performance goal" in msg or "objetivo de rendimiento" in msg):
+                _log("Adset: optimization_goal incompatible; reintento sin ese campo.")
+                omitir.update(("optimization_goal", "bid_amount"))
+                continue
+            raise
 
 
 def _ads_de_adset(api, adset_id: str) -> list:
