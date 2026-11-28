@@ -1339,15 +1339,26 @@ def duplicar_objeto(nivel: str, obj_id: str, num_copias: int, presupuesto: float
         except Exception as e:
             _log(f"No pude preparar la numeración de las copias: {e}")
 
+    # Datos que la app ya tiene del original (campaña, moneda, país). Se guardan en los
+    # anuncios nuevos para que la tabla los muestre bien de inmediato: sin ellos el
+    # conjunto salía con su ID en vez del nombre hasta el siguiente "Recargar Facebook".
+    campo_orig = "adset_id" if nivel == "adset" else "campaign_id"
+    orig = next((a for a in db.obtener_anuncios(solo_activos=False)
+                 if str(a.get(campo_orig) or "") == str(obj_id)), {})
+    extra_orig = {"cuenta_moneda": orig.get("cuenta_moneda") or moneda,
+                  "cuenta_pais": orig.get("cuenta_pais"),
+                  "fecha_creacion": db.a_texto(db.ahora())}
+
     for i in range(1, num_copias + 1):
         try:
             if nivel == "adset":
                 src = _a_dict(AdSet(obj_id, api=api).api_get(fields=_ADSET_FIELDS))
                 ads_src = _ads_de_adset(api, obj_id)
+                nombre_conj = (f"{base_nombre} [{siguiente + i - 1}]" if base_nombre
+                               else f"{src.get('name') or 'Conjunto'} — copia {i}")[:390]
                 nuevo_adset = _crear_adset_manual(
-                    api, act, src, presupuesto, status, sufijo=f"— copia {i}", dry_run=dry_run,
-                    moneda=moneda,
-                    nombre=f"{base_nombre} [{siguiente + i - 1}]" if base_nombre else None)
+                    api, act, src, presupuesto, status, dry_run=dry_run,
+                    moneda=moneda, nombre=nombre_conj)
                 if dry_run:
                     resultado["exitosas"].append({"nivel": "adset", "dry_run": nuevo_adset,
                                                   "anuncios_a_recrear": len(ads_src)})
@@ -1355,6 +1366,8 @@ def duplicar_objeto(nivel: str, obj_id: str, num_copias: int, presupuesto: float
                 nuevo_adset_id = _a_dict(nuevo_adset).get("id")
                 if not nuevo_adset_id:
                     raise RuntimeError("No se pudo crear el conjunto nuevo.")
+                camp_id = src.get("campaign_id")
+                es_cbo = _campaign_es_cbo(api, camp_id)
                 creados, fallos_ad = 0, []
                 for a in ads_src:
                     try:
@@ -1365,7 +1378,12 @@ def duplicar_objeto(nivel: str, obj_id: str, num_copias: int, presupuesto: float
                         db.upsert_anuncio(nid, a['name'],
                                           adset_id=nuevo_adset_id, activo=1 if activar else 0,
                                           effective_status=status, conexion_id=conexion_id,
-                                          cuenta_id=cuenta_id, cuenta_nombre=cuenta_nombre)
+                                          cuenta_id=cuenta_id, cuenta_nombre=cuenta_nombre,
+                                          adset_nombre=nombre_conj, campaign_id=camp_id,
+                                          campaign_nombre=orig.get("campaign_nombre"),
+                                          budget_nivel="campaign" if es_cbo else "adset",
+                                          budget_obj_id=camp_id if es_cbo else nuevo_adset_id,
+                                          **extra_orig)
                         db.abrir_periodo(nid, float(presupuesto))
                     except FacebookRequestError as e:
                         fallos_ad.append(_fmt_fb_error(e))
@@ -1402,9 +1420,10 @@ def duplicar_objeto(nivel: str, obj_id: str, num_copias: int, presupuesto: float
                     asrc = _a_dict(asrc_obj)
                     src_adset_id = str(asrc.get("id") or "")
                     asrc["campaign_id"] = nueva_camp_id   # colgar de la nueva campaña
+                    nombre_as = f"{asrc.get('name') or 'Conjunto'} — copia"[:390]
                     nuevo_as = _crear_adset_manual(api, act, asrc,
                                                    None if es_cbo else presupuesto, status,
-                                                   moneda=moneda)
+                                                   moneda=moneda, nombre=nombre_as)
                     nuevo_as_id = _a_dict(nuevo_as).get("id")
                     if not nuevo_as_id:
                         continue
@@ -1417,7 +1436,12 @@ def duplicar_objeto(nivel: str, obj_id: str, num_copias: int, presupuesto: float
                             db.upsert_anuncio(nid, a['name'], adset_id=nuevo_as_id,
                                               activo=1 if activar else 0, effective_status=status,
                                               conexion_id=conexion_id, cuenta_id=cuenta_id,
-                                              cuenta_nombre=cuenta_nombre)
+                                              cuenta_nombre=cuenta_nombre,
+                                              adset_nombre=nombre_as, campaign_id=nueva_camp_id,
+                                              campaign_nombre=cp["name"],
+                                              budget_nivel="campaign" if es_cbo else "adset",
+                                              budget_obj_id=nueva_camp_id if es_cbo else nuevo_as_id,
+                                              **extra_orig)
                             db.abrir_periodo(nid, float(presupuesto))
                         except FacebookRequestError as e:
                             _log(f"Anuncio (copia de campaña) falló: {_fmt_fb_error(e)}")
