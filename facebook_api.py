@@ -1358,11 +1358,11 @@ def duplicar_objeto(nivel: str, obj_id: str, num_copias: int, presupuesto: float
                 creados, fallos_ad = 0, []
                 for a in ads_src:
                     try:
-                        nad = _crear_ad_manual(api, act, f"{a['name']} — copia {i}",
+                        nad = _crear_ad_manual(api, act, a['name'],
                                                nuevo_adset_id, a["creative_id"], status)
                         nid = _a_dict(nad).get("id")
                         creados += 1
-                        db.upsert_anuncio(nid, f"{a['name']} — copia {i}",
+                        db.upsert_anuncio(nid, a['name'],
                                           adset_id=nuevo_adset_id, activo=1 if activar else 0,
                                           effective_status=status, conexion_id=conexion_id,
                                           cuenta_id=cuenta_id, cuenta_nombre=cuenta_nombre)
@@ -1411,10 +1411,10 @@ def duplicar_objeto(nivel: str, obj_id: str, num_copias: int, presupuesto: float
                     conjuntos += 1
                     for a in _ads_de_adset(api, src_adset_id):
                         try:
-                            nad = _crear_ad_manual(api, act, f"{a['name']} — copia",
+                            nad = _crear_ad_manual(api, act, a['name'],
                                                    nuevo_as_id, a["creative_id"], status)
                             nid = _a_dict(nad).get("id")
-                            db.upsert_anuncio(nid, f"{a['name']} — copia", adset_id=nuevo_as_id,
+                            db.upsert_anuncio(nid, a['name'], adset_id=nuevo_as_id,
                                               activo=1 if activar else 0, effective_status=status,
                                               conexion_id=conexion_id, cuenta_id=cuenta_id,
                                               cuenta_nombre=cuenta_nombre)
