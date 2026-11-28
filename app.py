@@ -8,6 +8,8 @@ Ejecutar con:
 """
 import base64
 import os
+import copy
+import threading
 import time
 import json
 import html as _html
@@ -48,7 +50,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v155 · 2026-11-27"
+APP_VERSION = "v157 · 2026-11-27"
 
 # --------------------------------------------------------------------------- #
 #  Paleta editorial (tema "papel"). Estos colores se usan en los estilos inline
@@ -268,12 +270,71 @@ def _fecha_corta(iso):
     return f"{d.day:02d} {meses[d.month - 1]} {d.year}"
 
 
-@st.cache_data(ttl=INSIGHTS_TTL, show_spinner=False)
-def _insights_cache(date_preset: str, nivel: str = "ad",
-                    since: str = "", until: str = ""):
-    """Cachea los insights de Facebook (gasto/CPM/conversaciones) por rango y nivel.
-    Frescura = FB_INSIGHTS_TTL (10 min por defecto). Registra la hora del último
-    llamado real para mostrar al usuario qué tan fresco está el gasto."""
+@st.cache_resource
+def _swr_almacen():
+    """Almacén compartido (sobrevive a los reruns) de los datos de Facebook."""
+    return {"datos": {}, "lock": threading.Lock()}
+
+
+class _CacheFB:
+    """Caché "sirve lo último y refresca por detrás" para las lecturas de Facebook.
+
+    Antes eran @st.cache_data(ttl=10 min): al vencer, el SIGUIENTE clic (Info,
+    Presupuesto, Duplicar, el interruptor…) se quedaba esperando a que se descargara
+    otra vez el gasto de TODAS las cuentas de todos los Business, y la pantalla
+    quedaba gris (parecía que los botones no funcionaban). Ahora, si el dato está
+    vencido se devuelve el último al instante y se refresca en un hilo aparte; solo
+    la primera carga (o tras "Actualizar cifras"/"Recargar") espera a Facebook.
+    """
+
+    def __init__(self, nombre, fn, ttl):
+        self.nombre, self.fn, self.ttl = nombre, fn, ttl
+
+    def _traer(self, args):
+        t = time.time()
+        val = self.fn(*args)
+        print(f"[perf] Facebook {self.nombre}{args}: {time.time() - t:.1f}s", flush=True)
+        return val
+
+    def _refrescar(self, clave, args):
+        alm = _swr_almacen()
+        try:
+            val = self._traer(args)
+            with alm["lock"]:
+                alm["datos"][clave] = {"ts": time.time(), "val": val, "refrescando": False}
+        except Exception as e:
+            print(f"[perf] Facebook {self.nombre}{args}: falló el refresco ({e})", flush=True)
+            with alm["lock"]:
+                if clave in alm["datos"]:
+                    alm["datos"][clave]["refrescando"] = False
+
+    def __call__(self, *args):
+        alm = _swr_almacen()
+        clave = (self.nombre,) + tuple(args)
+        with alm["lock"]:
+            e = alm["datos"].get(clave)
+            lanzar = bool(e) and time.time() - e["ts"] >= self.ttl and not e["refrescando"]
+            if lanzar:
+                e["refrescando"] = True
+        if e is not None:
+            if lanzar:
+                threading.Thread(target=self._refrescar, args=(clave, args), daemon=True).start()
+            return copy.deepcopy(e["val"])
+        val = self._traer(args)
+        with alm["lock"]:
+            alm["datos"][clave] = {"ts": time.time(), "val": val, "refrescando": False}
+        return copy.deepcopy(val)
+
+    def clear(self):
+        alm = _swr_almacen()
+        with alm["lock"]:
+            for k in [k for k in alm["datos"] if k[0] == self.nombre]:
+                del alm["datos"][k]
+
+
+def _insights_fb(date_preset: str, nivel: str = "ad", since: str = "", until: str = ""):
+    """Insights de Facebook (gasto/CPM/conversaciones) por rango y nivel. Registra la
+    hora del último llamado real para mostrar qué tan fresco está el gasto."""
     tr = {"since": since, "until": until} if (since and until) else None
     res = fb.obtener_insights(date_preset, nivel, time_range=tr)
     try:
@@ -283,18 +344,12 @@ def _insights_cache(date_preset: str, nivel: str = "ad",
     return res
 
 
-@st.cache_data(ttl=INSIGHTS_TTL, show_spinner=False)
-def _gasto_diario_cache(date_preset: str = "last_7d"):
-    """Cachea el gasto diario por anuncio (últimos 7 días) para el mini gráfico
-    de cada fila. Misma frescura que los insights (FB_INSIGHTS_TTL)."""
-    return fb.gasto_diario_todos(date_preset)
-
-
-@st.cache_data(ttl=INSIGHTS_TTL, show_spinner=False)
-def _gasto_lifetime_cache():
-    """Gasto acumulado (lifetime) por anuncio, para 'gasto desde el último cambio'
-    con el método snapshot (gasto_actual - snapshot)."""
-    return fb.gasto_lifetime_todos()
+# Gasto diario por anuncio (mini gráfico de cada fila) y gasto acumulado (lifetime,
+# para "gasto desde el último cambio"). Misma frescura que los insights.
+_insights_cache = _CacheFB("insights", _insights_fb, INSIGHTS_TTL)
+_gasto_diario_cache = _CacheFB("gasto_diario", lambda date_preset="last_7d": fb.gasto_diario_todos(date_preset),
+                               INSIGHTS_TTL)
+_gasto_lifetime_cache = _CacheFB("gasto_lifetime", lambda: fb.gasto_lifetime_todos(), INSIGHTS_TTL)
 
 
 def _cambiar_periodo_snapshot(ad_ids, nativo):
@@ -1077,10 +1132,11 @@ def _rango_actual(ahora):
     return dp, "", "", cut, tope
 
 
-@st.cache_data(ttl=900, show_spinner=False)
-def _gasto_pais_cache(date_preset: str, since: str = "", until: str = ""):
-    tr = {"since": since, "until": until} if (since and until) else None
-    return fb.gasto_por_pais(date_preset, tr)
+_gasto_pais_cache = _CacheFB(
+    "gasto_pais",
+    lambda date_preset, since="", until="": fb.gasto_por_pais(
+        date_preset, {"since": since, "until": until} if (since and until) else None),
+    900)
 
 
 def seccion_por_pais():
@@ -1348,8 +1404,49 @@ def seccion_vista_general():
     _barra_acciones_conjunto(filas)
     # Contenedor con key -> clase .st-key-tabla_ads: en celular la tabla se desliza
     # de lado en vez de apilar cada celda (ver _inject_responsive_css).
+    filas_pag, pag, paginas, total, tam = _paginar(filas, nivel)
+    if paginas > 1:
+        ini = (pag - 1) * tam
+        st.caption(f"Mostrando {ini + 1}–{ini + len(filas_pag)} de {total} · página {pag} de {paginas}")
     with st.container(key="tabla_ads"):
-        _render_lista_nativa(filas, nivel)
+        _render_lista_nativa(filas_pag, nivel)
+    _controles_pagina(pag, paginas, total)
+
+
+# Paginación de la tabla. Sin ella, "Apagados" (o "Todos") dibujaba TODOS los anuncios
+# de la historia: cientos de filas con casilla, interruptor, 3 botones y mini gráfico.
+# El navegador tardaba más de un minuto en pintarlas y, mientras tanto, ningún botón
+# respondía (Info, Presupuesto, Duplicar, el interruptor). Los totales de arriba siguen
+# calculándose con TODAS las filas; solo se dibujan las de la página actual.
+_TAMANOS_PAGINA = [25, 50, 100]
+
+
+def _paginar(filas, nivel):
+    total = len(filas)
+    tam = st.session_state.get("tabla_tam", _TAMANOS_PAGINA[0])
+    firma = (nivel, st.session_state.get("f_estado"), total, tam)
+    if st.session_state.get("_tabla_firma") != firma:   # cambió el filtro → página 1
+        st.session_state["_tabla_firma"] = firma
+        st.session_state["tabla_pag"] = 1
+    paginas = max(1, -(-total // tam))
+    pag = min(max(1, int(st.session_state.get("tabla_pag", 1))), paginas)
+    st.session_state["tabla_pag"] = pag
+    return filas[(pag - 1) * tam: pag * tam], pag, paginas, total, tam
+
+
+def _controles_pagina(pag, paginas, total):
+    if total <= _TAMANOS_PAGINA[0]:
+        return
+    c = st.columns([1.1, 1.1, 2.4, 1.4], vertical_alignment="bottom")
+    if c[0].button("◀ Anterior", key="pag_ant", disabled=pag <= 1, use_container_width=True):
+        st.session_state["tabla_pag"] = pag - 1
+        st.rerun()
+    if c[1].button("Siguiente ▶", key="pag_sig", disabled=pag >= paginas, use_container_width=True):
+        st.session_state["tabla_pag"] = pag + 1
+        st.rerun()
+    c[2].markdown(f"<div style='padding-bottom:8px;color:var(--sub)'>Página <b>{pag}</b> de "
+                  f"<b>{paginas}</b> · {total} filas</div>", unsafe_allow_html=True)
+    c[3].selectbox("Filas por página", _TAMANOS_PAGINA, key="tabla_tam")
 
 
 # Columnas ordenables: etiqueta -> (clave del dato, es_texto)
@@ -4995,6 +5092,7 @@ def pagina_dashboard():
 #  Entrada principal (navegación por páginas)
 # --------------------------------------------------------------------------- #
 def main():
+    _t_rerun = time.time()
     _inject_theme_vars()   # paleta según ?theme= (sigue el tema de Datibot)
     _gate_password()
     _inject_css()
@@ -5027,6 +5125,7 @@ def main():
     # La navegación va al FINAL para que quede al pie de la barra lateral,
     # debajo de los paneles (filtros, registrar venta, IA, cuadre).
     _sidebar_nav(pagina)
+    print(f"[perf] rerun {pagina}: {time.time() - _t_rerun:.1f}s", flush=True)
 
 
 main()
