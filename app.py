@@ -50,7 +50,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v159 · 2026-11-27"
+APP_VERSION = "v160 · 2026-11-27"
 
 # --------------------------------------------------------------------------- #
 #  Paleta editorial (tema "papel"). Estos colores se usan en los estilos inline

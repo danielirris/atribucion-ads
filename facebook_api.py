@@ -20,6 +20,7 @@ una sola cuenta, se usa esa como conexión implícita (conexion_id = 0).
 Nada tumba la app: los errores por conexión/cuenta se acumulan y se muestran.
 """
 import os
+import re
 import threading
 import traceback
 from typing import Optional
@@ -1108,9 +1109,30 @@ def _campaign_es_cbo(api, campaign_id) -> bool:
         return False
 
 
+_RE_NUM_COPIA = re.compile(r"\s*\[(\d+)\]\s*$")
+
+
+def _nombre_base_y_siguiente(api, campaign_id, nombre) -> tuple:
+    """Para nombrar copias "Nombre [n]": devuelve el nombre sin su "[n]" final y el
+    siguiente número libre entre los conjuntos de la MISMA campaña. Así, si ya existen
+    "Nombre [1]" y "Nombre [2]", la próxima copia es "Nombre [3]" (y copiar
+    "Nombre [2]" da "Nombre [3]", no "Nombre [2] [1]")."""
+    base = _RE_NUM_COPIA.sub("", nombre or "Conjunto").strip() or "Conjunto"
+    mayor = 0
+    try:
+        for a in Campaign(campaign_id, api=api).get_ad_sets(fields=["name"], params={"limit": 500}):
+            n = _a_dict(a).get("name") or ""
+            m = _RE_NUM_COPIA.search(n)
+            if m and _RE_NUM_COPIA.sub("", n).strip() == base:
+                mayor = max(mayor, int(m.group(1)))
+    except Exception as e:
+        _log(f"No pude leer los conjuntos de la campaña {campaign_id} para numerar: {e}")
+    return base, mayor + 1
+
+
 def _crear_adset_manual(api, act: str, src: dict, presupuesto_nat=None,
                         status: str = "PAUSED", sufijo: str = "— copia",
-                        dry_run: bool = False, moneda=None):
+                        dry_run: bool = False, moneda=None, nombre: Optional[str] = None):
     """PASO 3 — reconstruye un conjunto con los mismos ajustes del origen.
     Reglas: nunca daily+lifetime a la vez; si la campaña es CBO no se manda
     presupuesto; start_time en el pasado se omite; targeting/promoted_object
@@ -1119,7 +1141,7 @@ def _crear_adset_manual(api, act: str, src: dict, presupuesto_nat=None,
     es_cbo = _campaign_es_cbo(api, src.get("campaign_id"))
 
     def _params(omit=()):
-        p = {"name": f"{src.get('name') or 'Conjunto'} {sufijo}"[:390],
+        p = {"name": (nombre or f"{src.get('name') or 'Conjunto'} {sufijo}")[:390],
              "campaign_id": src.get("campaign_id"), "status": status}
         for k in ("billing_event", "optimization_goal", "bid_amount", "bid_strategy",
                   "targeting", "promoted_object", "attribution_spec", "destination_type"):
@@ -1307,14 +1329,25 @@ def duplicar_objeto(nivel: str, obj_id: str, num_copias: int, presupuesto: float
     status = "ACTIVE" if activar else "PAUSED"
     etiqueta = "conjunto" if nivel == "adset" else "campaña"
 
+    # Conjuntos: las copias se llaman "Nombre [n]" siguiendo la numeración que ya haya.
+    base_nombre, siguiente = None, 1
+    if nivel == "adset":
+        try:
+            s0 = _a_dict(AdSet(obj_id, api=api).api_get(fields=["name", "campaign_id"]))
+            base_nombre, siguiente = _nombre_base_y_siguiente(api, s0.get("campaign_id"),
+                                                              s0.get("name"))
+        except Exception as e:
+            _log(f"No pude preparar la numeración de las copias: {e}")
+
     for i in range(1, num_copias + 1):
         try:
             if nivel == "adset":
                 src = _a_dict(AdSet(obj_id, api=api).api_get(fields=_ADSET_FIELDS))
                 ads_src = _ads_de_adset(api, obj_id)
-                nuevo_adset = _crear_adset_manual(api, act, src, presupuesto, status,
-                                                  sufijo=f"— copia {i}", dry_run=dry_run,
-                                                  moneda=moneda)
+                nuevo_adset = _crear_adset_manual(
+                    api, act, src, presupuesto, status, sufijo=f"— copia {i}", dry_run=dry_run,
+                    moneda=moneda,
+                    nombre=f"{base_nombre} [{siguiente + i - 1}]" if base_nombre else None)
                 if dry_run:
                     resultado["exitosas"].append({"nivel": "adset", "dry_run": nuevo_adset,
                                                   "anuncios_a_recrear": len(ads_src)})
