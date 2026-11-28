@@ -4,6 +4,10 @@
 # invisibles, calendario/menús mal). 1.57.0 es la versión contra la que está verificado
 # todo el CSS. NO desfijar sin volver a verificar el tema oscuro widget por widget.
 streamlit==1.57.0
+# Streamlit 1.57 acepta cualquier starlette >=0.40, pero starlette 1.x (2026-11) rompe la entrega
+# de archivos binarios: /favicon.png, /app/static/*.png y los archivos del propio frontend
+# respondían 500 ("Expected ASGI message 'http.response.start'"). Con 0.52 funciona.
+starlette<1.0
 pandas>=2.0
 openpyxl>=3.1
 watchdog>=3.0
