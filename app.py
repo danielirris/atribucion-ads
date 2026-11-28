@@ -6,6 +6,7 @@ de presupuesto.
 Ejecutar con:
     streamlit run app.py
 """
+import base64
 import os
 import time
 import json
@@ -32,10 +33,22 @@ import gsheets as gs
 import fx
 import ia
 
-st.set_page_config(page_title="Ads Command Center", layout="wide")
+# Favicon: hexágono lima con la línea de crecimiento (static/favicon_gen.py lo regenera).
+# Va incrustado como data: URI porque Streamlit 1.57 responde 500 al servir archivos binarios
+# (/media, /app/static/*.png y su propio /favicon.png), y la pestaña quedaba sin ícono.
+def _favicon():
+    ruta = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "favicon.png")
+    try:
+        with open(ruta, "rb") as f:
+            return "data:image/png;base64," + base64.b64encode(f.read()).decode()
+    except OSError:
+        return None
+
+
+st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v153 · 2026-11-26"
+APP_VERSION = "v154 · 2026-11-27"
 
 # --------------------------------------------------------------------------- #
 #  Paleta editorial (tema "papel"). Estos colores se usan en los estilos inline
