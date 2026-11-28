@@ -50,7 +50,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v157 · 2026-11-27"
+APP_VERSION = "v158 · 2026-11-27"
 
 # --------------------------------------------------------------------------- #
 #  Paleta editorial (tema "papel"). Estos colores se usan en los estilos inline
@@ -273,7 +273,7 @@ def _fecha_corta(iso):
 @st.cache_resource
 def _swr_almacen():
     """Almacén compartido (sobrevive a los reruns) de los datos de Facebook."""
-    return {"datos": {}, "lock": threading.Lock()}
+    return {"datos": {}, "en_curso": {}, "lock": threading.Lock()}
 
 
 class _CacheFB:
@@ -308,6 +308,36 @@ class _CacheFB:
                 if clave in alm["datos"]:
                     alm["datos"][clave]["refrescando"] = False
 
+    def _cargar(self, args):
+        """Descarga y guarda. Si otra descarga de la MISMA clave ya está en curso (p. ej. el
+        precalentado en paralelo), la espera en vez de repetir la llamada a Facebook."""
+        alm = _swr_almacen()
+        clave = (self.nombre,) + tuple(args)
+        with alm["lock"]:
+            e = alm["datos"].get(clave)
+            if e is not None:
+                return e["val"]
+            ev = alm["en_curso"].get(clave)
+            dueno = ev is None
+            if dueno:
+                ev = alm["en_curso"][clave] = threading.Event()
+        if not dueno:
+            ev.wait(timeout=180)
+            with alm["lock"]:
+                e = alm["datos"].get(clave)
+            if e is not None:
+                return e["val"]
+            return self._cargar(args)          # la otra descarga falló: intentar de nuevo
+        try:
+            val = self._traer(args)
+            with alm["lock"]:
+                alm["datos"][clave] = {"ts": time.time(), "val": val, "refrescando": False}
+            return val
+        finally:
+            with alm["lock"]:
+                alm["en_curso"].pop(clave, None)
+            ev.set()
+
     def __call__(self, *args):
         alm = _swr_almacen()
         clave = (self.nombre,) + tuple(args)
@@ -320,10 +350,7 @@ class _CacheFB:
             if lanzar:
                 threading.Thread(target=self._refrescar, args=(clave, args), daemon=True).start()
             return copy.deepcopy(e["val"])
-        val = self._traer(args)
-        with alm["lock"]:
-            alm["datos"][clave] = {"ts": time.time(), "val": val, "refrescando": False}
-        return copy.deepcopy(val)
+        return copy.deepcopy(self._cargar(args))
 
     def clear(self):
         alm = _swr_almacen()
@@ -1137,6 +1164,53 @@ _gasto_pais_cache = _CacheFB(
     lambda date_preset, since="", until="": fb.gasto_por_pais(
         date_preset, {"since": since, "until": until} if (since and until) else None),
     900)
+
+
+def _llamadas_dashboard(date_preset, since, until):
+    """Las 4 descargas de Facebook que necesita el Dashboard para un rango."""
+    return [(_gasto_pais_cache, (date_preset, since, until)),
+            (_insights_cache, (date_preset, "ad", since, until)),
+            (_gasto_diario_cache, ("last_7d",)),
+            (_gasto_lifetime_cache, ())]
+
+
+def _precalentar_fb(llamadas, esperar=True):
+    """Descarga EN PARALELO las que aún no estén guardadas. Antes iban una tras otra
+    (país 4,9 s + insights 6,4 s + 7 días 4,6 s + acumulado 8,2 s ≈ 24 s); en paralelo
+    tarda lo que la más lenta."""
+    from concurrent.futures import ThreadPoolExecutor
+    alm = _swr_almacen()
+    with alm["lock"]:
+        faltan = [(c, a) for c, a in llamadas if (c.nombre,) + tuple(a) not in alm["datos"]]
+    if len(faltan) < 2:
+        return                                   # 0 o 1: no vale la pena paralelizar
+    ex = ThreadPoolExecutor(max_workers=len(faltan))
+    futs = [ex.submit(c._cargar, a) for c, a in faltan]
+    ex.shutdown(wait=False)
+    if esperar:
+        for f in futs:
+            try:
+                f.result()
+            except Exception:
+                pass                             # el llamado normal reintenta y muestra el error
+
+
+def _hay_conexion_fb():
+    try:
+        return bool(fb.SDK_DISPONIBLE and fb._conexiones_efectivas())
+    except Exception:
+        return False
+
+
+@st.cache_resource(show_spinner=False)
+def _precalentar_al_arrancar(date_preset, since, until):
+    """Una vez por proceso, en cuanto alguien abre la app (aunque sea el login), empieza a
+    descargar por detrás los datos del Dashboard. Así, al entrar, ya están listos."""
+    if _hay_conexion_fb():
+        threading.Thread(target=_precalentar_fb,
+                         args=(_llamadas_dashboard(date_preset, since, until),),
+                         daemon=True).start()
+    return True
 
 
 def seccion_por_pais():
@@ -5094,6 +5168,10 @@ def pagina_dashboard():
 def main():
     _t_rerun = time.time()
     _inject_theme_vars()   # paleta según ?theme= (sigue el tema de Datibot)
+    try:
+        _precalentar_al_arrancar(*_rango_actual(db.ahora())[:3])
+    except Exception:
+        pass
     _gate_password()
     _inject_css()
     _inject_responsive_css()
@@ -5107,6 +5185,8 @@ def main():
     # 'configuracion' sigue siendo válida aunque esté OCULTA del menú (se abre desde Datibot).
     if pagina not in _PAGINAS and pagina != "configuracion":
         pagina = "dashboard"
+    if pagina == "dashboard" and _hay_conexion_fb():
+        _precalentar_fb(_llamadas_dashboard(*_rango_actual(db.ahora())[:3]))
     sidebar_estado(pagina)
     if pagina == "configuracion":
         pagina_configuracion()
