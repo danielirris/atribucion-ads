@@ -20,8 +20,10 @@ gatherUsageStats = false
 # El tema real lo controla el CSS por variables (?theme=light|dark que manda
 # Datibot). Aquí dejamos la base CLARA (el default de Datibot / caso común).
 base = "light"
-primaryColor = "#D7FF3A"
-backgroundColor = "#F3F1EC"
+# Gris neutro a propósito: el acento lo pone la paleta elegida (--signal / --acc). Si algún
+# control no está cubierto por el CSS, sale gris y no con el color de otra paleta.
+primaryColor = "#6B6E76"
+backgroundColor = "#FAFAF8"
 secondaryBackgroundColor = "#FFFFFF"
-textColor = "#18181B"
+textColor = "#16171A"
 font = "sans serif"

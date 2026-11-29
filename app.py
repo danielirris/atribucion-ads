@@ -13,7 +13,6 @@ import threading
 import time
 import json
 import html as _html
-import urllib.parse as _urlparse
 from datetime import datetime, timedelta
 
 # Frescura del gasto/insights de Facebook (segundos). Configurable por entorno.
@@ -50,7 +49,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v162 · 2026-11-27"
+APP_VERSION = "v163 · 2026-11-29"
 
 # --------------------------------------------------------------------------- #
 #  Paleta editorial (tema "papel"). Estos colores se usan en los estilos inline
@@ -60,7 +59,7 @@ C_PAPER = "var(--bg)"     # fondo papel
 C_INK = "var(--txt)"    # texto principal (tinta) — variable de tema (negro en claro, claro en oscuro)
 C_MUTED = "var(--sub)"  # texto secundario — variable de tema
 C_LINE = "var(--card-brd)"      # bordes/hairlines sobre papel
-C_SIGNAL = "var(--signal)"    # acento neón (lima)
+C_SIGNAL = "var(--signal)"    # acento de la paleta
 C_OK = "var(--c-green)"        # verde legible sobre papel
 
 # HEX por tema para Plotly y SVGs inline. Plotly pinta a canvas/SVG y NO resuelve
@@ -71,30 +70,11 @@ TXT_HEX = "#ece9df"     # texto/marcas de gráfica (equivale a --txt)
 GRID_HEX = "#2f3427"    # rejilla/ejes de gráfica (equivale a --card-brd)
 TER_HEX = "#a3a396"     # gris terciario para SVGs (roas None, etc.; equivale a --sub)
 
-# --------------------------------------------------------------------------- #
-#  Patrón de ondas SVG (marca de agua tecnológica en la parte superior).
-#  Líneas Bézier finas en neón a baja opacidad, con máscara que las desvanece
-#  hacia abajo. Se codifica como data-URI para usarlo como capa de background.
-# --------------------------------------------------------------------------- #
-_WAVES_SVG = (
-    "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1440 400' preserveAspectRatio='none'>"
-    "<defs><linearGradient id='f' x1='0' y1='0' x2='0' y2='1'>"
-    "<stop offset='0.35' stop-color='white'/><stop offset='1' stop-color='black'/>"
-    "</linearGradient><mask id='m'><rect width='1440' height='400' fill='url(#f)'/></mask></defs>"
-    "<g fill='none' stroke='#B6E400' stroke-width='0.8' mask='url(#m)'>"
-    "<path d='M0 80 C 240 20 480 150 720 85 S 1200 20 1440 95' opacity='0.55'/>"
-    "<path d='M0 120 C 260 60 520 190 760 115 S 1220 60 1440 135' opacity='0.50'/>"
-    "<path d='M0 160 C 300 100 560 230 820 155 S 1240 100 1440 175' opacity='0.45'/>"
-    "<path d='M0 200 C 220 140 500 270 760 195 S 1180 140 1440 215' opacity='0.42'/>"
-    "<path d='M0 245 C 320 185 600 315 880 235 S 1260 185 1440 260' opacity='0.38'/>"
-    "<path d='M0 295 C 260 235 540 365 800 285 S 1220 235 1440 310' opacity='0.34'/>"
-    "<path d='M0 345 C 300 290 580 410 840 335 S 1250 285 1440 360' opacity='0.30'/>"
-    "</g></svg>"
-)
-_WAVES_URI = "data:image/svg+xml," + _urlparse.quote(_WAVES_SVG)
-# Colores semánticos (verde/rojo/ámbar/azul/púrpura/cian). Los fija _inject_theme_vars()
+# Colores con significado (verde gana, rojo pierde, ámbar atención). Los fija _inject_theme_vars()
 # según el tema: en oscuro se usan tintes más claros para que contrasten (>= 4.5:1).
-C_GREEN, C_RED, C_AMBER, C_BLUE, C_PURPLE, C_CYAN = "#1F8A4C", "#E11D48", "#B45309", "#1D4ED8", "#6D28D9", "#0E7490"
+C_GREEN, C_RED, C_AMBER, C_BLUE, C_PURPLE, C_CYAN = "#15753A", "#C8283D", "#8F5200", "#2448D6", "#52545A", "#52545A"
+# Series de las gráficas: el acento es SIEMPRE ingresos/ventas; el neutro, gasto o comparación.
+ACC_HEX, NEU_HEX = "#2448D6", "rgba(22,23,26,.46)"
 SUB_HEX = "#71717A"
 C_WARN, C_BAD = C_AMBER, C_RED   # alias históricos
 
@@ -162,17 +142,34 @@ def _roas_color(r):
     return C_BAD              # malo → crimson
 
 
-def _roas_pill(r):
-    """Badge tipo pill para el ROAS sobre papel: verde / ámbar / rojo (tinta legible)."""
-    r = r or 0.0
-    if r > 2:
-        bg, c = "rgba(31,138,76,.15)", C_GREEN     # bueno → verde normal
-    elif r >= 1:
-        bg, c = "rgba(245,158,11,.16)", C_WARN
-    else:
-        bg, c = "rgba(225,29,72,.14)", C_BAD
-    return (f'<span style="display:inline-block;padding:3px 9px;border-radius:8px;'
-            f'background:{bg};color:{c};font-weight:700;font-size:15px">{r:.2f}x</span>')
+def _x(v) -> str:
+    """ROAS con coma decimal, como el resto de las cifras: 1,25x."""
+    return f"{float(v or 0):.2f}x".replace(".", ",")
+
+
+def _pct(v, dec=2) -> str:
+    """Porcentaje con coma decimal: 1,22%."""
+    return f"{float(v or 0):.{dec}f}%".replace(".", ",")
+
+
+def _equilibrio_html(roas) -> str:
+    """La línea de equilibrio: el corte del centro es ROAS 1,00x (ingresos = gasto) y el
+    punto dice de qué lado está el anuncio. A la izquierda pierde; a la derecha gana."""
+    r = max(0.0, float(roas or 0))
+    cls = "gana" if r >= 2 else "medio" if r >= 1 else "pierde"
+    lado = "por encima" if r >= 1 else "por debajo"
+    return (f'<span class="eq" role="img" title="ROAS {_x(r)}, {lado} del equilibrio (1,00x)" '
+            f'aria-label="ROAS {_x(r)}, {lado} del equilibrio">'
+            f'<i class="{cls}" style="left:{min(r, 2.0) * 50:.0f}%"></i></span>')
+
+
+def _roas_cell(roas, gasto) -> str:
+    """ROAS de una fila con su línea de equilibrio. Sin gasto no hay nada que comparar."""
+    if not gasto or gasto <= 0:
+        return f'<div class="big" style="color:var(--sub)">{_x(roas)}</div>'
+    r = roas or 0.0
+    cls = "gana-t" if r >= 2 else "medio-t" if r >= 1 else "pierde-t"
+    return f'<div class="big {cls}">{_x(r)}</div>{_equilibrio_html(r)}'
 
 
 def _spark_svg(serie, color="#22c55e", w=78, h=26):
@@ -205,17 +202,13 @@ def _salud_color_vivo(r):
     return C_BAD              # rojo
 
 
-def _spark_bars(serie, color=C_OK, w=82, h=28, linea=None, linea_color=None):
-    """Mini-gráfica de BARRAS (una barra por día) para la facturación diaria, con
-    una LÍNEA opcional encima (p. ej. el gasto). Barras y línea comparten la misma
-    escala (el máximo de ambas series), así se ven a la par: si la línea de gasto
-    queda por DEBAJO de las barras, el anuncio va en ganancia ese día. Los días en
-    0 de facturación se dibujan como una barra mínima gris."""
-    # La línea de gasto sigue el tema (TXT_HEX): en claro es tinta, en oscuro es claro.
-    # (No puede ir como default del argumento: Python lo fijaría al DEFINIR la función,
-    # antes de que _inject_theme_vars ajuste TXT_HEX al tema real.)
-    if linea_color is None:
-        linea_color = TXT_HEX
+def _spark_bars(serie, color=None, w=72, h=28, linea=None, linea_color=None):
+    """Mini-gráfica de una fila: barras = ingresos de cada día (acento) y línea = gasto
+    (neutro), en la misma escala. Si la línea va por DEBAJO de la barra, ese día hubo
+    ganancia. Mismos colores que la gráfica de Gráficos."""
+    # Se leen aquí (no como valor por defecto): _inject_theme_vars los cambia con el tema.
+    color = color or ACC_HEX
+    linea_color = linea_color or TXT_HEX
     vals = [max(0.0, float(x or 0)) for x in (serie or [])]
     lvals = [max(0.0, float(x or 0)) for x in (linea or [])] if linea is not None else []
     n = max(len(vals), len(lvals))
@@ -224,37 +217,19 @@ def _spark_bars(serie, color=C_OK, w=82, h=28, linea=None, linea_color=None):
     hi = max((vals + lvals) or [0.0])
     gap = 2.0
     bw = (w - gap * (n - 1)) / n
-    # Fondo redondeado (sutil) para enmarcar el mini-gráfico. Gris neutro con alfa:
-    # se ve tanto sobre papel claro como sobre tarjeta oscura (no asume fondo blanco).
-    partes = [f'<rect x="0" y="0" width="{w}" height="{h}" rx="4" '
-              f'fill="rgba(128,128,128,.07)"/>']
-    # Track tenue detrás de cada barra (altura completa) para dar cuerpo visual.
+    partes = []
     for i, v in enumerate(vals):
-        x = i * (bw + gap)
-        partes.append(f'<rect x="{x:.1f}" y="1" width="{bw:.1f}" height="{h - 2:.1f}" '
-                      f'rx="1.5" fill="rgba(128,128,128,.09)"/>')
-    # Barras: facturación por día (color según salud).
-    for i, v in enumerate(vals):
-        x = i * (bw + gap)
-        if hi > 0 and v > 0:
-            bh = max(3.0, (v / hi) * (h - 3))
-            fill = color
-        else:
-            bh = 2.0                      # día sin ventas: barrita gris al piso
-            fill = "rgba(128,128,128,.34)"
-        partes.append(f'<rect x="{x:.1f}" y="{h - 1 - bh:.1f}" width="{bw:.1f}" '
-                      f'height="{bh:.1f}" rx="1.5" fill="{fill}"/>')
-    # Línea: gasto por día (por el centro de cada barra).
+        bh = max(2.0, (v / hi) * (h - 2)) if hi > 0 and v > 0 else 1.0
+        partes.append(f'<rect x="{i * (bw + gap):.1f}" y="{h - bh:.1f}" width="{bw:.1f}" '
+                      f'height="{bh:.1f}" rx="1" fill="{color if hi > 0 and v > 0 else GRID_HEX}"/>')
     if lvals and hi > 0:
-        pts = []
-        for i, v in enumerate(lvals):
-            cx = i * (bw + gap) + bw / 2
-            cy = h - 1 - (v / hi) * (h - 3)
-            pts.append(f"{cx:.1f},{cy:.1f}")
-        partes.append(f'<polyline points="{" ".join(pts)}" fill="none" '
-                      f'stroke="{linea_color}" stroke-width="1.5" '
-                      f'stroke-linejoin="round" stroke-linecap="round"/>')
-    return (f'<svg width="{w}" height="{h}" viewBox="0 0 {w} {h}">'
+        pts = " ".join(f"{i * (bw + gap) + bw / 2:.1f},{h - 1 - (v / hi) * (h - 2):.1f}"
+                       for i, v in enumerate(lvals))
+        # Primero un borde del color del fondo: la línea se lee también encima de las barras.
+        for trazo, ancho in (("var(--bg)", 4), (linea_color, 1.5)):
+            partes.append(f'<polyline points="{pts}" fill="none" stroke-linejoin="round" '
+                          f'stroke-linecap="round" style="stroke:{trazo};stroke-width:{ancho}"/>')
+    return (f'<svg width="{w}" height="{h}" viewBox="0 0 {w} {h}" aria-hidden="true">'
             f'{"".join(partes)}</svg>')
 
 
@@ -444,9 +419,9 @@ def _recargar_facebook():
         except Exception:
             pass
     if r["num_anuncios"]:
-        st.toast(f"{r['num_anuncios']} anuncios de {r['num_cuentas']} cuenta(s).", icon="✅")
+        st.toast(f"{r['num_anuncios']} anuncios de {r['num_cuentas']} cuenta(s)", icon=":material/check:")
     if _huerf:
-        st.toast(f"Limpiadas {_huerf} cuenta(s)/anuncio(s) de conexiones eliminadas.", icon="🧹")
+        st.toast(f"Limpiadas {_huerf} cuenta(s)/anuncio(s) de conexiones eliminadas", icon=":material/delete_sweep:")
     if r["errores"]:
         st.error("Errores: " + "; ".join(r["errores"])[:300])
     st.rerun()
@@ -467,9 +442,9 @@ def _leer_ventas_sheet():
         return
     n = r.get("insertadas", 0)
     if n:
-        st.toast(f"{n} venta(s) nueva(s) importada(s) del Sheet.", icon="🧾")
+        st.toast(f"{n} venta(s) nueva(s) importada(s) del Sheet", icon=":material/receipt_long:")
     else:
-        st.toast("El Sheet ya estaba al día (sin ventas nuevas).", icon="✅")
+        st.toast("El Sheet ya estaba al día (sin ventas nuevas)", icon=":material/check:")
     st.rerun()
 
 
@@ -483,7 +458,7 @@ _BRAND_HTML = """
             stroke-linecap="round" stroke-linejoin="round" fill="none"/>
     </svg>
   </div>
-  <div class="acc-name">Ads Command Center<small>ACC · FACEBOOK ADS</small></div>
+  <div class="acc-name">Ads Command Center</div>
 </div>
 """
 
@@ -506,7 +481,7 @@ _PAGINAS = {
 
 
 def _top_tabs(active: str):
-    """Pestañas grandes arriba: DASHBOARD | GRÁFICOS (misma tipografía de título).
+    """Pestañas grandes arriba: Dashboard | Gráficos (misma letra de título).
     La activa se ve en tinta; las otras en gris y clicables para cambiar de vista."""
     st.markdown('<span class="toptabs-anchor"></span>', unsafe_allow_html=True)
     cols = st.columns([1.35, 1.35, 4], vertical_alignment="bottom")
@@ -541,7 +516,8 @@ def _sidebar_nav(pagina: str):
                 except Exception:
                     pass
             st.rerun()
-    st.sidebar.caption(f"Versión: {APP_VERSION}")
+    st.sidebar.markdown(f'<div class="acc-version sub" style="font-size:12px;color:var(--ter)">'
+                        f'{APP_VERSION}</div>', unsafe_allow_html=True)
 
 
 _SIN_BIZ = "— (sin asignar)"
@@ -643,10 +619,10 @@ def sidebar_filtros():
     En el sidebar: Buscar, Rango de fechas y un expander 'Filtros' con el resto.
     (Ver por / Estado están arriba en el Dashboard.)"""
     st.sidebar.divider()
-    st.sidebar.text_input("🔎 Buscar", key="f_buscar", placeholder="nombre o ID…",
+    st.sidebar.text_input("Buscar", key="f_buscar", placeholder="Nombre o ID",
                           help="Busca por fragmento en el nombre del anuncio, conjunto, "
                                "campaña o el ID. Ej: 'BOLIS' encuentra '[18/8] p6 BOLIS'.")
-    st.sidebar.selectbox("📅 Rango de fechas",
+    st.sidebar.selectbox("Rango de fechas",
                          ["Hoy", "Ayer", "Últimos 7 días", "Últimos 30 días", "Este mes",
                           "Máximo", "Personalizado (calendario)"], key="f_rango")
     if st.session_state.get("f_rango") == "Personalizado (calendario)":
@@ -693,9 +669,9 @@ def sidebar_filtros():
         + (1 if st.session_state.get("f_pais", "Todos") not in ("Todos", None) else 0)
     # Filtro rápido: mostrar solo los anuncios en vigilancia.
     n_vig = len(_get_vigilados())
-    st.sidebar.toggle(f"👁️ Solo en vigilancia ({n_vig})", key="f_solo_vig",
+    st.sidebar.toggle(f"Solo en vigilancia ({n_vig})", key="f_solo_vig",
                       help="Muestra únicamente los anuncios que tienes marcados en vigilancia.")
-    titulo = f"🎚️ Filtros ({n_act})" if n_act else "🎚️ Filtros"
+    titulo = f"Filtros ({n_act})" if n_act else "Filtros"
     with st.sidebar.expander(titulo, expanded=False):
         st.multiselect("Business", business, key="f_business",
                        placeholder="Todos los Business",
@@ -1046,9 +1022,9 @@ def _num(v):
 
 
 def _money_html(usd, cls="", sub=None):
-    """Valor en USD (grande). Todo el dashboard va en dólares. `sub` = línea pequeña
-    opcional ya formateada (p. ej. el equivalente en pesos de las ventas)."""
-    big = f'<div class="big {cls}">{_usd(usd)}</div>'
+    """Monto de la tabla, sin repetir la moneda (la tabla dice arriba que todo va en US$).
+    `sub` = línea pequeña opcional ya formateada (p. ej. el equivalente en pesos)."""
+    big = f'<div class="big {cls}">{_num(usd) if usd is not None else "—"}</div>'
     if sub:
         big += f'<div class="sub">{sub}</div>'
     return big
@@ -1263,12 +1239,9 @@ def seccion_por_pais():
                       "ROAS": round((ing / g), 2) if g > 0 else 0.0,
                       "Ganancia (USD)": round(ing - g, 2)})
     df = pd.DataFrame(filas).sort_values("Gasto (USD)", ascending=False)
-    st.dataframe(df, use_container_width=True, hide_index=True, column_config={
-        "Gasto (USD)": st.column_config.NumberColumn(format="$%.2f"),
-        "Facturación (USD)": st.column_config.NumberColumn(format="$%.2f"),
-        "Ganancia (USD)": st.column_config.NumberColumn(format="$%.2f"),
-        "ROAS": st.column_config.NumberColumn(format="%.2f x"),
-    })
+    st.dataframe(df.style.format({"Gasto (USD)": _num, "Facturación (USD)": _num,
+                                  "Ganancia (USD)": _num, "ROAS": _x}),
+                 use_container_width=True, hide_index=True)
     if not ingresos:
         st.caption("Solo se ve el gasto por país. Para ver la **facturación por país**, agrega el "
                    "país a tus ventas (columna 'Pais' en el Excel o mapea la columna en Supabase).")
@@ -1276,7 +1249,7 @@ def seccion_por_pais():
 
 def _seccion_ia(filas, contexto):
     """Asistente de IA tipo chat, al final del Dashboard."""
-    with st.expander("🤖 Asistente IA — pregúntale sobre tus anuncios", expanded=False):
+    with st.expander("Pregúntale a la IA sobre tus anuncios", expanded=False):
         if not ia.disponible():
             st.info("Actívalo en **Configuración → IA**: elige el proveedor "
                     "(OpenAI o Anthropic) y pega tu API key. (También sirve poner "
@@ -1400,7 +1373,7 @@ def seccion_vista_general():
     fuente = db.get_config("fuente_ventas", "todas")
 
     if not anuncios:
-        st.info("No hay datos para este filtro. En la barra lateral (o arriba) pulsa **Recargar** "
+        st.info("No hay datos para este filtro. Cambia los filtros o pulsa **Recargar Facebook** "
                 "para traer los anuncios de Facebook.")
         return
 
@@ -1456,7 +1429,7 @@ def seccion_vista_general():
     # Solo mostramos aviso si Facebook frenó (el gasto puede quedar corto). La frescura
     # rutinaria del gasto ya no se muestra (ruido); el botón ↻ Actualizar la refresca.
     if fb._throttled_reciente():
-        st.caption("⚠️ Facebook frenó hace poco: puede que el gasto de algunas cuentas "
+        st.caption("Facebook frenó hace poco: puede que el gasto de algunas cuentas "
                    "esté **incompleto**. Al liberarse se corrige solo.")
 
     _cuadre_ventas(todos, ventas_agg, filas, rango_lbl, cutoff, hasta_dt)
@@ -1470,8 +1443,8 @@ def seccion_vista_general():
 
     if not insights:
         st.info("El **gasto**, CPM y conversaciones vienen de Facebook. Aún no se ven porque no "
-                "hay conexión activa: agrega un token en **Configuración → Conexiones** y pulsa "
-                "**Recargar**. Mientras tanto el gasto es estimado.")
+                "hay conexión activa: agrega un token en **Configuración → Conectar Business** y pulsa "
+                "**Recargar Facebook**. Mientras tanto el gasto es estimado.")
 
     filas = _ordenar_filas(filas)
     st.markdown(_TABLA_CSS, unsafe_allow_html=True)
@@ -1479,9 +1452,12 @@ def seccion_vista_general():
     # Contenedor con key -> clase .st-key-tabla_ads: en celular la tabla se desliza
     # de lado en vez de apilar cada celda (ver _inject_responsive_css).
     filas_pag, pag, paginas, total, tam = _paginar(filas, nivel)
+    nota = "Montos en US$"
     if paginas > 1:
         ini = (pag - 1) * tam
-        st.caption(f"Mostrando {ini + 1}–{ini + len(filas_pag)} de {total} · página {pag} de {paginas}")
+        nota += f" · Mostrando {ini + 1}–{ini + len(filas_pag)} de {total}"
+    with st.container(key="tabla_nota"):
+        st.caption(nota)
     with st.container(key="tabla_ads"):
         _render_lista_nativa(filas_pag, nivel)
     _controles_pagina(pag, paginas, total)
@@ -1512,14 +1488,14 @@ def _controles_pagina(pag, paginas, total):
     if total <= _TAMANOS_PAGINA[0]:
         return
     c = st.columns([1.1, 1.1, 2.4, 1.4], vertical_alignment="bottom")
-    if c[0].button("◀ Anterior", key="pag_ant", disabled=pag <= 1, use_container_width=True):
+    if c[0].button("Anterior", icon=":material/chevron_left:", key="pag_ant", disabled=pag <= 1, use_container_width=True):
         st.session_state["tabla_pag"] = pag - 1
         st.rerun()
-    if c[1].button("Siguiente ▶", key="pag_sig", disabled=pag >= paginas, use_container_width=True):
+    if c[1].button("Siguiente", icon=":material/chevron_right:", key="pag_sig", disabled=pag >= paginas, use_container_width=True):
         st.session_state["tabla_pag"] = pag + 1
         st.rerun()
-    c[2].markdown(f"<div style='padding-bottom:8px;color:var(--sub)'>Página <b>{pag}</b> de "
-                  f"<b>{paginas}</b> · {total} filas</div>", unsafe_allow_html=True)
+    c[2].markdown(f"<div class='pag-txt'>Página {pag} de "
+                  f"{paginas} · {total} filas</div>", unsafe_allow_html=True)
     c[3].selectbox("Filas por página", _TAMANOS_PAGINA, key="tabla_tam")
 
 
@@ -1568,16 +1544,16 @@ def _cuadre_ventas(todos, ventas_agg, filas, rango_lbl, cutoff=None, hasta=None)
             huerf_detalle.append((aid, n))
     ocultas = max(0, total_rango - mostradas - sin_id - huerfanas)
     huerf_detalle.sort(key=lambda x: -x[1])
-    titulo = f"🧮 Cuadre de ventas — {total_rango} en «{rango_lbl}»"
+    titulo = f"Cuadre de ventas ({total_rango})"
     with st.sidebar.expander(titulo, expanded=False):
         st.markdown(
             f"**{total_rango}** venta(s) registradas en la base para **«{rango_lbl}»** "
             "(solo esta fecha). Se reparten así:\n\n"
-            f"- ✅ **{mostradas}** se muestran en la tabla (anuncios visibles).\n"
-            f"- 🏷️ **{sin_id}** sin AD ID (fila vacía) — sí van en el total.\n"
-            f"- 🔁 **{ocultas}** ocultas por filtros (Estado/País/Cuenta/Buscar): existen "
+            f"- **{mostradas}** se muestran en la tabla (anuncios visibles).\n"
+            f"- **{sin_id}** sin AD ID (fila vacía) — sí van en el total.\n"
+            f"- **{ocultas}** ocultas por filtros (Estado/País/Cuenta/Buscar): existen "
             "pero no pasan el filtro. Pon **Estado = Todos** y **País = Todos**.\n"
-            f"- ❓ **{huerfanas}** huérfanas: su ID no coincide con ningún anuncio cargado "
+            f"- **{huerfanas}** huérfanas: su ID no coincide con ningún anuncio cargado "
             "(el anuncio es de una cuenta/token que no está conectado, o fue borrado). "
             "Conecta/recarga esa cuenta para atribuirlas.")
         if huerf_detalle:
@@ -1643,52 +1619,46 @@ def _render_totales(filas, sin_adid=None):
         "Ganancia": _sub_local(ganancia, csel),
     }
 
-    # Paleta uniforme: tinta para números de venta, cobalto para inversión (Gasto),
-    # semáforo (ámbar/crimson) solo para señalar. Sin neón como texto, sin efectos.
-    tarjetas = [
-        ("Gasto total", _usd(gasto), C_BLUE),          # cobalto = inversión
-        ("Ventas", f"{num:,}".replace(",", "."), C_PURPLE),  # púrpura
-        ("Ingresos", _usd(ingresos), C_GREEN),          # verde
-        ("ROAS", f"{roas:.2f}x", _roas_color(roas)),      # semáforo (verde bueno)
-        ("Costo/venta", _usd(costo_venta), C_AMBER),    # ámbar
-        ("Costo/conv", _usd(costo_conv), C_CYAN),      # cian
-        ("Ganancia", ("+" if ganancia >= 0 else "") + _usd(ganancia),
-         C_GREEN if ganancia >= 0 else C_RED),      # verde / crimson
-    ]
-    # Tasa de conversión: % de conversaciones que terminan en compra (ventas/conv * 100).
-    # Va como línea pequeña bajo la tarjeta de Ganancia (UTIL.).
+    # Como en un libro de caja: primero el resultado (Ganancia) y de dónde sale (Ingresos y
+    # Gasto); debajo, en pequeño, las otras cuatro cifras. Solo la ganancia y el ROAS llevan
+    # color, y solo cuando hay movimiento: en cero van en tinta normal.
+    def _us(v, signo=False):
+        txt = _num(v)
+        return f'{"+" if signo and v > 0 else ""}{txt}<small>US$</small>'
+
+    def _celda(titulo, valor, meta="", cls="", clave=False, ayuda=""):
+        tip = f' title="{ayuda}"' if ayuda else ""
+        return (f'<div class="caja-c{" clave" if clave else ""}"{tip}>'
+                f'<div class="caja-l">{titulo}</div><div class="caja-v {cls}">{valor}</div>'
+                f'<div class="caja-m">{meta or ""}</div></div>')
+
+    cls_g = "gana-t" if round(ganancia, 2) > 0 else "pierde-t" if round(ganancia, 2) < 0 else ""
+    cls_r = ("" if gasto <= 0 else
+             "gana-t" if roas >= 2 else "medio-t" if roas >= 1 else "pierde-t")
+    # % de conversaciones que terminan en compra (ventas ÷ conversaciones).
     conv_pct = (num / conv * 100.0) if conv > 0 else 0.0
-    extras = {
-        "Ganancia": (f'<div class="tnat" style="color:var(--c-purple)" '
-                     f'title="Conversaciones que terminan en compra (ventas ÷ conversaciones)">'
-                     f'Conv→compra {conv_pct:.1f}%</div>'),
-    }
-    cards = "".join(
-        f'<div class="tcard" style="--acc:{c}"><div class="tlbl">{t}</div>'
-        f'<div class="tval" style="color:{c}">{v}</div>'
-        + (f'<div class="tnat">{nat.get(t)}</div>' if nat.get(t) else '')
-        + extras.get(t, '')
-        + '</div>'
-        for t, v, c in tarjetas)
-    st.markdown(
-        '<style>.trow{display:flex;gap:12px;flex-wrap:wrap;margin:2px 0 10px;}'
-        '.tcard{flex:1;min-width:120px;background:var(--card);'
-        'border:1px solid var(--card-brd);border-radius:16px;padding:16px 16px 14px;}'
-        ".tlbl{font-family:'Archivo',sans-serif;font-size:10.5px;text-transform:uppercase;"
-        'letter-spacing:.1em;color:var(--sub);font-weight:400;}'
-        ".tval{font-family:'Archivo',sans-serif;font-weight:400;font-size:39px;margin-top:8px;line-height:1;}"
-        ".tnat{font-family:'Archivo',sans-serif;font-size:11px;font-weight:400;"
-        'color:var(--sub);margin-top:6px;}</style>'
-        f'<div class="trow">{cards}</div>', unsafe_allow_html=True)
+    arriba = (
+        _celda("Ganancia", _us(ganancia, signo=True), nat["Ganancia"], cls_g, clave=True,
+               ayuda="Ingresos menos gasto")
+        + _celda("Ingresos", _us(ingresos), nat["Ingresos"])
+        + _celda("Gasto", _us(gasto), nat["Gasto total"]))
+    abajo = (
+        _celda("Ventas", f"{num:,}".replace(",", "."),
+               f"{_pct(conv_pct, 1)} de las conversaciones",
+               ayuda="Conversaciones que terminan en compra: ventas ÷ conversaciones")
+        + _celda("ROAS", _x(roas), "Equilibrio en 1,00x", cls_r,
+                 ayuda="En 1,00x los ingresos igualan al gasto")
+        + _celda("Costo por venta", _us(costo_venta), nat["Costo/venta"])
+        + _celda("Costo por conversación", _us(costo_conv), nat["Costo/conv"]))
+    st.markdown(f'<div class="caja"><div class="caja-f uno">{arriba}</div>'
+                f'<div class="caja-f dos">{abajo}</div></div>', unsafe_allow_html=True)
 
     # Nota chica de ventas sin ad_id (van incluidas en el total de arriba).
     if sa_num:
         st.markdown(
-            f'<div style="font-size:11px;color:var(--sub);margin:-4px 0 10px;'
-            f"font-family:'Archivo',sans-serif;\" "
-            f'title="Sí están incluidas en el total; no se pudieron atribuir a un anuncio '
-            f'(fila sin POST ID o ID que no coincide).">'
-            f'🏷️ Sin ad id: <b style="color:{C_WARN};">{sa_num}</b> venta(s) · {_usd(sa_ing)}'
+            f'<div class="caja-m" title="Sí están incluidas en el total; no se pudieron '
+            f'atribuir a un anuncio (fila sin POST ID o ID que no coincide).">'
+            f'El total incluye {sa_num} venta(s) sin ID de anuncio · {_usd(sa_ing)}'
             f'</div>', unsafe_allow_html=True)
 
 
@@ -1737,12 +1707,11 @@ def _perf_help_text(f, ahora) -> str:
     # normalmente es porque Facebook aún no reporta el gasto de la última hora.
     if gasto_mod <= 0:
         if ingreso > 0:
-            roas_txt, emoji = "— · aún sin gasto reportado desde el cambio", "⏳"
+            roas_txt = "— · aún sin gasto reportado desde el cambio"
         else:
-            roas_txt, emoji = "—", ""
+            roas_txt = "—"
     else:
-        roas_txt = f"{roas:.2f}x"
-        emoji = "🟢" if roas > 2 else "🟡" if roas >= 1 else "🔴"
+        roas_txt = f"{_x(roas)} · {'por encima' if roas >= 1 else 'por debajo'} del equilibrio"
     # El "$" activa el modo fórmula (LaTeX) del tooltip -> hay que escaparlo.
     def _d(v):
         return _usd(v).replace("$", "\\$")
@@ -1762,7 +1731,7 @@ def _perf_help_text(f, ahora) -> str:
         f"Ventas: **{ventas}**  \n"
         f"{_glbl}: **{_d(gasto_mod)}**  \n"
         f"Ingreso: **{_d(ingreso)}**  \n"
-        f"ROAS: **{roas_txt}** {emoji}\n\n"
+        f"ROAS: **{roas_txt}**\n\n"
         f"Haz clic para ver el detalle y la gráfica de 7 días.")
 
 
@@ -1771,34 +1740,18 @@ def _perf_block_html(f, ahora) -> str:
     card de detalle). Datos en tiempo real desde SQLite."""
     umod = f.get("ult_mod")
     if not umod:
-        return ('<div class="perf-block"><div class="perf-line">'
-                '<span class="perf-time">Sin cambios de presupuesto registrados</span>'
-                '</div></div>')
+        return '<div class="perf-block">Sin cambios de presupuesto registrados</div>'
     mins = max(0, int((ahora - umod).total_seconds() // 60))
-    hace = _hace_amigable(umod, ahora)
     roas = f.get("roas_mod") or 0.0
     ventas = int(f.get("ventas_mod") or 0)
-    ingreso = f.get("ingresos_mod") or 0.0
-    if roas > 2:
-        col, emoji = "#5ee7a0", "🟢"
-    elif roas >= 1:
-        col, emoji = "#f5c451", "🟡"
-    else:
-        col, emoji = "#ff8b84", "🔴"
-    pct = max(0.0, min(roas / 3.0, 1.0)) * 100.0
-    alerta = mins > 30 and roas < 1.5
-    cls = "perf-block perf-alert" if alerta else "perf-block"
-    warn = '<span class="perf-warn">⚠️</span>' if alerta else ''
+    cls = "gana-t" if roas >= 2 else "medio-t" if roas >= 1 else "pierde-t"
+    # Pasados 30 min, un ROAS menor que 1,5 se marca para revisar (sin parpadeos).
+    alerta = '<span class="pierde-t">Conviene revisarlo</span>' if mins > 30 and roas < 1.5 else ""
     return (
-        f'<div class="{cls}">'
-        f'<div class="perf-line">{warn}'
-        f'<span class="perf-time">{hace}</span> <span class="perf-sep">|</span> '
-        f'<b>{ventas}</b> vtas <span class="perf-sep">|</span> '
-        f'<b>{_usd(ingreso)}</b> <span class="perf-sep">|</span> '
-        f'ROAS <b style="color:{col}">{roas:.2f}x {emoji}</b></div>'
-        f'<div class="perf-bar">'
-        f'<div class="perf-fill" style="width:{pct:.0f}%"></div>'
-        f'<div class="perf-marker"></div></div></div>')
+        f'<div class="perf-block"><span>{_hace_amigable(umod, ahora)}</span>'
+        f'<span>Ventas <b>{ventas}</b></span>'
+        f'<span>Ingresos <b>{_usd(f.get("ingresos_mod") or 0.0)}</b></span>'
+        f'<span>ROAS <b class="{cls}">{_x(roas)}</b></span>{_equilibrio_html(roas)}{alerta}</div>')
 
 
 def _limpiar_seleccion(filas):
@@ -1868,11 +1821,11 @@ def _barra_acciones_conjunto(filas):
                 "Aplicándose en Facebook.")
             _limpiar_seleccion(filas)
             st.rerun()
-        if c3.button("⏸ Pausar", key="bulk_pause", use_container_width=True):
+        if c3.button("Pausar", icon=":material/pause:", key="bulk_pause", use_container_width=True):
             _bulk_estado(sel, activar=False)
             _limpiar_seleccion(filas)
             st.rerun()
-        if c4.button("▶ Activar", key="bulk_act", use_container_width=True):
+        if c4.button("Activar", icon=":material/play_arrow:", key="bulk_act", use_container_width=True):
             _bulk_estado(sel, activar=True)
             _limpiar_seleccion(filas)
             st.rerun()
@@ -1908,191 +1861,126 @@ def _render_lista_nativa(filas, nivel):
         (st.success if _msg[0] == "ok" else st.error)(_msg[1])
     primera = {"ad": "Anuncio", "adset": "Conjunto", "campaign": "Campaña"}[nivel]
     # Encabezado y datos usan la MISMA rejilla de columnas nativas -> alineación exacta.
-    labels = [primera, "Cuenta", "Presup.", "Gastado", "Conv.", "C/conv",
-              "CPM", "Ventas", "C/venta", "Ingr.", "Util.", "ROAS", "Últ. cambio", "Fact. 7d"]
+    labels = [primera, "Cuenta", "Presupuesto", "Gasto", "Conv.", "Costo/conv.", "CPM",
+              "Ventas", "Costo/venta", "Ingresos", "Ganancia", "ROAS", "Último cambio", "7 días"]
     keys = ["nombre", "cuenta", "presupuesto", "gasto", "conv", "costo_conv",
             "cpm", "num", "costo_venta", "ingresos", "ganancia", "roas", "ult_mod", "serie7"]
     # Ancho de la columna del conjunto/anuncio (ampliable con el toggle).
-    name_w = 5.2 if st.session_state.get("f_ancho_nombre") else 2.6
-    GRID_W = [name_w, 0.85, 0.8, 0.85, 0.5, 0.8, 0.72, 0.5, 0.8, 0.9, 0.85, 0.6, 1.05, 1.1]
-    ayudas = {"Presup.": "Presupuesto diario", "Gastado": "Importe gastado",
-              "C/conv": "Costo por conversación", "CPM": "CPM / CTR",
-              "C/venta": "Costo por venta", "Ingr.": "Ingresos",
-              "Util.": "Utilidad (ganancia)", "Conv.": "Conversaciones",
-              "ROAS": "Retorno sobre la inversión",
-              "Últ. cambio": ("Fecha del último cambio de presupuesto y cuántos cambios lleva. "
-                              "Ordena por esta columna para ver los que más has modificado (más recientes primero)."),
-              "Fact. 7d": ("Últimos 7 días: barras = facturación, línea = gasto. "
-                           "Si la línea va por debajo de las barras, ese día hubo ganancia.")}
-    st.markdown(
-        "<style>.meta-mini{font-size:11px;color:var(--sub);line-height:1.25;margin-top:1px;"
-        "font-family:'Archivo',sans-serif;}"
-        '.meta-mini b{color:var(--txt);font-weight:600;}'
-        # Datos centrados en cada columna (igual que sus títulos).
-        '.gcell,.gcell .big,.gcell .sub,.gcell .meta-mini{text-align:center !important;}'
-        # Botones de encabezado (ordenar) CENTRADOS, igual que los valores, sin recuadro.
-        '.stButton button[kind="tertiary"]{padding:0 !important;min-height:0 !important;'
-        'color:var(--sub) !important;letter-spacing:0;line-height:1.1;'
-        'justify-content:center !important;text-align:center !important;'
-        'border:none !important;box-shadow:none !important;background:transparent !important;}'
-        '.stButton button[kind="tertiary"]:focus,.stButton button[kind="tertiary"]:active,'
-        '.stButton button[kind="tertiary"]:focus-visible{box-shadow:none !important;'
-        'outline:none !important;border:none !important;color:var(--sub) !important;}'
-        '.stButton button[kind="tertiary"] div[data-testid="stMarkdownContainer"]'
-        '{width:100% !important;text-align:center !important;}'
-        ".stButton button[kind=\"tertiary\"] p{font-size:10px !important;font-weight:700 !important;"
-        "font-family:'Archivo',sans-serif;"
-        'text-transform:uppercase;margin:0 !important;white-space:nowrap;text-align:center !important;'
-        'color:var(--sub) !important;}'  # <- sin esto el <p> hereda var(--on-signal) del rule global y en oscuro es invisible
-        '.stButton button[kind="tertiary"]:hover p{color:var(--txt) !important;}</style>',
-        unsafe_allow_html=True)
+    name_w = 5.6 if st.session_state.get("f_ancho_nombre") else 3.2
+    GRID_W = [name_w, 1.05, .9, .8, .5, .85, .85, .6, .9, 1.2, .9, .85, 1.45, 1.2]
+    ayudas = {"Presupuesto": "Presupuesto diario", "Gasto": "Importe gastado",
+              "Costo/conv.": "Costo por conversación", "CPM": "Costo por mil impresiones; debajo, el CTR",
+              "Costo/venta": "Costo por venta", "Ganancia": "Ingresos menos gasto",
+              "Conv.": "Conversaciones",
+              "ROAS": ("Ingresos ÷ gasto. La línea de debajo marca el equilibrio (1,00x): "
+                       "a la izquierda pierde, a la derecha gana."),
+              "Último cambio": ("Fecha del último cambio de presupuesto y cuántos cambios lleva. "
+                                "Ordena por esta columna para ver los más recientes primero."),
+              "7 días": ("Últimos 7 días: barras = ingresos, línea = gasto. "
+                         "Si la línea va por debajo de la barra, ese día hubo ganancia.")}
 
     # Encabezados clicables (botones nativos): reordenan SIN recargar la página.
     sort_c = st.query_params.get("sort", "roas")
     dir_c = st.query_params.get("dir", "desc")
 
-    ACC = [0.5, 10.5, 0.55, 0.55, 0.55]
+    ACC = [0.5, 13.4, 0.5, 0.5, 0.5]
     vigilados = _get_vigilados()
     # Marcador para fijar (sticky) la fila de títulos al hacer scroll.
     st.markdown('<span class="tbl-hdr-anchor"></span>', unsafe_allow_html=True)
     hc = st.columns(ACC, vertical_alignment="center")
-    hc[0].markdown('<div class="h2" style="text-align:center">On/Off</div>', unsafe_allow_html=True)
+    hc[0].markdown('<div class="th" style="text-align:left">Activo</div>', unsafe_allow_html=True)
     with hc[1]:
         bcols = st.columns(GRID_W, gap="small", vertical_alignment="center")
         for col, label, key in zip(bcols, labels, keys):
             # La columna del mini gráfico no se ordena: título simple (sin botón).
             if key == "serie7":
-                col.markdown(
-                    f'<div style="text-align:center;font-size:10px;font-weight:700;'
-                    f'font-family:\'Archivo\',sans-serif;'
-                    f'color:var(--sub);text-transform:uppercase;letter-spacing:.06em" '
-                    f'title="{esc(ayudas.get(label, ""))}">{esc(label)}</div>',
-                    unsafe_allow_html=True)
+                col.markdown(f'<div class="th" title="{esc(ayudas.get(label, ""))}">{esc(label)}</div>',
+                             unsafe_allow_html=True)
                 continue
-            arrow = (" ▼" if dir_c == "desc" else " ▲") if sort_c == key else ""
+            arrow = (" ↓" if dir_c == "desc" else " ↑") if sort_c == key else ""
             if col.button(f"{label}{arrow}", key=f"sort_{key}", type="tertiary",
                           help=ayudas.get(label), use_container_width=True):
                 nd = "asc" if (sort_c == key and dir_c == "desc") else "desc"
                 st.query_params["sort"] = key
                 st.query_params["dir"] = nd
                 st.rerun()
-    hc[2].markdown('<div class="h2" style="text-align:center">Info</div>', unsafe_allow_html=True)
-    hc[3].markdown('<div class="h2" style="text-align:center">Pres.</div>', unsafe_allow_html=True)
-    hc[4].markdown('<div class="h2" style="text-align:center">Dup.</div>', unsafe_allow_html=True)
+    hc[3].markdown('<div class="th cen" style="margin:0 -24px !important">Acciones</div>',
+                   unsafe_allow_html=True)
     st.markdown('<hr class="rowline">', unsafe_allow_html=True)
 
     for f in filas:
-        g = f["ganancia"]
-        gcls = "up" if g >= 0 else "down"
-        cpm = _usd(f["cpm"]) if f["cpm"] is not None else "—"
-        ctr = f'{f["ctr"]:.2f}%' if f["ctr"] is not None else "—"
+        g = f["ganancia"] or 0.0
+        gcls = "gana-t" if round(g, 2) > 0 else "pierde-t" if round(g, 2) < 0 else ""
+        cpm = _num(f["cpm"]) if f["cpm"] is not None else "—"
+        ctr = _pct(f["ctr"]) if f["ctr"] is not None else "—"
         conv = int(f["conv"]) if f["conv"] is not None else "—"
-        costoc = (_money_html(f["costo_conv"])
-                  if f.get("costo_conv") is not None else '<div class="big">—</div>')
-        costov = (_money_html(f["costo_venta"])
-                  if f.get("costo_venta") else '<div class="big">—</div>')
-        # Color del nombre según estado: verde=activo, rojo=apagado, amarillo=mixto.
+        costoc = _money_html(f["costo_conv"] if f.get("costo_conv") is not None else None)
+        costov = _money_html(f["costo_venta"] if f.get("costo_venta") else None)
+        # El punto junto al nombre dice el estado: verde activo, gris apagado, ámbar mixto.
         a_n, t_n = f["activos"], f["total"]
         if t_n and a_n == t_n:
-            est_col = C_OK
+            est_cls, est_txt = "ok", "Activo"
         elif a_n == 0:
-            est_col = C_BAD
+            est_cls, est_txt = "", "Apagado"
         else:
-            est_col = C_WARN
-        est_txt = ("Activo" if est_col == C_OK
-                   else "Apagado" if est_col == C_BAD else "Mixto (unos activos)")
-        # El nombre siempre en tinta (legible); el estado lo comunica el punto de color.
-        nombre_col = C_INK
-        # Cuenta + fecha de creación en UNA sola línea compacta (sin guión, "CRE.").
+            est_cls, est_txt = "ojo", "Mixto: unos activos y otros apagados"
         creado = _fecha_corta(f.get("creado"))
-        _cta = esc(str(f["cuenta"]))[:16]
-        if _cta and _cta != "—":
-            cuenta_cell = (f'<div class="sub" style="white-space:nowrap;overflow:hidden;'
-                           f'text-overflow:ellipsis;font-size:12px">{_cta}'
-                           f'<span style="color:var(--sub);margin-left:7px">CRE. {creado}</span></div>')
-        else:
-            cuenta_cell = (f'<div class="sub" style="white-space:nowrap;font-size:12px;'
-                           f'color:var(--sub)">CRE. {creado}</div>')
-        # El rendimiento "desde el último cambio" ya NO va fijo en la fila (ruido
-        # visual); sale en el tooltip del botón ⓘ (abajo) y en la card de detalle.
-        # Degradado rojo SOLO para los que van muy mal: gastan y su ROAS < 1 (pierden).
+        _cta = str(f["cuenta"] or "")
+        cuenta_cell = (
+            (f'<div class="cta" style="font-size:13px;line-height:20px;white-space:nowrap" '
+             f'title="{esc(_cta)}">{esc(_cta)}</div>' if _cta and _cta != "—" else "")
+            + f'<div class="sub">Creado {creado}</div>')
+        # Aviso en palabras, solo en los extremos: gasta y está bajo el equilibrio, o ROAS > 5.
         muy_mal = bool(f["gasto"] and f["gasto"] > 0 and (f["roas"] or 0) < 1.0)
         roas_alto = bool(f["roas"] and f["roas"] > 5)
-        # Nombre coloreado por ESTADO (verde activo / rojo apagado / amarillo mixto);
-        # acento verde a la izquierda si ROAS > 5.
-        borde = f"border-left:3px solid {C_OK};padding-left:8px;" if roas_alto else ""
-        # ¿Este anuncio está EN VIGILANCIA? (cualquiera de sus ad_ids marcado).
+        aviso = ('<div class="sub pierde-t" title="Gasta más de lo que vende. Considera pausar '
+                 'o ajustar.">Bajo el equilibrio</div>' if muy_mal
+                 else '<div class="sub gana-t">ROAS alto</div>' if roas_alto else "")
+        # ¿Está EN VIGILANCIA? (cualquiera de sus ad_ids marcado) → nombre subrayado.
         es_vig = any(str(a) in vigilados for a in f.get("ad_ids", []))
-        # Subrayado de atención + ojo cuando está vigilado.
-        vig_style = ("text-decoration:underline;text-decoration-color:var(--c-purple);"
-                     "text-decoration-thickness:2px;text-underline-offset:3px;") if es_vig else ""
-        ojo_html = ('<span title="En vigilancia" style="color:var(--c-purple);margin-right:5px;'
-                    'font-size:14px;vertical-align:middle">👁️</span>') if es_vig else ""
-        # Punto de estado JUNTO al nombre (verde activo / rojo apagado / ámbar mixto).
-        dot_html = (f'<span title="{est_txt}" style="color:{est_col};font-size:12px;'
-                    f'margin-right:7px;vertical-align:middle;line-height:1">●</span>')
-        # Identificador del anuncio/conjunto/campaña, en chico (mono), debajo del nombre.
-        id_html = (f'<div class="sub" style="font-size:12px;color:var(--sub);'
-                   f"font-family:'Archivo',sans-serif;"
-                   f'margin-top:2px;letter-spacing:.02em">{esc(str(f["sub"]))}</div>')
-        nombre_html = (f'<div class="ad-name" style="{borde}color:{nombre_col};font-weight:600;'
-                       f'font-size:17px;line-height:1.18;white-space:normal;word-break:break-word">'
-                       f'{dot_html}{ojo_html}<span style="{vig_style}">'
-                       f'{esc(str(f["nombre"]))[:120]}</span></div>{id_html}')
-        if muy_mal:
-            nombre_html = (f'<div class="name-alert" title="Rinde muy mal: ROAS por '
-                           f'debajo de 1x con gasto. Considera pausar o ajustar.">'
-                           f'{nombre_html}</div>')
-        gastado_cell = (_money_html(f["gasto"])
-                        + ('<div class="sub">est.</div>' if f["spend"] is None else ''))
-        # Mini gráfico de barras: facturación de los últimos 7 días (una barra/día).
-        # El color sigue la salud del anuncio (verde ROAS>2, amarillo 1-2, rojo <1).
+        vig = ' vig" title="En vigilancia' if es_vig else ""
+        act_txt = f' · {a_n}/{t_n} activos' if nivel != "ad" else ""
+        nombre_html = (
+            f'<div class="ad-name"><span class="pt {est_cls}" title="{est_txt}" role="img" '
+            f'aria-label="{est_txt}"></span><div>'
+            f'<div class="nm"><span class="n{vig}">{esc(str(f["nombre"])[:120])}</span></div>'
+            f'<div class="sub">{esc(str(f["sub"]))}{act_txt}</div>{aviso}</div></div>')
+        gastado_cell = _money_html(f["gasto"], sub=("estimado" if f["spend"] is None else None))
+        # Mini gráfica de 7 días: ingresos (barras) y gasto (línea).
         serie7 = f.get("serie7") or []
         gasto7 = f.get("gasto7") or []
         dias7 = f.get("dias7") or []
-        tot7 = sum(serie7)
-        totg7 = sum(gasto7)
-        spark7 = _spark_bars(serie7, color=_salud_color_vivo(f["roas"]),
-                             linea=(gasto7 or None))
-        # Tooltip día por día: facturación (barra) vs gasto (línea).
         _tip = " · ".join(
-            f'{d[5:]}: fact {_usd(i)} / gasto {_usd(g)}'
-            for d, i, g in zip(dias7, serie7, (gasto7 or [0] * len(serie7))))
-        # Total facturado y, si hay línea, total gastado (tinta tenue) debajo.
-        _gasto_lbl = (f'<span style="color:var(--sub)"> · {_usd(totg7)}</span>'
-                      if gasto7 else '')
+            f'{d[5:]}: ingresos {_usd(i)}, gasto {_usd(gx)}'
+            for d, i, gx in zip(dias7, serie7, (gasto7 or [0] * len(serie7))))
+        _g7 = f", gasto {_usd(sum(gasto7))}" if gasto7 else ""
         spark_cell = (
-            f'<div title="Últimos 7 días — {esc(_tip)}">{spark7}'
-            f'<div class="sub" style="font-size:10.5px;margin-top:1px">'
-            f'{_usd(tot7)}{_gasto_lbl}</div></div>')
-        # Celda "Últ. cambio": fecha del último cambio de presupuesto + nº de cambios.
+            f'<div title="Últimos 7 días: ingresos {_usd(sum(serie7))}{_g7}. {esc(_tip)}">'
+            f'{_spark_bars(serie7, linea=(gasto7 or None))}</div>')
+        # Último cambio de presupuesto y cuántos lleva.
         _ult = f.get("ult_mod")
         _nc = int(f.get("num_cambios") or 0)
         if _ult is not None and _nc > 0:
-            _cambios_txt = f'{_nc} cambio{"s" if _nc != 1 else ""}'
             ultmod_cell = (
-                f'<div class="big" style="font-size:13.5px">{_fecha_corta(_ult.isoformat())}</div>'
-                f'<div class="sub" style="font-size:11px">{_hace_amigable(_ult, ahora)} · {_cambios_txt}</div>')
+                f'<div class="big">{_fecha_corta(_ult.isoformat())}</div>'
+                f'<div class="sub">{_hace_amigable(_ult, ahora)}</div>'
+                f'<div class="sub">{_nc} cambio{"s" if _nc != 1 else ""}</div>')
         else:
-            ultmod_cell = '<div class="sub" style="font-size:12px">Sin cambios</div>'
+            ultmod_cell = '<div class="sub">Sin cambios</div>'
         cells = [
             nombre_html,
             cuenta_cell,
-            _money_html(f["presupuesto"], "m-peri"),
+            _money_html(f["presupuesto"]),
             gastado_cell,
             f'<div class="big">{conv}</div>',
             costoc,
             f'<div class="big">{cpm}</div><div class="sub">{ctr} CTR</div>',
             f'<div class="big">{f["num"]}</div>',
             costov,
-            _money_html(f["ingresos"], "m-mint",
+            _money_html(f["ingresos"],
                         sub=(_sub_local(f["ingresos"]) if f.get("ingresos_cop") else None)),
-            f'<div class="big" style="color:{C_GREEN if g>=0 else C_RED};font-weight:700">'
-            f'{"+" if g>=0 else ""}{_usd(g)}</div>',
-            _roas_pill(f["roas"] or 0.0)
-            + (f'<div class="sub" style="font-size:11px;margin-top:3px" '
-               f'title="Anuncios activos ahora mismo (de {f["total"]} en total)">'
-               f'{f["activos"]}/{f["total"]} activos</div>'),
+            f'<div class="big {gcls}">{"+" if round(g, 2) > 0 else ""}{_num(g)}</div>',
+            _roas_cell(f["roas"], f["gasto"]),
             ultmod_cell,
             spark_cell,
         ]
@@ -2102,11 +1990,12 @@ def _render_lista_nativa(filas, nivel):
         rc[0].toggle(" ", value=(f["activos"] > 0), key=f"tg_{f['sub']}",
                      on_change=_toggle_estado_cb, args=(f,),
                      label_visibility="collapsed",
-                     help="Prender / Apagar en Facebook")
+                     help="Encender o apagar en Facebook")
         with rc[1]:
             dcols = st.columns(GRID_W, gap="small", vertical_alignment="top")
-            for col, cell in zip(dcols, cells):
-                col.markdown(f'<div class="gcell">{cell}</div>', unsafe_allow_html=True)
+            for i, (col, cell) in enumerate(zip(dcols, cells)):
+                col.markdown(f'<div class="gcell{" izq" if i < 2 else ""}">{cell}</div>',
+                             unsafe_allow_html=True)
         rc[2].markdown('<span class="iconbtn-anchor"></span>', unsafe_allow_html=True)
         if rc[2].button("", icon=":material/info:", key=f"info_{f['sub']}",
                         help=_perf_help_text(f, ahora)):
@@ -2178,7 +2067,7 @@ def _dialog_info():
             "Clics": (f"{int(f['clics']):,}".replace(",", ".")
                       if f.get("clics") is not None else "—"),
             "CPM (USD)": _usd(f["cpm"]) if f["cpm"] is not None else "—",
-            "CTR": f'{f["ctr"]:.2f}%' if f["ctr"] is not None else "—",
+            "CTR": _pct(f["ctr"]) if f["ctr"] is not None else "—",
             "Compras (Meta)": (int(f["compras_meta"]) if f.get("compras_meta") is not None else "—"),
             "Valor compras (Meta, USD)": (_usd((f.get("compras_valor_meta") or 0) * rate)
                                           if f.get("compras_valor_meta") is not None else "—"),
@@ -2211,15 +2100,11 @@ def _dialog_info():
     etiquetas = [d[5:] for d in dias]  # MM-DD
 
     fig = go.Figure()
-    fig.add_trace(go.Bar(x=etiquetas, y=gastos, name="Gasto (USD)", marker_color=TXT_HEX))
-    fig.add_trace(go.Scatter(x=etiquetas, y=ingresos, name="Ingresos (USD)", mode="lines+markers",
-                             line=dict(color=C_GREEN, width=3)))
-    fig.update_layout(height=280, margin=dict(t=10, b=10, l=10, r=10),
-                      legend=dict(orientation="h", y=1.15),
-                      paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-                      font=dict(color=TXT_HEX),
-                      xaxis=dict(gridcolor=GRID_HEX), yaxis=dict(gridcolor=GRID_HEX))
-    st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
+    fig.add_trace(go.Bar(x=etiquetas, y=gastos, name="Gasto (US$)", marker_color=NEU_HEX))
+    fig.add_trace(go.Scatter(x=etiquetas, y=ingresos, name="Ingresos (US$)", mode="lines",
+                             line=dict(color=ACC_HEX, width=2.5)))
+    st.plotly_chart(_fig_editorial(fig, 280), use_container_width=True,
+                    config={"displayModeBar": False})
     if not serie:
         st.caption("El gasto por día se llena cuando hay conexión de Facebook. Los ingresos "
                    "salen de tus ventas importadas.")
@@ -2279,7 +2164,7 @@ def _pop_presupuesto(f):
         st.caption(f"Se enviará a Facebook ≈ {_num(nuevo / (f['rate_c'] or 1))} {f['moneda']}")
     _vig_now = any(str(a) in _get_vigilados() for a in f.get("ad_ids", []))
     if _vig_now:
-        st.caption("👁️ Este anuncio está **en vigilancia** ahora mismo.")
+        st.caption("Este anuncio está en vigilancia")
 
     def _aplicar_cambio(vigilar: bool):
         # Rápido: aplica local al instante y empuja a Facebook en SEGUNDO PLANO.
@@ -2288,7 +2173,7 @@ def _pop_presupuesto(f):
         _cambiar_periodo_snapshot(f["ad_ids"], nativo)  # guarda snapshot del gasto
         _set_vigilancia(f["ad_ids"], vigilar)     # vigila o quita según el botón
         _bitacora_presupuesto(f, actual, nuevo)   # registra en la bitácora
-        _ojo = " · 👁️ en vigilancia" if vigilar else ""
+        _ojo = " En vigilancia." if vigilar else ""
         hay = bool(fb._conexiones_efectivas()) if fb.SDK_DISPONIBLE else False
         if fb.SDK_DISPONIBLE and hay and f.get("budget_obj_id"):
             fb.actualizar_presupuesto_async(
@@ -2308,7 +2193,7 @@ def _pop_presupuesto(f):
     if cbt1.button("Cambiar presupuesto", type="primary", key=f"presbtn_{f['sub']}",
                    use_container_width=True):
         _aplicar_cambio(False)
-    if cbt2.button("👁️ Vigilar y cambiar presupuesto", key=f"presbtnvig_{f['sub']}",
+    if cbt2.button("Cambiar y vigilar", icon=":material/visibility:", key=f"presbtnvig_{f['sub']}",
                    use_container_width=True,
                    help="Cambia el presupuesto Y deja el anuncio subrayado en vigilancia."):
         _aplicar_cambio(True)
@@ -2335,10 +2220,10 @@ def _pop_duplicar(f):
                             help="Se aplica al conjunto nuevo (si la campaña no es CBO).")
     activar = st.toggle("Activar copias de inmediato", value=False, key=f"dupa_{f['sub']}")
     reutilizar = True
-    dry = st.toggle("🔎 Solo ver el payload (dry-run, no crea nada)", value=False,
+    dry = st.toggle("Solo ver qué se enviaría (no crea nada)", value=False,
                     key=f"dupdry_{f['sub']}",
                     help="Muestra exactamente lo que se enviaría a Facebook, sin ejecutar.")
-    if st.button("Duplicar ahora" if not dry else "Ver payload (dry-run)", type="primary",
+    if st.button("Duplicar ahora" if not dry else "Ver qué se enviaría", type="primary",
                  key=f"dupbtn_{f['sub']}", use_container_width=True):
         nativo = presu / (f["rate_c"] or 1)
         with st.spinner(f"{'Calculando payload' if dry else 'Duplicando'} ({lbl})..."):
@@ -2363,13 +2248,13 @@ def _pop_duplicar(f):
             if nivel == "ad" and reutilizar:
                 nrp = res.get("post_reutilizado", 0)
                 if res.get("post_id") and nrp:
-                    st.info(f"✅ {nrp} copia(s) usan la misma publicación "
+                    st.info(f"{nrp} copia(s) usan la misma publicación "
                             f"({res['post_id']}) → conservan interacciones.")
                 elif not res.get("post_id"):
                     st.warning("No pude leer la publicación del original (creativo especial); "
                                "las copias quedaron con su propio post.")
             if nivel != "ad":
-                st.info("Pulsa **🔄 Recargar** (arriba a la derecha) para ver las copias "
+                st.info("Pulsa **Recargar Facebook** (arriba a la derecha) para ver las copias "
                         "con sus anuncios en la tabla.")
         for x in fail:
             st.error(f"{x['nombre']}: {x['error']}")
@@ -2384,65 +2269,77 @@ def esc_nombre(f):
 # --------------------------------------------------------------------------- #
 _TABLA_CSS = """
 <style>
-.tbl-wrap { overflow-x:auto; border:1px solid var(--card-brd); border-radius:18px;
-    background:var(--card); box-shadow:none; }
-table.ads { width:100%; border-collapse:collapse; font-size:12px; color:var(--txt);
-    background:transparent; min-width:1080px; }
-table.ads thead th { text-align:left; font-weight:700; color:var(--sub); font-size:10px;
-    text-transform:uppercase; letter-spacing:.08em; padding:12px 12px; white-space:nowrap;
-    font-family:'Archivo',sans-serif;
-    background:transparent; border-bottom:1px solid var(--card-brd); }
-table.ads td { padding:11px 12px; border-bottom:1px solid var(--card-brd); vertical-align:middle; }
-table.ads tbody tr:hover td { background:rgba(128,128,128,.08); }
-.big { font-size:17px; font-weight:600; color:var(--txt); line-height:1.15; }
-.sub { font-size:13.5px; color:var(--sub); }
-.m-mint{ color:var(--c-green); } .m-lav{ color:var(--txt); } .m-peri{ color:var(--txt); }
-/* Alerta: solo el nombre, con difuminado rojo hacia la derecha */
-.name-alert{ background:linear-gradient(90deg, rgba(192,57,43,.16), rgba(192,57,43,0) 88%);
-    border-radius:8px; padding:3px 10px; margin:-3px -10px; }
-.alert-badge{ display:inline-flex; align-items:center; justify-content:center;
-    width:20px; height:20px; border-radius:50%; background:var(--c-red); color:#fff;
-    font-weight:800; font-size:12px; cursor:help; }
-.ok-dot{ display:inline-block; width:8px; height:8px; border-radius:50%;
-    background:rgba(94,140,0,.6); }
-.pill { display:inline-flex; align-items:center; gap:6px; padding:3px 10px;
-    border-radius:999px; font-size:10.5px; font-weight:600; }
-.pill-run { background:var(--signal-soft); color:var(--txt); }
-.pill-off { background:var(--surf2); color:var(--sub); }
-.dot { width:7px; height:7px; border-radius:50%; display:inline-block; }
-.badge { display:inline-block; padding:2px 8px; border-radius:6px; font-size:10px;
-    font-weight:700; color:var(--on-signal); }
-.bar { height:5px; background:rgba(128,128,128,.16); border-radius:4px; margin-top:5px; overflow:hidden; }
-.bar > span { display:block; height:100%; background:var(--txt); }
-.chip { display:inline-block; background:var(--signal-soft); color:var(--txt); border-radius:6px;
-    padding:2px 8px; font-size:10px; font-weight:600; }
-.up { color:var(--txt); } .down { color:var(--c-red); } .flat { color:var(--sub); }
-.hcol { color:var(--sub); font-size:10px; font-weight:700; text-transform:uppercase;
-    letter-spacing:.06em; padding:4px 0 2px; }
-hr.rowline { margin:2px 0; border:none; border-top:1px solid var(--card-brd); }
-/* Fija (sticky) la fila de títulos de la tabla al hacer scroll hacia abajo.
-   El hermano siguiente al marcador puede ser stLayoutWrapper o stHorizontalBlock. */
+.st-key-tabla_ads{ font-variant-numeric:tabular-nums lining-nums; }
+.big{ font-family:'Archivo',sans-serif; font-stretch:85%; font-size:14px; line-height:20px;
+    font-weight:500; color:var(--txt); white-space:nowrap; }
+.sub{ font-family:'Archivo',sans-serif; font-stretch:80%; font-size:12px; line-height:16px;
+    color:var(--sub); white-space:nowrap; }
+.gcell{ text-align:right; } .gcell.izq{ text-align:left; }
+.gcell .eq, .gcell svg{ margin-left:auto; }
+.gcell svg{ display:block; }
+.ad-name{ display:flex; align-items:flex-start; }
+.ad-name .pt{ margin-top:6px; }
+.ad-name > div{ min-width:0; }
+.ad-name .nm{ font-size:14px; line-height:20px; font-weight:500; color:var(--txt);
+    overflow-wrap:anywhere; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
+.ad-name .sub, .cta{ overflow:hidden; text-overflow:ellipsis; }
+.vig{ text-decoration:underline; text-decoration-color:var(--acc); text-decoration-thickness:2px;
+    text-underline-offset:4px; }
+/* Encabezados: son botones (ordenan). Se alinean igual que su columna. */
+.st-key-tabla_ads .th, .st-key-tabla_ads button[kind="tertiary"] p{
+    font-family:'Archivo',sans-serif !important; font-stretch:85%; font-size:12px !important;
+    line-height:16px !important; font-weight:500 !important; color:var(--sub) !important;
+    white-space:nowrap !important; margin:0 !important; }
+.st-key-tabla_ads .th{ text-align:right; } .st-key-tabla_ads .th.cen{ text-align:center; }
+.st-key-tabla_ads button[kind="tertiary"]{ padding:0 !important; min-height:24px !important; height:24px;
+    border:none !important; background:transparent !important; justify-content:flex-end !important; }
+.st-key-tabla_ads button[kind="tertiary"] div, .st-key-tabla_ads button[kind="tertiary"] span{
+    justify-content:flex-end !important; }
+.st-key-sort_nombre button[kind="tertiary"], .st-key-sort_nombre button[kind="tertiary"] div,
+.st-key-sort_nombre button[kind="tertiary"] span,
+.st-key-sort_cuenta button[kind="tertiary"], .st-key-sort_cuenta button[kind="tertiary"] div,
+.st-key-sort_cuenta button[kind="tertiary"] span{ justify-content:flex-start !important; }
+.st-key-tabla_ads button[kind="tertiary"]:hover p,
+.st-key-tabla_ads button[kind="tertiary"].orden p{ color:var(--txt) !important; }
+/* Filas: misma altura y mismo aire; una línea fina entre ellas. */
+.st-key-tabla_ads{ gap:0 !important; }
+.st-key-tabla_ads > [data-testid="stLayoutWrapper"], .st-key-tabla_ads > div > [data-testid="stLayoutWrapper"]{
+    padding:12px 0; }
+.st-key-tabla_ads [data-testid="stHorizontalBlock"]{ gap:8px !important; }
+.st-key-tabla_ads [data-testid="stColumn"]{ min-width:0 !important; }
+.st-key-tabla_ads [data-testid="stMarkdownContainer"]{ margin-bottom:0 !important; }
+.st-key-tabla_ads [data-testid="stColumn"] [data-testid="stVerticalBlock"]{ gap:8px !important; }
+hr.rowline{ margin:0 !important; border:none; border-top:1px solid var(--card-brd); }
+/* Fila de títulos fija al bajar. El hermano del ancla puede ser stLayoutWrapper o stHorizontalBlock. */
 [data-testid="stElementContainer"]:has(.tbl-hdr-anchor) + *{
-    position:sticky; top:0; z-index:30; background:var(--bg);
-    box-shadow:0 6px 10px -10px rgba(17,17,17,.3); padding:6px 0 4px;
-    border-bottom:1px solid var(--card-brd);
+    position:sticky; top:0; z-index:30; background:var(--bg); padding:8px 0 !important; }
+/* Info / Presupuesto / Duplicar: botones cuadrados de 36 px, discretos */
+html body .stApp .st-key-tabla_ads [data-testid="stElementContainer"]:has(.iconbtn-anchor) + [data-testid="stElementContainer"] button{
+    width:36px !important; min-width:36px; min-height:36px !important; height:36px; padding:0 !important;
+    border:1px solid transparent !important; }
+html body .stApp .st-key-tabla_ads [data-testid="stElementContainer"]:has(.iconbtn-anchor) + [data-testid="stElementContainer"] button *{
+    color:var(--sub) !important; -webkit-text-fill-color:var(--sub) !important; }
+html body .stApp .st-key-tabla_ads [data-testid="stElementContainer"]:has(.iconbtn-anchor) + [data-testid="stElementContainer"] button:hover{
+    background:var(--surf2) !important; border-color:var(--card-brd) !important; }
+html body .stApp .st-key-tabla_ads [data-testid="stElementContainer"]:has(.iconbtn-anchor) + [data-testid="stElementContainer"] button:hover *{
+    color:var(--txt) !important; -webkit-text-fill-color:var(--txt) !important; }
+/* Si no cabe, la tabla se desliza de lado: ninguna cifra se parte en dos líneas. */
+@container pagina (max-width:1180px){
+    .st-key-tabla_ads [data-testid="stHorizontalBlock"]{ gap:4px !important; }
+    .st-key-tabla_ads .big{ font-stretch:75%; font-size:13px; }
+    .st-key-tabla_ads .th, .st-key-tabla_ads button[kind="tertiary"] p{ font-stretch:70%; }
+    .st-key-tabla_ads .sub{ font-stretch:72%; }
 }
-/* Bloque "Rendimiento desde el último cambio" (fila + card) */
-.perf-block{ background:var(--surf2); border-radius:8px; padding:6px 10px;
-    margin-top:5px; border:1px solid transparent; }
-.perf-block.perf-alert{ border:1px solid rgba(192,57,43,.45); }
-.perf-line{ font-size:10.5px; color:var(--sub); line-height:1.35; }
-.perf-line b{ color:var(--txt); font-weight:600; }
-.perf-time{ color:var(--sub); }
-.perf-sep{ color:var(--ter); margin:0 1px; }
-.perf-warn{ margin-right:5px; animation:perfBlink 1s steps(1) infinite; }
-@keyframes perfBlink{ 50%{ opacity:.15; } }
-.perf-bar{ position:relative; height:5px; border-radius:3px;
-    background:rgba(128,128,128,.16); margin-top:5px; }
-.perf-fill{ height:100%; border-radius:3px;
-    background:var(--txt); transition:width .4s ease; }
-.perf-marker{ position:absolute; top:-1px; left:66.6%; width:2px; height:7px;
-    background:var(--txt); opacity:.8; border-radius:1px; }
+@container pagina (max-width:1040px){
+    .st-key-tabla_ads{ overflow-x:auto !important; overscroll-behavior-x:contain; padding-bottom:8px; }
+    .st-key-tabla_ads [data-testid="stHorizontalBlock"]{ flex-wrap:nowrap !important; }
+    .st-key-tabla_ads > *{ min-width:1080px !important; }
+}
+/* Bloque "Rendimiento desde el último cambio" (ventana Info) */
+.perf-block{ display:flex; flex-wrap:wrap; align-items:center; gap:8px 24px; padding:12px 16px;
+    background:var(--surf2); border:1px solid var(--card-brd); border-radius:8px;
+    font-size:13px; line-height:20px; color:var(--sub); font-variant-numeric:tabular-nums lining-nums; }
+.perf-block b{ color:var(--txt); font-weight:500; }
 </style>
 """
 
@@ -2636,7 +2533,7 @@ def seccion_lote():
 # --------------------------------------------------------------------------- #
 def seccion_venta_manual():
     """Registrar venta manual, en la barra lateral izquierda."""
-    with st.sidebar.expander("➕ Registrar venta", expanded=False):
+    with st.sidebar.expander("Registrar venta", expanded=False):
         st.caption("Registra una venta al instante (se atribuye al período de presupuesto "
                    "activo del anuncio).")
         anuncios = db.obtener_anuncios(solo_activos=False)
@@ -2676,7 +2573,7 @@ def seccion_venta_manual():
 
 def seccion_corregir_ventas():
     """Corregir/borrar una venta puntual mal importada (p. ej. 9000 en vez de 90)."""
-    with st.sidebar.expander("🩹 Corregir venta", expanded=False):
+    with st.sidebar.expander("Corregir venta", expanded=False):
         st.caption("¿Se subió una venta con el valor equivocado (ej. 9000 en vez de 90)? "
                    "Corrige el valor aquí mismo, o bórrala y vuelve a leer el Excel/Sheet "
                    "ya corregido.")
@@ -2911,110 +2808,53 @@ def seccion_manual():
 # --------------------------------------------------------------------------- #
 _LOGIN_CSS = """
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..800&family=Inter:wght@400;500;600&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..700&family=Inter:wght@400;500;600&display=swap');
 [data-testid="stSidebar"], [data-testid="stSidebarCollapsedControl"],
 [data-testid="collapsedControl"], header[data-testid="stHeader"], [data-testid="stToolbar"]{ display:none !important; }
-[data-testid="stAppViewContainer"], .stApp{ background:var(--bg) !important; overflow:hidden; }
-/* Centrado perfecto: una sola columna en el centro exacto */
+[data-testid="stAppViewContainer"], .stApp{ background:var(--bg) !important; }
+[data-testid="stElementContainer"]:has([data-testid="stMarkdownContainer"] > style:only-child){ display:none !important; }
 [data-testid="stMain"]{ display:flex !important; align-items:center !important; justify-content:center !important; min-height:100vh; }
-[data-testid="stMainBlockContainer"], .block-container{ max-width:420px !important; width:100%;
-    padding:2.5vh 1.1rem !important; position:relative; z-index:2; }
+[data-testid="stMainBlockContainer"], .block-container{ max-width:432px !important; width:100%;
+    padding:32px 16px !important; }
+.stApp, .stApp [data-testid="stMarkdownContainer"], .stApp p, .stApp label, .stApp input, .stApp button{ font-family:'Inter',sans-serif; color:var(--txt); }
 
-/* ---------- Fondo papel con verde MUY difuminado (patrón suave) ---------- */
-.login-bg{ position:fixed; inset:0; z-index:0; overflow:hidden; pointer-events:none; background:var(--bg); }
-.login-bg .aurora{ position:absolute; inset:-40%;
-    background:
-      radial-gradient(45% 45% at 26% 26%, var(--glow1) 0%, transparent 60%),
-      radial-gradient(40% 40% at 74% 52%, var(--glow3) 0%, transparent 60%),
-      radial-gradient(52% 52% at 50% 82%, var(--glow2) 0%, transparent 62%),
-      radial-gradient(35% 35% at 82% 20%, var(--glow1) 0%, transparent 60%);
-    filter:blur(70px); animation:aurora 22s ease-in-out infinite alternate; }
-.login-bg .grid{ position:absolute; inset:0;
-    background-image:linear-gradient(rgba(128,128,128,.10) 1px, transparent 1px),
-        linear-gradient(90deg, rgba(128,128,128,.10) 1px, transparent 1px);
-    background-size:46px 46px;
-    -webkit-mask:radial-gradient(circle at 50% 42%, #000 0%, transparent 78%);
-    mask:radial-gradient(circle at 50% 42%, #000 0%, transparent 78%); }
-.login-bg .blob{ position:absolute; width:460px; height:460px; border-radius:50%;
-    filter:blur(90px); opacity:.22; }
-.login-bg .blob-1{ background:var(--signal); top:-140px; left:-120px; animation:blob1 20s ease-in-out infinite alternate; }
-.login-bg .blob-2{ background:var(--c-cyan); bottom:-150px; right:-120px; animation:blob2 26s ease-in-out infinite alternate; }
-.login-bg .particles span{ position:absolute; width:3px; height:3px; border-radius:50%;
-    background:var(--signal); opacity:.22; animation:floaty linear infinite; }
-@keyframes aurora{
-    0%{ transform:translate(-4%,-3%) rotate(0deg) scale(1.1); }
-    50%{ transform:translate(4%,3%) rotate(7deg) scale(1.28); }
-    100%{ transform:translate(-2%,5%) rotate(-5deg) scale(1.16); } }
-@keyframes blob1{ 0%{transform:translate(0,0) scale(1)} 100%{transform:translate(60px,50px) scale(1.15)} }
-@keyframes blob2{ 0%{transform:translate(0,0) scale(1)} 100%{transform:translate(-50px,-40px) scale(1.1)} }
-@keyframes floaty{ 0%{transform:translate(0,0); opacity:0}
-    10%{opacity:.3} 90%{opacity:.3} 100%{transform:translate(14px,-120px); opacity:0} }
-
-/* ---------- Logo + título ---------- */
-.login-brand{ text-align:center; margin:0 0 22px; animation:fadeInDown .6s cubic-bezier(.2,.7,.3,1) both; }
-.login-logo{ width:76px; height:76px; margin:0 auto 20px; border-radius:22px; color:var(--on-signal);
+[data-testid="stMarkdownContainer"]:has(> .login-brand),
+[data-testid="stMarkdownContainer"]:has(> .login-cardtitle),
+[data-testid="stMarkdownContainer"]:has(> .login-feats2){ margin-bottom:0 !important; }
+.login-brand{ margin:0 0 8px; }
+.login-logo{ width:48px; height:48px; margin:0 0 24px; border-radius:12px; color:var(--on-signal);
     background:var(--signal); display:flex; align-items:center; justify-content:center; }
-.login-logo svg{ width:40px; height:40px; }
-.login-title, .login-title *{ font-family:'Archivo',sans-serif !important; font-stretch:75% !important; font-weight:800 !important;
-    font-size:40px !important; line-height:1 !important; margin:0; letter-spacing:-.01em;
+.login-logo svg{ width:28px; height:28px; }
+.login-title, .login-title *{ font-family:'Archivo',sans-serif !important; font-stretch:80% !important;
+    font-weight:600 !important; font-size:32px !important; line-height:40px !important; margin:0; padding:0 !important;
     color:var(--txt) !important; -webkit-text-fill-color:var(--txt) !important; }
-/* Botón del ojo (mostrar contraseña): misma superficie que el campo */
-.stTextInput button{ background:var(--card) !important; color:var(--sub) !important;
-    border:1px solid var(--brd2) !important; border-left:none !important; }
+.login-sub{ color:var(--sub) !important; font-size:14px !important; line-height:20px !important; margin:8px 0 0 !important; }
+
+.st-key-login_card{ padding:24px !important; background:var(--card) !important;
+    border:1px solid var(--card-brd) !important; border-radius:12px !important; }
+.login-cardtitle{ font-size:16px; line-height:24px; font-weight:500; color:var(--txt); }
+.stTextInput label p{ color:var(--sub) !important; font-size:13px !important; line-height:20px !important; }
+[data-testid="stTextInputRootElement"]{ background:var(--bg) !important; border:1px solid var(--brd2) !important;
+    border-radius:8px !important; min-height:44px; }
+[data-testid="stTextInputRootElement"] *{ background-color:transparent !important; border-color:transparent !important; }
+.stTextInput input{ color:var(--txt) !important; font-size:14px !important; }
+.stTextInput input::placeholder{ color:var(--ter) !important; opacity:1; }
 .stTextInput button svg{ fill:var(--sub) !important; }
-.login-sub{ font-family:'Inter',sans-serif; color:var(--sub); font-size:14px; margin:10px 0 0; }
+[data-testid="stTextInputRootElement"]:focus-within{ border-color:var(--acc) !important;
+    box-shadow:0 0 0 1px var(--acc) !important; }
+html body .stApp .stButton button{ width:100%; min-height:44px; border-radius:8px !important;
+    border:1px solid transparent !important; background:var(--signal) !important; box-shadow:none !important;
+    transition:background-color .15s cubic-bezier(.22,1,.36,1), transform .15s cubic-bezier(.22,1,.36,1); }
+html body .stApp .stButton button:hover{ background:color-mix(in srgb, var(--signal) 88%, var(--txt)) !important; }
+html body .stApp .stButton button:active{ transform:scale(.98); }
+html body .stApp .stButton button:focus-visible{ outline:2px solid var(--acc) !important; outline-offset:2px; }
+html body .stApp .stButton button p{ color:var(--on-signal) !important; font-size:14px !important; font-weight:500; }
 
-/* ---------- Tarjeta blanca ---------- */
-div[data-testid="stVerticalBlockBorderWrapper"], .st-key-login_card{
-    position:relative; overflow:hidden; padding:18px 18px 8px;
-    background:var(--card) !important; backdrop-filter:none;
-    border:1px solid var(--card-brd) !important; border-radius:20px !important;
-    box-shadow:0 24px 60px -30px rgba(17,17,17,.25);
-    animation:fadeInUp .5s cubic-bezier(.2,.7,.3,1) both; }
-div[data-testid="stVerticalBlockBorderWrapper"]::before, .st-key-login_card::before{
-    content:""; position:absolute; top:0; left:0; right:0; height:3px;
-    background:var(--signal); }
-.login-cardtitle{ font-family:'Archivo',sans-serif; font-stretch:75%; font-weight:800; font-size:24px; color:var(--txt);
-    margin:4px 0 14px; }
-
-/* Campos */
-.stTextInput label p, .stTextInput label{ color:var(--sub) !important; font-family:'Inter',sans-serif;
-    font-size:13px !important; font-weight:500 !important; }
-.stTextInput div[data-baseweb="input"], .stTextInput input{ background:var(--card) !important;
-    border-radius:10px !important; }
-.stTextInput input{ border:1px solid var(--brd2) !important; color:var(--txt) !important;
-    padding:13px 14px !important; font-family:'Inter',sans-serif; }
-.stTextInput input:focus{ border-color:var(--txt) !important;
-    box-shadow:0 0 0 3px rgba(215,255,58,.55) !important; }
-.stTextInput div[data-baseweb="input"]{ border:none !important; }
-
-/* Botón: PÍLDORA neón lima (mismo look que el resto de la app) */
-.stButton>button{ position:relative; overflow:hidden; width:100%;
-    border:1px solid var(--on-signal) !important; border-radius:9999px !important;
-    background:var(--signal) !important; color:var(--on-signal) !important;
-    font-family:'Inter',sans-serif; font-weight:600 !important; font-size:15px;
-    padding:12px 0 !important;
-    box-shadow:none !important; transition:transform .3s ease-out, box-shadow .3s ease-out; }
-.stButton>button:hover{ transform:translateY(-2px); box-shadow:0 10px 22px -10px rgba(17,17,17,.4) !important; }
-.stButton>button p{ color:var(--on-signal) !important; }
-
-/* Features abajo */
-.login-feats2{ display:flex; align-items:center; justify-content:center; gap:14px; flex-wrap:wrap;
-    margin:20px auto 0; animation:fadeInUp .5s ease both; }
-.login-feats2 .feat{ display:flex; align-items:center; gap:7px; color:var(--sub);
-    font-family:'Inter',sans-serif; font-size:12px; }
-.login-feats2 .feat svg{ width:15px; height:15px; stroke:var(--c-green); opacity:.9; }
-.login-feats2 .sep{ width:1px; height:14px; background:var(--card-brd); }
-.login-foot{ position:fixed; left:0; right:0; bottom:14px; text-align:center;
-    font-family:'Inter',sans-serif; color:var(--sub); font-size:11px; z-index:3; line-height:1.7; }
-.login-foot .ver{ color:var(--sub); font-size:10.5px; }
-.login-foot .hp{ color:var(--c-green); }
-
-@media (prefers-reduced-motion: reduce){ .login-brand, .login-feats2, .st-key-login_card, .login-bg *{ animation:none !important; } }
-/* Celular: el pie deja de ser fijo para no montarse sobre la lista de abajo */
-@media (max-width:768px){ .login-foot{ position:static; margin-top:18px; } .login-title, .login-title *{ font-size:34px !important; } }
-@keyframes fadeInDown{ 0%{opacity:0; transform:translateY(-18px)} 100%{opacity:1; transform:translateY(0)} }
-@keyframes fadeInUp{ 0%{opacity:0; transform:translateY(18px)} 100%{opacity:1; transform:translateY(0)} }
+.login-feats2{ display:grid; gap:8px; margin:8px 0 0; }
+.login-feats2 .feat{ display:flex; align-items:center; gap:8px; color:var(--sub); font-size:13px; line-height:20px; }
+.login-feats2 .feat span{ color:var(--sub); }
+.login-feats2 .feat svg{ width:16px; height:16px; flex:none; stroke:var(--sub); }
+.login-foot{ color:var(--ter); font-size:12px; line-height:16px; margin-top:16px; }
 </style>
 """
 
@@ -3029,47 +2869,31 @@ _LOGIN_HEADER = """
     </svg>
   </div>
   <h1 class="login-title">Ads Command Center</h1>
-  <p class="login-sub">Control total de tus campañas de Facebook Ads</p>
+  <p class="login-sub">Gasto, ventas y ganancia de tus anuncios de Facebook</p>
 </div>
 """
 
 _LOGIN_FEATS = """
 <div class="login-feats2">
   <div class="feat">
-    <svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <svg viewBox="0 0 24 24" fill="none" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
       <rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/>
       <rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
     <span>Campañas, conjuntos y anuncios</span>
   </div>
-  <div class="sep"></div>
   <div class="feat">
-    <svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <svg viewBox="0 0 24 24" fill="none" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
       <path d="M3 3v18h18"/><path d="M7 15l4-5 3 3 5-7"/></svg>
     <span>ROAS, gasto y presupuesto de hoy</span>
   </div>
-  <div class="sep"></div>
   <div class="feat">
-    <svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <svg viewBox="0 0 24 24" fill="none" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
       <path d="M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-1 1"/>
       <path d="M14 11a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l1-1"/></svg>
-    <span>Excel + Supabase unidos</span>
+    <span>Ventas de Google Sheets y Supabase</span>
   </div>
 </div>
 """
-
-# Partículas flotantes (posiciones y duraciones fijas, deterministas).
-_LOGIN_PARTICULAS = [(8, 78, 15, 0), (18, 40, 18, 3), (27, 88, 13, 6), (36, 20, 20, 1),
-                     (45, 65, 16, 4), (54, 35, 19, 7), (63, 82, 14, 2), (72, 15, 21, 5),
-                     (80, 58, 17, 8), (88, 30, 15, 3), (94, 72, 19, 6), (13, 55, 16, 9)]
-
-
-def _login_bg_html() -> str:
-    parts = "".join(
-        f'<span style="left:{x}%;top:{y}%;animation-duration:{d}s;animation-delay:{dl}s"></span>'
-        for (x, y, d, dl) in _LOGIN_PARTICULAS)
-    return ('<div class="login-bg"><div class="aurora"></div><div class="grid"></div>'
-            '<div class="blob blob-1"></div><div class="blob blob-2"></div>'
-            f'<div class="particles">{parts}</div></div>')
 
 
 def _auth_token() -> str:
@@ -3090,7 +2914,6 @@ def _gate_password():
         return
 
     st.markdown(_LOGIN_CSS, unsafe_allow_html=True)
-    st.markdown(_login_bg_html(), unsafe_allow_html=True)
     st.markdown(_LOGIN_HEADER, unsafe_allow_html=True)
     with st.container(border=True, key="login_card"):
         st.markdown('<div class="login-cardtitle">Iniciar sesión</div>', unsafe_allow_html=True)
@@ -3105,10 +2928,8 @@ def _gate_password():
             else:
                 st.error("Usuario o contraseña incorrectos.")
     st.markdown(_LOGIN_FEATS, unsafe_allow_html=True)
-    st.markdown(
-        f'<div class="login-foot"><span class="ver">{_html.escape(APP_VERSION)}</span><br>'
-        f'Hecho con <span class="hp">&#10084;</span> por Daniel M</div>',
-        unsafe_allow_html=True)
+    st.markdown(f'<div class="login-foot">{_html.escape(APP_VERSION)} · Hecho por Daniel M</div>',
+                unsafe_allow_html=True)
     st.stop()
 
 
@@ -3163,7 +2984,7 @@ def seccion_conexiones():
             col[0].markdown(f"**{_html.escape(c.get('alias') or 'Business')}**  ·  #{c['id']}")
             col[0].caption(f"App ID {c.get('app_id') or '— (sin App ID)'}  ·  token …{tok[-6:]}")
             if c.get("ultimo_error"):
-                col[0].caption(f"⚠️ {c['ultimo_error']}")
+                col[0].caption(f"Último error: {c['ultimo_error']}")
             activa = bool(c["activo"])
             if col[1].button("Desactivar" if activa else "Activar", key=f"act_{c['id']}"):
                 db.actualizar_conexion(c["id"], activo=0 if activa else 1)
@@ -3208,7 +3029,7 @@ def seccion_conexiones():
                             time.sleep(1.0)
                             st.rerun()
 
-    st.subheader("➕ Conectar un Business")
+    st.subheader("Conectar un Business")
     with st.form("form_conexion", clear_on_submit=False):
         alias = st.text_input("Nombre del Business *", placeholder="ej. BM Amigurumis")
         app_id = st.text_input("App ID *", help="developers.facebook.com → tu app → "
@@ -3239,61 +3060,50 @@ def seccion_conexiones():
 #  Tema visual (modo oscuro pulido)
 # --------------------------------------------------------------------------- #
 # --------------------------------------------------------------------------- #
-#  Paletas: cada una con versión oscura y clara. Se elige en Configuración →
+#  Paletas: fondos neutros y un solo acento, en versión oscura y clara. Se elige en Configuración →
 #  Apariencia (db: ui_paleta, ui_modo). Todos los colores de la app salen de aquí.
 # --------------------------------------------------------------------------- #
-def _tema(bg, card, surf2, sbar, brd, brd2, txt, sub, ter, signal, on_signal, soft, link,
-          green, red, amber, blue, purple, cyan, glow1, glow2, glow3):
-    return dict(bg=bg, card=card, surf2=surf2, sbar=sbar, brd=brd, brd2=brd2, txt=txt, sub=sub,
-                ter=ter, signal=signal, on_signal=on_signal, soft=soft, link=link, green=green,
-                red=red, amber=amber, blue=blue, purple=purple, cyan=cyan,
-                glow1=glow1, glow2=glow2, glow3=glow3)
+def _tema(bg, card, surf2, sbar, txt, sub, ter, signal, on_signal, acc, green, red, amber):
+    """Un tema: rampa neutra (superficies y 3 tonos de texto), UN acento y 3 colores con
+    significado. Las líneas salen del color de texto con transparencia.
+    signal = relleno del acento (botón principal) · acc = el mismo acento como tinta
+    (líneas de gráfica, enlaces), más oscuro en claro para que se lea."""
+    r, g, b = (int(txt[i:i + 2], 16) for i in (1, 3, 5))
+    return dict(bg=bg, card=card, surf2=surf2, sbar=sbar, txt=txt, sub=sub, ter=ter,
+                brd=f"rgba({r},{g},{b},.10)", brd2=f"rgba({r},{g},{b},.20)",
+                neu=f"rgba({r},{g},{b},.46)",
+                signal=signal, on_signal=on_signal, acc=acc,
+                green=green, red=red, amber=amber)
 
 
 PALETAS = {
     "selva": {
-        "nombre": "Selva", "desc": "Oliva y lima, con verde-azulado y azul para dar vida",
-        "dark": _tema("#131710", "#1B2017", "#222A1E", "#161A13", "#2E3628", "#3A4432", "#EEF0E4",
-                      "#A9B09C", "#6F7866", "#D7FF3A", "#18181B", "rgba(215,255,58,.28)", "#6EE7D2",
-                      "#5BD48A", "#FF7A95", "#F5B942", "#7FA6FF", "#B79CFF", "#5FD3E8",
-                      "rgba(215,255,58,.16)", "rgba(110,231,210,.14)", "rgba(127,166,255,.14)"),
-        "light": _tema("#F3F3EB", "#FFFFFF", "#E9EBDD", "#EEF0E3", "#DADFCC", "#C4CCB3", "#17191A",
-                       "#5B6256", "#8A9183", "#D7FF3A", "#18181B", "rgba(170,205,20,.30)", "#0F766E",
-                       "#166534", "#9F1239", "#92400E", "#1D4ED8", "#6D28D9", "#0E7490",
-                       "rgba(215,255,58,.45)", "rgba(20,184,166,.18)", "rgba(37,99,235,.12)"),
+        "nombre": "Selva", "desc": "Gris con un punto de oliva, acento lima",
+        "dark": _tema("#141513", "#1A1B19", "#242522", "#0F100E", "#EDEEE9", "#A4A79E", "#8D9087",
+                      "#D7FF3A", "#18181B", "#D7FF3A", "#4CC38A", "#FF7B7F", "#E9B44C"),
+        "light": _tema("#FAFAF8", "#FFFFFF", "#F2F2EF", "#F5F5F2", "#171816", "#52554D", "#686B62",
+                       "#D7FF3A", "#18181B", "#566B00", "#15753A", "#C8283D", "#8F5200"),
     },
     "tinta": {
-        "nombre": "Tinta", "desc": "Papel y tinta, acento cobalto",
-        "dark": _tema("#121316", "#1A1C21", "#202329", "#15171B", "#2B2E35", "#3A3E47", "#ECEAE3",
-                      "#9A9CA4", "#6B6E76", "#7B95FF", "#0E1024", "rgba(123,149,255,.26)", "#9DB0FF",
-                      "#5DD49A", "#FF7A8A", "#F5B84C", "#7B95FF", "#C3A6FF", "#5FD3E8",
-                      "rgba(123,149,255,.16)", "rgba(93,212,154,.10)", "rgba(195,166,255,.12)"),
-        "light": _tema("#F5F3EE", "#FFFFFF", "#ECE9E1", "#F0EEE7", "#DFDCD4", "#CBC7BD", "#15161A",
-                       "#5B5E66", "#8A8D95", "#2448D6", "#FFFFFF", "rgba(36,72,214,.14)", "#1F3FBF",
-                       "#1A7F4B", "#C8283D", "#A35B00", "#2448D6", "#6D28D9", "#0E7490",
-                       "rgba(36,72,214,.12)", "rgba(26,127,75,.10)", "rgba(109,40,217,.10)"),
+        "nombre": "Tinta", "desc": "Gris de papel, acento cobalto",
+        "dark": _tema("#131416", "#191A1D", "#232428", "#0F1012", "#ECECEA", "#A2A3A8", "#8B8C92",
+                      "#8DA3FF", "#0E1024", "#8DA3FF", "#4CC38A", "#FF7B7F", "#E9B44C"),
+        "light": _tema("#FAFAF8", "#FFFFFF", "#F2F2EF", "#F5F5F2", "#16171A", "#52545A", "#686A72",
+                       "#2448D6", "#FFFFFF", "#2448D6", "#15753A", "#C8283D", "#8F5200"),
     },
     "terminal": {
-        "nombre": "Terminal", "desc": "Azul marino y ámbar de tablero de bolsa",
-        "dark": _tema("#0B1220", "#121B2E", "#182440", "#0E1627", "#22304B", "#2F4064", "#E6ECF8",
-                      "#8E9AB5", "#5F6B86", "#FFB020", "#15130A", "rgba(255,176,32,.26)", "#7CB4FF",
-                      "#3DDC97", "#FF5C7A", "#FFB020", "#7CB4FF", "#C3A6FF", "#5FD3E8",
-                      "rgba(255,176,32,.14)", "rgba(124,180,255,.14)", "rgba(61,220,151,.12)"),
-        "light": _tema("#F2F5FA", "#FFFFFF", "#E6EBF4", "#EDF1F8", "#D6DEEB", "#BFCBDD", "#0E1626",
-                       "#5A6680", "#8792A8", "#FFB020", "#15130A", "rgba(255,176,32,.32)", "#1D5FD1",
-                       "#117A4C", "#C21F3E", "#9A5A00", "#1D5FD1", "#6D28D9", "#0E7490",
-                       "rgba(255,176,32,.22)", "rgba(29,95,209,.12)", "rgba(17,122,76,.10)"),
+        "nombre": "Terminal", "desc": "Gris frío, acento ámbar",
+        "dark": _tema("#131518", "#191C20", "#23272C", "#0F1113", "#EAEDF1", "#A1A6AE", "#8A9099",
+                      "#FFB020", "#15130A", "#FFB020", "#4CC38A", "#FF7B7F", "#E9B44C"),
+        "light": _tema("#F9FAFA", "#FFFFFF", "#F1F3F4", "#F4F5F6", "#14171C", "#4F555E", "#656C76",
+                       "#FFB020", "#15130A", "#8F5600", "#15753A", "#C8283D", "#8F5200"),
     },
     "pizarra": {
-        "nombre": "Pizarra", "desc": "Gris azulado y violeta, con cian y rosa",
-        "dark": _tema("#15141D", "#1D1C27", "#242333", "#18171F", "#2E2C3D", "#3D3A50", "#ECEAF4",
-                      "#9C9AAD", "#6C6A7D", "#9F8CFF", "#15131F", "rgba(159,140,255,.26)", "#B9ABFF",
-                      "#58D597", "#FF7792", "#F4B54A", "#7FA6FF", "#B9ABFF", "#5FD3E8",
-                      "rgba(159,140,255,.18)", "rgba(95,211,232,.12)", "rgba(255,119,146,.10)"),
-        "light": _tema("#F4F3F8", "#FFFFFF", "#EAE8F2", "#EFEDF6", "#DEDCE8", "#C9C6D8", "#17161F",
-                       "#5E5C6E", "#8B899B", "#6D4AFF", "#FFFFFF", "rgba(109,74,255,.14)", "#5B3DE0",
-                       "#1A7F4B", "#C8283D", "#A35B00", "#4C3BCF", "#6D4AFF", "#0E7490",
-                       "rgba(109,74,255,.12)", "rgba(14,116,144,.10)", "rgba(200,40,61,.08)"),
+        "nombre": "Pizarra", "desc": "Gris neutro, acento violeta",
+        "dark": _tema("#141416", "#1A1A1D", "#242428", "#0F0F11", "#ECECEF", "#A3A2A9", "#8D8C94",
+                      "#A898FF", "#15131F", "#A898FF", "#4CC38A", "#FF7B7F", "#E9B44C"),
+        "light": _tema("#FAFAFB", "#FFFFFF", "#F2F2F4", "#F5F5F7", "#17171A", "#535259", "#69686F",
+                       "#6D4AFF", "#FFFFFF", "#5B3DE0", "#15753A", "#C8283D", "#8F5200"),
     },
 }
 PALETA_DEFECTO, MODO_DEFECTO = "selva", "auto"
@@ -3325,409 +3135,425 @@ def _inject_theme_vars():
         theme = modo
     T = PALETAS[pal][theme]
     global TXT_HEX, GRID_HEX, TER_HEX, SUB_HEX, C_OK, C_SIGNAL
-    global C_GREEN, C_RED, C_AMBER, C_BLUE, C_PURPLE, C_CYAN, C_WARN, C_BAD
+    global C_GREEN, C_RED, C_AMBER, C_BLUE, C_PURPLE, C_CYAN, C_WARN, C_BAD, ACC_HEX, NEU_HEX
     TXT_HEX, GRID_HEX, TER_HEX, SUB_HEX = T["txt"], T["brd"], T["ter"], T["sub"]
     C_GREEN, C_RED, C_AMBER = T["green"], T["red"], T["amber"]
-    C_BLUE, C_PURPLE, C_CYAN = T["blue"], T["purple"], T["cyan"]
+    ACC_HEX, NEU_HEX = T["acc"], T["neu"]
+    C_BLUE, C_PURPLE, C_CYAN = T["acc"], T["sub"], T["sub"]
     C_WARN, C_BAD, C_OK, C_SIGNAL = C_AMBER, C_RED, C_GREEN, T["signal"]
     css = (f"--bg:{T['bg']};--card:{T['card']};--surf2:{T['surf2']};--sbar:{T['sbar']};"
            f"--card-brd:{T['brd']};--brd2:{T['brd2']};--txt:{T['txt']};--sub:{T['sub']};--ter:{T['ter']};"
-           f"--signal:{T['signal']};--on-signal:{T['on_signal']};--signal-soft:{T['soft']};--link:{T['link']};"
-           f"--c-green:{T['green']};--c-red:{T['red']};--c-amber:{T['amber']};--c-blue:{T['blue']};"
-           f"--c-purple:{T['purple']};--c-cyan:{T['cyan']};"
-           f"--glow1:{T['glow1']};--glow2:{T['glow2']};--glow3:{T['glow3']};"
-           f"--ok:{T['green']};--warn:{T['red']};--p1:{T['txt']};--p2:{T['txt']};--plight:{T['txt']};")
+           f"--signal:{T['signal']};--on-signal:{T['on_signal']};--acc:{T['acc']};--neu:{T['neu']};"
+           f"--c-green:{T['green']};--c-red:{T['red']};--c-amber:{T['amber']};"
+           f"--tabla-filtro:{'invert(.9) hue-rotate(180deg)' if theme == 'dark' else 'none'};")
     st.markdown(f"<style>:root{{{css}}} html{{color-scheme:{theme};}}</style>", unsafe_allow_html=True)
     st.session_state["_ui_theme"] = theme
     st.session_state["_ui_paleta"] = pal
 
 
 def _inject_responsive_css():
-    """Capa final de estilo (v146): tipografía Archivo, botones secundarios en contorno
-    y diseño RESPONSIVE para celular. Va DESPUÉS de _inject_css para ganarle sin tocar
-    las reglas previas; si algo se ve mal, basta con no llamar a esta función."""
+    """Ajustes para pantallas medianas y celular. Va DESPUÉS de _inject_css."""
     st.markdown("""
     <style>
-    /* ---- Tipografía: Archivo condensada para cifras y títulos, números tabulares ---- */
-    h1, .stMarkdown h1, h2, .stMarkdown h2, .toptab.active, .tval, .acc-name,
-    [data-testid="stMetricValue"], .login-title, .login-cardtitle,
-    [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stHorizontalBlock"] button p,
-    [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stLayoutWrapper"] button p{
-        font-family:'Archivo',sans-serif !important; font-stretch:75% !important;
-        font-weight:800 !important; letter-spacing:-.01em !important;
-        font-variant-numeric:tabular-nums lining-nums; }
-    .toptab.active,
-    [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stHorizontalBlock"] button p,
-    [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stLayoutWrapper"] button p{
-        text-transform:none !important; font-size:clamp(28px,3.4vw,46px) !important;
-        line-height:1 !important; white-space:nowrap !important; }
-    h1, .stMarkdown h1{ text-transform:none !important; font-size:clamp(28px,3.6vw,48px) !important;
-        line-height:1 !important; }
-    /* Etiquetas: sin MAYÚSCULAS forzadas ni tracking ancho (se leen mejor). */
-    .tlbl, .hcol, table.ads thead th, [data-testid="stMetricLabel"],
-    .stButton button[kind="tertiary"] p, .acc-name small, .meta-mini{
-        text-transform:none !important; letter-spacing:0 !important; }
-    .tlbl{ font-size:12.5px !important; font-weight:600 !important; }
-    .stButton button[kind="tertiary"] p{ font-size:11px !important; font-weight:600 !important; }
-    .big, .sub, .meta-mini, .gcell{ font-variant-numeric:tabular-nums; }
-
-    /* ---- Tarjetas de cifras: el número nunca se parte en dos líneas ---- */
-    .tcard{ container-type:inline-size; min-width:0 !important; }
-    .tval{ white-space:normal !important; word-break:keep-all; overflow-wrap:normal;
-        font-size:clamp(17px,12.5cqi,38px) !important; line-height:1.05 !important; }
-    /* Cifras de la tabla: solo se parten en el espacio ("80,00 / US$"), nunca a mitad. */
-    .big, .sub, .gcell{ word-break:keep-all !important; overflow-wrap:normal !important; }
-    /* Barra lateral y marca sin MAYÚSCULAS forzadas */
-    [data-testid="stSidebar"] *, .acc-name{ text-transform:none !important; }
-    [data-testid="stSidebar"] label, [data-testid="stSidebar"] .stButton p{ letter-spacing:0 !important; }
-
-    /* ---- Botones: lima solo para la acción principal; secundarios en contorno ---- */
-    html body .stApp .stButton button[kind="secondary"],
-    html body .stApp [data-testid="stBaseButton-secondary"]{
-        background:transparent !important; background-color:transparent !important;
-        border:1px solid var(--brd2) !important; box-shadow:none !important; }
-    html body .stApp .stButton button[kind="secondary"] p,
-    html body .stApp [data-testid="stBaseButton-secondary"] p{ color:var(--txt) !important; }
-    html body .stApp .stButton button[kind="secondary"]:hover,
-    html body .stApp [data-testid="stBaseButton-secondary"]:hover{
-        border-color:var(--txt) !important; background:var(--surf2) !important; }
-    /* Las pestañas Dashboard/Gráficos son botones-título: sin contorno ni fondo. */
-    html body .stApp [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stHorizontalBlock"] button,
-    html body .stApp [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stLayoutWrapper"] button{
-        border:none !important; background:transparent !important; background-color:transparent !important; }
-    /* Streamlit pone margin-bottom:-16px al markdown: desalineaba "Dashboard" de "Gráficos". */
-    [data-testid="stMarkdownContainer"]:has(> .toptab.active){ margin-bottom:0 !important; }
-    /* Controles segmentados (Ver por / Estado) en minúsculas normales */
-    button[kind="segmented_control"], button[kind="segmented_controlActive"],
-    button[data-variant="segmented_control"],
-    button[kind="segmented_control"] *, button[kind="segmented_controlActive"] *,
-    button[data-variant="segmented_control"] *{ text-transform:none !important; letter-spacing:0 !important; }
-    /* Iconos Material: en botones secundarios/terciarios, expanders y el control de la barra
-       lateral heredan tinta oscura (var(--on-signal)) -> invisibles en oscuro. Tinta del tema. */
-    .stApp button[kind="secondary"] [data-testid="stIconMaterial"],
-    .stApp button[kind="tertiary"] [data-testid="stIconMaterial"],
-    .stApp [data-testid="stBaseButton-secondary"] [data-testid="stIconMaterial"],
-    [data-testid="stExpander"] [data-testid="stIconMaterial"],
-    [data-testid="stSidebarCollapseButton"] [data-testid="stIconMaterial"],
-    [data-testid="stSidebarCollapsedControl"] [data-testid="stIconMaterial"],
-    [data-testid="stSidebarCollapsedControl"] svg, [data-testid="stSidebarCollapseButton"] svg{
-        color:var(--txt) !important; fill:var(--txt) !important; opacity:1 !important; }
-    /* Placeholder de los filtros (multiselect): "Todos los Business" era tinta oscura al 60 %. */
-    [data-testid="stMultiSelect"] [data-baseweb="select"] > div > div > div:not([data-baseweb="tag"]),
-    [data-testid="stSelectbox"] [data-baseweb="select"] > div > div > div{ color:var(--sub) !important; }
-    [data-testid="stSelectbox"] [data-baseweb="select"] [aria-selected], [data-baseweb="select"] input{ color:var(--txt) !important; }
-    /* Botón de un popover ABIERTO (Filtros, Registrar venta…): Streamlit le pone fondo
-       claro y el texto del tema queda invisible en oscuro. Misma superficie que cerrado. */
-    [data-testid="stPopover"] > button, [data-testid="stPopover"] > div > button,
-    [data-testid="stPopoverButton"], [data-testid="stPopoverButton"][aria-expanded="true"],
-    [data-testid="stPopover"] button[aria-expanded="true"]{
-        background:var(--card) !important; background-color:var(--card) !important;
-        border:1px solid var(--brd2) !important; color:var(--txt) !important; }
-    [data-testid="stPopover"] button[aria-expanded="true"] *,
-    [data-testid="stPopoverButton"][aria-expanded="true"] *{ color:var(--txt) !important; }
-    /* Tarjetas KPI: tinte suave del color de cada cifra (más vida sin perder contraste) */
-    .tcard{ background:linear-gradient(180deg, color-mix(in srgb, var(--acc, var(--signal)) 13%, var(--card)),
-        var(--card) 62%) !important; }
-    /* Campo de fecha (Gráficos): misma superficie que los demás campos */
-    [data-testid="stDateInput"] input, [data-testid="stDateInput"] div[data-baseweb="input"],
-    [data-testid="stDateInput"] div[data-baseweb="base-input"]{
-        background:var(--card) !important; color:var(--txt) !important; border-color:var(--brd2) !important; }
-    [data-testid="stDateInput"] svg{ fill:var(--sub) !important; }
-    /* Enlaces con el color de enlace de la paleta */
-    .stMarkdown a, [data-testid="stCaptionContainer"] a{ color:var(--link) !important; }
-    /* Foco visible con teclado */
-    .stApp button:focus-visible, .stApp input:focus-visible, .stApp textarea:focus-visible{
-        outline:2px solid var(--signal) !important; outline-offset:2px !important; }
-    @media (prefers-reduced-motion: reduce){
-        *, *::before, *::after{ animation:none !important; transition:none !important; } }
-
-    /* ===================== CELULAR / TABLET (≤ 768 px) ===================== */
-    @media (max-width: 768px){
-        [data-testid="stMainBlockContainer"], .block-container{
-            padding-left:14px !important; padding-right:14px !important; padding-top:.6rem !important; }
-        /* Cifras clave en cuadrícula de 2 columnas */
-        .trow{ display:grid !important; grid-template-columns:1fr 1fr; gap:10px !important; }
-        .trow .tcard{ padding:12px 12px 11px !important; border-radius:14px !important; }
-        .trow .tcard:last-child:nth-child(odd){ grid-column:1 / -1; }
-        .tval{ font-size:clamp(20px,12cqi,30px) !important; }
-        /* Tabla de anuncios: se desliza de lado; las celdas NO se apilan */
-        .st-key-tabla_ads{ overflow-x:auto !important; -webkit-overflow-scrolling:touch;
-            overscroll-behavior-x:contain; padding-bottom:8px; }
-        .st-key-tabla_ads [data-testid="stHorizontalBlock"]{ flex-wrap:nowrap !important; }
-        .st-key-tabla_ads [data-testid="stColumn"]{ min-width:0 !important; }
-        .st-key-tabla_ads > div > [data-testid="stHorizontalBlock"],
-        .st-key-tabla_ads > [data-testid="stHorizontalBlock"],
-        .st-key-tabla_ads > div > [data-testid="stLayoutWrapper"],
-        .st-key-tabla_ads > [data-testid="stLayoutWrapper"],
-        .st-key-tabla_ads hr.rowline{ min-width:1500px !important; }
-        .st-key-tabla_ads .big, .st-key-tabla_ads .sub{ white-space:nowrap !important; }
-        .st-key-tabla_ads .big{ font-size:14px !important; }
-        /* Títulos/pestañas y controles más compactos */
-        .toptab.active,
-        [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stHorizontalBlock"] button p,
-        [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stLayoutWrapper"] button p{
-            font-size:30px !important; }
-        button[kind="segmented_control"] p, button[kind="segmented_controlActive"] p{
-            font-size:13px !important; }
+    /* ===================== Pantallas medianas: menos columnas, nada se parte ===================== */
+    @media (max-width:1180px){
+        .caja-f.uno{ grid-template-columns:1fr 1fr; }
+        .caja-c.clave{ grid-column:1 / -1; border-bottom:1px solid var(--card-brd); }
+        .caja-c.clave + .caja-c{ border-left:none; }
+    }
+    /* ===================== Celular / tableta ===================== */
+    @media (max-width:768px){
+        [data-testid="stMainBlockContainer"], .block-container{ padding:64px 16px 48px !important; }
+        .caja-c, .caja-f.dos .caja-c{ padding:16px; }
+        .caja-f.dos{ grid-template-columns:1fr 1fr; }
+        .caja-f.dos .caja-c:nth-child(odd){ border-left:none; }
+        .caja-f.dos .caja-c:nth-child(n+3){ border-top:1px solid var(--card-brd); }
+        .caja-c.clave .caja-v{ font-size:32px; line-height:40px; }
+        .caja-v{ font-size:20px; line-height:28px; } .caja-c:not(.clave) .caja-v{ padding-top:0; }
         .stButton button{ min-height:44px; }
-        /* Menú lateral en celular: capa opaca por encima del contenido, con sombra */
-        [data-testid="stSidebar"]{ z-index:999 !important; background:var(--sbar) !important;
-            box-shadow:14px 0 40px rgba(0,0,0,.35); }
+        html body .stApp [class*="st-key-nav_"] .stButton button, html body .stApp .st-key-logout_btn .stButton button{
+            min-height:44px !important; height:44px; }
+        [class*="st-key-nav_"] , .st-key-logout_btn{ margin-bottom:-12px; }
+        /* Menú lateral: capa opaca por encima del contenido */
+        [data-testid="stSidebar"]{ z-index:999 !important; background:var(--sbar) !important; }
         [data-testid="stSidebar"] > div, [data-testid="stSidebarContent"]{ background:var(--sbar) !important; }
         /* Dashboard | Gráficos en una sola línea */
+        .toptab.active{ font-size:28px; }
+        html body .stApp [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stLayoutWrapper"] button p,
+        html body .stApp [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stHorizontalBlock"] button p{
+            font-size:28px !important; }
         [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stLayoutWrapper"] [data-testid="stHorizontalBlock"],
         [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stHorizontalBlock"]{
-            flex-wrap:nowrap !important; gap:18px !important; align-items:baseline !important; }
-        [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stLayoutWrapper"] [data-testid="stColumn"],
-        [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stHorizontalBlock"] [data-testid="stColumn"]{
-            min-width:0 !important; width:auto !important; flex:0 0 auto !important; }
+            flex-wrap:nowrap !important; align-items:baseline !important; }
+        .stTabs [data-baseweb="tab"]{ padding:8px 12px; }
+        .stTabs .stTabs [data-baseweb="tab-list"]{ gap:16px; }
+        .emb{ grid-template-columns:1fr max-content max-content; gap:4px 12px; }
+        .emb .b{ grid-column:1 / -1; margin-bottom:12px; }
     }
     </style>
     """, unsafe_allow_html=True)
 
 
 def _inject_css():
+    """Hoja de estilo única de la app (dirección «libro de caja»)."""
     st.markdown("""
     <style>
-    @import url('https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..800&family=Inter:wght@400;500;600;700&display=swap');
-    /* La paleta (:root con --bg/--card/--txt/… por tema) se inyecta ANTES en
-       _inject_theme_vars() según ?theme=light|dark que manda Datibot. */
-    /* Contenedores TRANSPARENTES para que se vea el fondo (glow + ::before). */
+    @import url('https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..700&family=Inter:wght@400;500;600&display=swap');
+    /* «Libro de caja»: superficies neutras, líneas finas, cifras alineadas y UN acento.
+       La paleta (:root con --bg/--card/--txt/…) la pone ANTES _inject_theme_vars().
+       Espacios en múltiplos de 4 · radios 8 (controles), 12 (tarjetas), 16 (ventanas)
+       · letra 12/13/14/20/32 · pesos 400/500, 600 solo en títulos y cifras clave. */
+    :root{ --ease:cubic-bezier(.22,1,.36,1); }
     html, body{ background:var(--bg); }
     .stApp{ background:var(--bg) !important; color:var(--txt) !important; }
     [data-testid="stAppViewContainer"], [data-testid="stMain"],
     [data-testid="stMainBlockContainer"], .block-container,
     [data-testid="stHeader"]{ background:transparent !important; }
-    [data-testid="stMainBlockContainer"], .block-container{ position:relative; z-index:1;
-        padding-top:1.2rem !important; }
+    [data-testid="stMainBlockContainer"], .block-container{
+        padding:64px 32px !important; max-width:1600px;
+        container:pagina / inline-size; }  /* la tabla se ajusta al espacio real, no a la ventana */
+    /* La cabecera de Streamlit es transparente, mide 60 px y queda ENCIMA del contenido: sin
+       esto se come los clics de lo que haya debajo (los títulos-pestaña y, al bajar, los
+       encabezados fijos de la tabla). Solo sus botones reciben clics. */
+    [data-testid="stHeader"], [data-testid="stHeader"] *{ pointer-events:none; }
+    [data-testid="stHeader"] button, [data-testid="stHeader"] button *,
+    [data-testid="stHeader"] a, [data-testid="stHeader"] a *{ pointer-events:auto; }
     [data-testid="stSidebar"]{ z-index:2; }  /* sin tocar position: en celular Streamlit la pone fija como capa */
+    /* Los bloques que solo traen <style> o un ancla no ocupan sitio (antes dejaban un hueco
+       de 16 px cada uno). Sus estilos y los selectores de hermano siguen funcionando. */
+    [data-testid="stElementContainer"]:has([data-testid="stMarkdownContainer"] > style:only-child),
+    [data-testid="stElementContainer"]:has(.toptabs-anchor),
+    [data-testid="stElementContainer"]:has(.tbl-hdr-anchor),
+    [data-testid="stElementContainer"]:has(.iconbtn-anchor){ display:none !important; }
 
-    /* Scrollbar delgado neutro */
-    ::-webkit-scrollbar{ width:9px; height:9px; }
-    ::-webkit-scrollbar-thumb{ background:rgba(128,128,128,.35); border-radius:8px; }
-    ::-webkit-scrollbar-thumb:hover{ background:rgba(128,128,128,.55); }
+    ::-webkit-scrollbar{ width:8px; height:8px; }
+    ::-webkit-scrollbar-thumb{ background:var(--brd2); border-radius:4px; }
     ::-webkit-scrollbar-track{ background:transparent; }
 
-    body, .stMarkdown, p, label, input, textarea, button, li, td, th{ font-family:'Inter',sans-serif; color:var(--txt); }
-    /* Títulos masivos estilo editorial (Anton condensada) */
-    h1,.stMarkdown h1{ font-family:'Archivo',sans-serif !important; font-weight:400 !important;
-        text-transform:uppercase; letter-spacing:-.02em; line-height:.92;
+    /* ---------- Letra ---------- */
+    body, .stApp, .stMarkdown, [data-testid="stMarkdownContainer"], [data-baseweb="select"] *,
+    p, label, input, textarea, button, li, td, th{
+        font-family:'Inter',sans-serif; color:var(--txt); }
+    strong, b{ font-weight:600; }
+    h1, h2, h3, h4, .stMarkdown h1, .stMarkdown h2, .stMarkdown h3, .stMarkdown h4{
         color:var(--txt) !important; -webkit-text-fill-color:var(--txt) !important;
-        background:none !important; font-size:clamp(34px,4.4vw,60px); }
-    h2,.stMarkdown h2{ font-family:'Archivo',sans-serif !important; font-weight:400 !important;
-        text-transform:uppercase; letter-spacing:-.01em; color:var(--txt) !important;
-        -webkit-text-fill-color:var(--txt) !important; background:none !important; }
-    h3,h4,.stMarkdown h3,.stMarkdown h4{ font-family:'Inter',sans-serif !important; font-weight:600;
-        color:var(--txt) !important; -webkit-text-fill-color:var(--txt) !important; background:none !important; }
-    /* Etiquetas / captions en mono, tono editorial */
+        text-transform:none !important; }
+    h1, .stMarkdown h1, h2, .stMarkdown h2, h3, .stMarkdown h3, .toptab.active, .acc-name,
+    [data-testid="stMetricValue"],
+    [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stHorizontalBlock"] button p,
+    [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stLayoutWrapper"] button p{
+        font-family:'Archivo',sans-serif !important; font-stretch:80% !important;
+        font-weight:600 !important; letter-spacing:0 !important;
+        font-variant-numeric:tabular-nums lining-nums; }
+    h1, .stMarkdown h1{ font-size:32px !important; line-height:40px !important; padding:0 !important; }
+    h2, .stMarkdown h2, h3, .stMarkdown h3{ font-size:20px !important; line-height:28px !important;
+        padding:16px 0 4px !important; }
+    h4, .stMarkdown h4{ font-family:'Inter',sans-serif !important; font-size:14px !important;
+        line-height:20px !important; font-weight:600 !important; }
     [data-testid="stCaptionContainer"], .stCaption, small{ color:var(--sub) !important; }
-    /* Restaurar la fuente de iconos de Material */
+    [data-testid="stCaptionContainer"] p{ font-size:13px !important; line-height:20px !important;
+        max-width:76ch; }
+    [data-testid="stWidgetLabel"] p, .stCheckbox label p, .stRadio label p{
+        font-size:13px !important; line-height:20px !important; }
+    [data-testid="stMetricValue"]{ color:var(--txt); font-size:28px !important; }
+    [data-testid="stMetricValue"] *{ font-family:inherit !important; font-stretch:inherit !important;
+        font-weight:inherit !important; letter-spacing:inherit !important; }
+    [data-testid="stMetricLabel"], [data-testid="stMetricLabel"] p{ color:var(--sub) !important;
+        font-size:13px !important; text-transform:none !important; letter-spacing:0 !important; }
+    .stMarkdown a, [data-testid="stCaptionContainer"] a{ color:var(--acc) !important; }
+    hr{ border-color:var(--card-brd) !important; }
+
+    /* ---------- Íconos: un solo juego (Material), un tamaño, el color de su texto ---------- */
     [class*="material-symbols"], [class*="material-icons"], .material-icons,
     span[data-testid="stIconMaterial"], [data-testid="stIconMaterial"]{
         font-family:'Material Symbols Outlined','Material Symbols Rounded','Material Icons' !important;
-        -webkit-text-fill-color:initial;
-    }
-    /* Sidebar: papel un punto más cálido, con línea a la derecha */
+        -webkit-text-fill-color:initial; }
+    .stButton [data-testid="stIconMaterial"], .stDownloadButton [data-testid="stIconMaterial"]{
+        font-size:18px !important; }
+
+    [data-testid="stTooltipIcon"] svg{ stroke:var(--sub) !important; }
+
+    /* ---------- Barra lateral ---------- */
     [data-testid="stSidebar"]{ background:var(--sbar) !important; border-right:1px solid var(--card-brd); }
-    /* Marca ACC arriba a la izquierda */
-    .acc-brand{ display:flex; align-items:center; gap:11px; padding:2px 2px 8px; }
-    .acc-logo{ width:42px; height:42px; border-radius:12px; flex:none; color:var(--on-signal);
+    [data-testid="stSidebar"] hr{ margin:8px 0 !important; }
+    .acc-brand{ display:flex; align-items:center; gap:12px; padding:0 0 4px; }
+    .acc-logo{ width:32px; height:32px; border-radius:8px; flex:none; color:var(--on-signal);
         background:var(--signal); display:flex; align-items:center; justify-content:center; }
-    .acc-logo svg{ width:23px; height:23px; }
-    .acc-name{ font-family:'Archivo',sans-serif; font-weight:400; font-size:18px; line-height:1;
-        text-transform:uppercase; letter-spacing:-.01em; color:var(--txt); }
-    .acc-name small{ display:block; font-family:'Archivo',sans-serif; font-size:8.5px; font-weight:400;
-        letter-spacing:.16em; color:var(--sub); -webkit-text-fill-color:var(--sub); margin-top:4px; }
-    [data-testid="stSidebar"] h3{ color:var(--sub); text-transform:uppercase; font-size:12px;
-        letter-spacing:.12em; font-weight:600; font-family:'Archivo',sans-serif; }
-    /* "Letras" de la columna izquierda: etiquetas de filtros/inputs en mono editorial */
-    [data-testid="stSidebar"] label, [data-testid="stSidebar"] label p{
-        font-family:'Archivo',sans-serif !important; text-transform:uppercase;
-        letter-spacing:.08em; font-size:11px !important; font-weight:400 !important; color:var(--sub) !important; }
-    [data-testid="stSidebar"] [data-testid="stCaptionContainer"], [data-testid="stSidebar"] small{
-        font-family:'Archivo',sans-serif; color:var(--sub) !important; }
-    /* Encabezados de expanders del sidebar (Filtros, Cuadre…): mono uppercase */
+    .acc-logo svg{ width:20px; height:20px; }
+    .acc-name{ font-size:16px; line-height:20px; color:var(--txt); }
+    [data-testid="stSidebar"] label, [data-testid="stSidebar"] label p{ color:var(--sub) !important; }
     [data-testid="stSidebar"] [data-testid="stExpander"] summary p{
-        font-family:'Archivo',sans-serif !important; text-transform:uppercase;
-        letter-spacing:.06em; font-size:12px !important; font-weight:700 !important; }
-    /* Navegación del pie (Dashboard/Config/Bitácora): mono uppercase */
-    [data-testid="stSidebar"] .stButton>button p{ font-family:'Archivo',sans-serif !important;
-        text-transform:uppercase; letter-spacing:.05em; font-size:12px !important; }
+        font-size:14px !important; font-weight:400 !important; }
+    /* Menú: filas de 36 px alineadas a la izquierda. La activa es un paso de superficie. */
+    [class*="st-key-nav_"], .st-key-logout_btn{ margin-bottom:-12px; }
+    html body .stApp [class*="st-key-nav_"] .stButton button, html body .stApp .st-key-logout_btn .stButton button{
+        min-height:36px !important; height:36px; padding:0 12px !important;
+        justify-content:flex-start !important; border:1px solid transparent !important;
+        background:transparent !important; background-color:transparent !important; }
+    html body .stApp [class*="st-key-nav_"] .stButton button > div, html body .stApp .st-key-logout_btn .stButton button > div,
+    html body .stApp [class*="st-key-nav_"] .stButton button > div > span, html body .stApp .st-key-logout_btn .stButton button > div > span{
+        justify-content:flex-start !important; }
+    html body .stApp [class*="st-key-nav_"] .stButton button *, html body .stApp .st-key-logout_btn .stButton button *{
+        color:var(--sub) !important; -webkit-text-fill-color:var(--sub) !important; font-weight:400 !important; }
+    html body .stApp [class*="st-key-nav_"] .stButton button:hover, html body .stApp .st-key-logout_btn .stButton button:hover{
+        background:var(--surf2) !important; background-color:var(--surf2) !important; }
+    html body .stApp [class*="st-key-nav_"] .stButton button[kind="primary"]{
+        background:var(--surf2) !important; background-color:var(--surf2) !important;
+        border-color:var(--card-brd) !important; }
+    html body .stApp [class*="st-key-nav_"] .stButton button[kind="primary"] *{
+        color:var(--txt) !important; -webkit-text-fill-color:var(--txt) !important; font-weight:500 !important; }
+    [data-testid="stSidebar"] [data-testid="stElementContainer"]:has(.acc-version){ margin-top:12px; }
     [data-testid="stStatusWidget"]{ display:none !important; }
 
-    /* TODOS los botones: PÍLDORA neón lima con borde y texto negro
-       (mismo look que el segmentado activo "CONJUNTO DE ANUNCIOS"). Se eleva al hover.
-       Selectores amplios + color hardcodeado para ganarle al tema primario negro. */
+    /* ---------- Botones: el acento SOLO en la acción principal ---------- */
     .stButton button, .stDownloadButton button, .stFormSubmitButton button,
     [data-testid="stBaseButton-primary"], [data-testid="stBaseButton-secondary"],
-    [data-testid="baseButton-primary"], [data-testid="baseButton-secondary"],
-    button[kind="primary"], button[kind="secondary"]{
-        border-radius:9999px !important; font-weight:600 !important; color:var(--on-signal) !important;
-        transition:all .2s ease-out; background:var(--signal) !important; background-color:var(--signal) !important;
-        border:1px solid transparent !important; box-shadow:none !important;
-        font-family:'Inter',sans-serif !important; text-transform:none !important; letter-spacing:0 !important;
-    }
-    .stButton button:hover, .stDownloadButton button:hover, .stFormSubmitButton button:hover,
-    [data-testid="stBaseButton-primary"]:hover, [data-testid="stBaseButton-secondary"]:hover,
-    button[kind="primary"]:hover, button[kind="secondary"]:hover{
-        transform:translateY(-1px);
-        box-shadow:0 8px 18px -10px rgba(17,17,17,.30) !important; filter:brightness(1.02);
-    }
-    .stButton button p, .stDownloadButton button p, .stFormSubmitButton button p,
-    button[kind="primary"] p, button[kind="secondary"] p{ color:var(--on-signal) !important; }
-
-    /* Inputs y selects: fondo blanco, borde línea, foco tinta con anillo neón sutil */
-    .stTextInput input, .stNumberInput input, [data-baseweb="textarea"] textarea{
-        background:var(--card) !important; border:1px solid var(--brd2) !important;
-        border-radius:10px !important; color:var(--txt) !important;
-    }
-    .stTextInput input:focus, .stNumberInput input:focus{
-        border-color:var(--txt) !important;
-        box-shadow:0 0 0 3px rgba(215,255,58,.55) !important;
-    }
-    input::placeholder{ color:var(--ter) !important; }
-    [data-baseweb="select"]>div{ background:var(--card) !important;
-        border:1px solid var(--brd2) !important; border-radius:10px !important; color:var(--txt) !important; }
-    [data-baseweb="popover"] li:hover, [role="option"]:hover{ background:rgba(128,128,128,.16) !important; }
-
-    /* Cards / contenedores / expanders: superficie blanca, borde línea, bien redondeado */
-    [data-testid="stExpander"], div[data-testid="stVerticalBlockBorderWrapper"]{
-        background:var(--card) !important; backdrop-filter:none;
-        border:1px solid var(--card-brd) !important; border-radius:16px;
-        box-shadow:none; transition:border-color .2s ease;
-    }
-    [data-testid="stExpander"]:hover, div[data-testid="stVerticalBlockBorderWrapper"]:hover{
-        border-color:var(--txt) !important;
-    }
-
-    /* Controles segmentados (Ver por / Estado): SIN recuadro, activo tinta + neón.
-       OJO 1.57: NO usa data-variant/data-selected. La opción NO seleccionada es
-       kind="segmented_control" (venía con fondo Y texto CLAROS del tema base = invisible)
-       y la seleccionada es kind="segmented_controlActive". Se targetean ambos (más los
-       data-variant como respaldo). */
-    [data-testid="stButtonGroup"]{ background:transparent !important;
-        border:none !important; border-radius:0 !important; padding:0 !important; }
-    button[kind="segmented_control"], button[data-variant="segmented_control"]{ color:var(--sub) !important;
-        background:transparent !important; background-color:transparent !important;
-        border:1px solid transparent !important; border-radius:9999px !important;
-        font-family:'Archivo',sans-serif; text-transform:uppercase; letter-spacing:.06em; font-size:12px; }
-    button[kind="segmented_control"] *{ color:var(--sub) !important; -webkit-text-fill-color:var(--sub) !important; }
-    button[kind="segmented_control"]:hover, button[data-variant="segmented_control"]:hover{
-        color:var(--txt) !important; background-color:rgba(255,255,255,.06) !important; }
-    button[kind="segmented_control"]:hover *{ color:var(--txt) !important; -webkit-text-fill-color:var(--txt) !important; }
-    button[kind="segmented_controlActive"], button[data-variant="segmented_control"][data-selected="true"]{
-        background:var(--signal) !important; background-color:var(--signal) !important; border:1px solid var(--signal) !important;
-        color:var(--on-signal) !important; font-weight:700 !important; border-radius:9999px !important;
-        font-family:'Archivo',sans-serif; text-transform:uppercase; letter-spacing:.06em; font-size:12px; }
-    /* El texto interno (Streamlit lo pinta con el primaryColor lima -> ilegible sobre
-       la píldora lima). Lo forzamos a negro. */
-    button[kind="segmented_controlActive"] *,
-    button[data-variant="segmented_control"][data-selected="true"] *{
+    button[kind="primary"], button[kind="secondary"],
+    button[kind="primaryFormSubmit"], button[kind="secondaryFormSubmit"]{
+        border-radius:8px !important; min-height:40px; padding:4px 16px;
+        font-family:'Inter',sans-serif !important; font-weight:500 !important; font-size:14px !important;
+        text-transform:none !important; letter-spacing:0 !important; box-shadow:none !important;
+        transition:background-color .15s var(--ease), border-color .15s var(--ease), transform .15s var(--ease) !important; }
+    .stButton button p, .stDownloadButton button p, .stFormSubmitButton button p{
+        font-size:14px !important; line-height:20px !important; font-weight:inherit; }
+    html body .stApp button[kind="primary"], html body .stApp button[kind="primaryFormSubmit"],
+    [data-testid="stDialog"] button[kind="primary"]{
+        background:var(--signal) !important; background-color:var(--signal) !important;
+        border:1px solid transparent !important; }
+    html body .stApp button[kind="primary"] *, html body .stApp button[kind="primaryFormSubmit"] *,
+    [data-testid="stDialog"] button[kind="primary"] *{
         color:var(--on-signal) !important; -webkit-text-fill-color:var(--on-signal) !important; }
-
-    /* KPI cards: acento superior neón (clase .tcard de _render_totales) */
-    .tcard{ position:relative; overflow:hidden; transition:border-color .2s ease, box-shadow .2s ease; }
-    .tcard::before{ content:""; position:absolute; top:0; left:0; right:0; height:3px;
-        background:var(--acc, var(--signal)); }
-    .tcard:hover{ border-color:var(--txt) !important; box-shadow:0 12px 26px -14px rgba(17,17,17,.22); }
-
-    /* Botones de acción de la tabla (Info/Editar presupuesto): blancos, cuadrados
-       redondeados, NO píldora neón. Se identifican por un ANCLA (.iconbtn-anchor)
-       que se emite justo antes de cada botón -> selector de hermano, 100% fiable. */
-    [data-testid="stElementContainer"]:has(.iconbtn-anchor) + [data-testid="stElementContainer"] button,
-    [data-testid="stPopoverButton"]{
-        background:var(--card) !important; background-color:var(--card) !important;
-        border:1px solid var(--brd2) !important; border-radius:9px !important;
-        color:var(--txt) !important; min-height:0 !important;
-        padding:6px 8px !important; transition:all .15s ease;
-    }
-    [data-testid="stElementContainer"]:has(.iconbtn-anchor) + [data-testid="stElementContainer"] button:hover,
-    [data-testid="stPopoverButton"]:hover{
-        background:var(--signal) !important; background-color:var(--signal) !important; border-color:var(--on-signal) !important;
-    }
-    [data-testid="stElementContainer"]:has(.iconbtn-anchor) + [data-testid="stElementContainer"] button [data-testid="stIconMaterial"]{
-        color:var(--txt) !important;
-    }
-    /* Al hover el fondo de estos botones pasa a lima -> el icono vuelve a tinta oscura. */
-    [data-testid="stElementContainer"]:has(.iconbtn-anchor) + [data-testid="stElementContainer"] button:hover [data-testid="stIconMaterial"]{
-        color:var(--on-signal) !important;
-    }
-    /* El popover de "Rango de fechas": dropdown claro y visible (con su "📅 Hoy"). */
-    [data-testid="stElementContainer"]:has(.rango-anchor) ~ * [data-testid="stPopoverButton"]{
-        padding:9px 12px !important; min-height:38px !important; width:100% !important;
-        justify-content:space-between !important; font-size:14px !important;
-        background:var(--card) !important; border:1px solid var(--brd2) !important;
-        color:var(--txt) !important; border-radius:10px !important;
-    }
-    [data-testid="stElementContainer"]:has(.rango-anchor) ~ * [data-testid="stPopoverButton"]:hover{
-        border-color:var(--txt) !important;
-    }
-    /* Toggle On/Off: OFF gris claro, ON neón lima (mismo verde de los botones);
-       perilla oscura para que se vea sobre el neón. */
-    [data-testid="stCheckbox"] label > div:first-of-type:not(:has(p)){
-        background:#C7C2B8 !important; transition:background .2s ease, box-shadow .2s ease;
-    }
-    [data-testid="stCheckbox"] label:has(input:checked) > div:first-of-type{
-        background:var(--signal) !important; border:none !important; box-shadow:none !important;
-    }
-    [data-testid="stCheckbox"] label:has(input:checked) > div:first-of-type > div{
-        background:var(--on-signal) !important;
-    }
-
-    /* Tabs (Configuración): dos niveles.
-       Nivel 1 (grupos) = segmentos dentro de una banda; nivel 2 (dentro de un grupo) =
-       texto con subrayado. Así se ve a simple vista qué pestañas son "hermanas". */
-    .stTabs [data-baseweb="tab-list"]{ gap:6px; flex-wrap:wrap; padding:5px;
-        background:var(--surf2); border:1px solid var(--card-brd); border-radius:14px; }
-    .stTabs [data-baseweb="tab"]{ border-radius:10px; color:var(--sub); padding:9px 16px;
-        margin:0 !important; background:transparent; }
-    .stTabs [data-baseweb="tab"] p{ font-size:14px !important; font-weight:500; }
-    .stTabs [data-baseweb="tab"]:hover{ color:var(--txt); background:rgba(128,128,128,.10); }
-    .stTabs [aria-selected="true"]{ color:var(--txt) !important; background:var(--card) !important;
-        box-shadow:0 0 0 1px var(--brd2), 0 1px 2px rgba(0,0,0,.18); }
-    .stTabs [aria-selected="true"] p{ font-weight:600 !important; }
-    .stTabs [data-baseweb="tab-highlight"], .stTabs [data-baseweb="tab-border"]{ display:none !important; }
-    .stTabs [data-baseweb="tab-panel"]{ padding-top:18px; }
-    /* Nivel 2 */
-    .stTabs .stTabs [data-baseweb="tab-list"]{ gap:22px; padding:0; background:transparent;
-        border:none; border-bottom:1px solid var(--card-brd); border-radius:0; }
-    .stTabs .stTabs [data-baseweb="tab"]{ padding:10px 2px 12px; border-radius:0; background:transparent !important;
-        box-shadow:none !important; position:relative; }
-    .stTabs .stTabs [data-baseweb="tab"] p{ font-size:14px !important; }
-    .stTabs .stTabs [data-baseweb="tab"]:hover{ background:transparent; }
-    .stTabs .stTabs [aria-selected="true"]::after{ content:""; position:absolute; left:0; right:0; bottom:-1px;
-        height:2px; background:var(--txt); }
-    .stTabs .stTabs [data-baseweb="tab-panel"]{ padding-top:16px; }
-    @media (max-width:768px){
-        .stTabs [data-baseweb="tab"]{ padding:8px 12px; }
-        .stTabs .stTabs [data-baseweb="tab-list"]{ gap:16px; }
-    }
-
-    [data-testid="stAlert"]{ border-radius:14px; }
-    [data-testid="stMetricValue"]{ font-family:'Archivo',sans-serif; color:var(--txt); }
-    [data-testid="stMetricLabel"]{ font-family:'Archivo',sans-serif; text-transform:uppercase;
-        letter-spacing:.08em; color:var(--sub); }
-    /* Pestañas grandes arriba (DASHBOARD | GRÁFICOS) con tipografía de título Anton.
-       La activa es un <div>; las inactivas son <button> estilizados como título gris. */
-    .toptab.active{ font-family:'Archivo',sans-serif; text-transform:uppercase; letter-spacing:-.02em;
-        font-size:clamp(30px,4.2vw,56px); line-height:.92; color:var(--txt); }
-    /* Streamlit 1.57 envuelve st.columns en stLayoutWrapper (antes stHorizontalBlock
-       directo). Targeteamos AMBOS para que el toptab GRÁFICOS no caiga al estilo de
-       píldora lima global. */
-    [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stHorizontalBlock"] button,
-    [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stLayoutWrapper"] button{
+    html body .stApp button[kind="primary"]:hover, html body .stApp button[kind="primaryFormSubmit"]:hover,
+    [data-testid="stDialog"] button[kind="primary"]:hover{
+        background-color:color-mix(in srgb, var(--signal) 88%, var(--txt)) !important;
+        background:color-mix(in srgb, var(--signal) 88%, var(--txt)) !important; }
+    html body .stApp button[kind="secondary"], html body .stApp button[kind="secondaryFormSubmit"],
+    [data-testid="stDialog"] button[kind="secondary"], .stDownloadButton button{
         background:transparent !important; background-color:transparent !important;
-        border:none !important; box-shadow:none !important; padding:0 !important;
-        justify-content:flex-start !important; transform:none !important; min-height:0 !important; }
-    [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stHorizontalBlock"] button p,
-    [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stLayoutWrapper"] button p{
-        font-family:'Archivo',sans-serif !important; text-transform:uppercase; letter-spacing:-.02em;
-        font-size:clamp(30px,4.2vw,56px) !important; line-height:.92 !important; font-weight:400 !important;
-        color:var(--sub) !important; }
-    [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stHorizontalBlock"] button:hover p,
-    [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stLayoutWrapper"] button:hover p{
-        color:var(--txt) !important; }
-    hr{ border-color:var(--card-brd) !important; }
+        border:1px solid var(--brd2) !important; }
+    html body .stApp button[kind="secondary"] *, html body .stApp button[kind="secondaryFormSubmit"] *,
+    [data-testid="stDialog"] button[kind="secondary"] *, .stDownloadButton button *{
+        color:var(--txt) !important; -webkit-text-fill-color:var(--txt) !important; }
+    html body .stApp button[kind="secondary"]:hover, html body .stApp button[kind="secondaryFormSubmit"]:hover,
+    [data-testid="stDialog"] button[kind="secondary"]:hover, .stDownloadButton button:hover{
+        background:var(--surf2) !important; background-color:var(--surf2) !important; }
+    .stButton button:active, .stDownloadButton button:active, .stFormSubmitButton button:active{
+        transform:scale(.98); }
+    .stApp button:disabled, [data-testid="stDialog"] button:disabled{ opacity:.45; }
+    /* Foco visible con teclado, en el acento de la paleta */
+    .stApp button:focus-visible, .stApp input:focus-visible, .stApp textarea:focus-visible,
+    [data-testid="stDialog"] button:focus-visible, [data-testid="stDialog"] input:focus-visible{
+        outline:2px solid var(--acc) !important; outline-offset:2px !important; }
+
+    /* ---------- Campos ---------- */
+    [data-testid="stTextInputRootElement"], [data-testid="stNumberInputContainer"],
+    .stTextArea [data-baseweb="textarea"], [data-baseweb="select"] > div,
+    [data-testid="stDateInput"] div[data-baseweb="input"], [data-testid="stTimeInput"] [data-baseweb="select"] > div{
+        background:var(--card) !important; border:1px solid var(--brd2) !important;
+        border-radius:8px !important; box-shadow:none !important; color:var(--txt) !important; }
+    [data-testid="stTextInputRootElement"] *, [data-testid="stNumberInputContainer"] div,
+    [data-testid="stNumberInputContainer"] input, .stTextArea [data-baseweb="base-input"],
+    .stTextArea textarea, [data-testid="stDateInput"] div[data-baseweb="base-input"],
+    [data-testid="stDateInput"] input{
+        background-color:transparent !important; color:var(--txt) !important; border-color:transparent; }
+    .stTextInput input, .stNumberInput input, .stTextArea textarea, [data-baseweb="select"] *,
+    [data-testid="stDateInput"] input{ font-size:14px !important; }
+    [data-testid="stTextInputRootElement"]:focus-within, [data-testid="stNumberInputContainer"]:focus-within,
+    .stTextArea [data-baseweb="textarea"]:focus-within, [data-baseweb="select"] > div:focus-within,
+    [data-testid="stDateInput"] div[data-baseweb="input"]:focus-within{
+        border-color:var(--acc) !important; box-shadow:0 0 0 1px var(--acc) !important; }
+    .stApp [data-testid="stTextInputRootElement"] input:focus-visible,
+    .stApp [data-testid="stNumberInputContainer"] input:focus-visible,
+    .stApp [data-baseweb="select"] input:focus-visible,
+    .stApp [data-testid="stDateInput"] input:focus-visible,
+    .stApp .stTextArea textarea:focus-visible{ outline:none !important; }
+    input::placeholder, textarea::placeholder{ color:var(--ter) !important; opacity:1 !important; }
+    [data-testid="stMultiSelect"] [data-baseweb="select"] > div > div > div:not([data-baseweb="tag"]){ color:var(--sub) !important; }
+    [data-testid="stSelectbox"] [data-baseweb="select"] > div > div > div,
+    [data-baseweb="select"] input{ color:var(--txt) !important; }
+    [data-testid="stDateInput"] [data-baseweb="input"] svg, [data-baseweb="select"] svg{ fill:var(--sub) !important; }
+    [data-baseweb="popover"] li:hover, [role="option"]:hover{ background:var(--surf2) !important; }
+
+    /* Casillas, interruptores y opciones: el color de la paleta, nunca el de config.toml */
+    [data-testid="stCheckbox"] label > div:first-of-type:not(:has(p)){
+        background:var(--brd2) !important; transition:background-color .15s var(--ease); }
+    [data-testid="stCheckbox"] label:has(input:checked) > div:first-of-type{
+        background:var(--txt) !important; border-color:var(--txt) !important; box-shadow:none !important; }
+    [data-testid="stCheckbox"] label:has(input:checked) > div:first-of-type > div{ background:var(--bg) !important; }
+    [data-testid="stCheckbox"] label > span:first-of-type{ border-color:var(--brd2) !important; border-radius:4px !important; }
+    [data-testid="stCheckbox"] label:has(input:not(:checked)) > span:first-of-type{ background-color:var(--card) !important; }
+    [data-testid="stCheckbox"] label:has(input:checked) > span:first-of-type{
+        background-color:var(--acc) !important; border-color:var(--acc) !important; }
+    [data-testid="stRadio"] label[data-baseweb="radio"] > div:first-child{ background:var(--brd2) !important; }
+    [data-testid="stRadio"] label[data-baseweb="radio"] > div:first-child > div{ background:var(--card) !important; }
+    [data-testid="stRadio"] label[data-baseweb="radio"]:has(input:checked) > div:first-child{ background:var(--acc) !important; }
+
+    /* ---------- Superficies ---------- */
+    [data-testid="stExpander"], div[data-testid="stVerticalBlockBorderWrapper"]{
+        background:transparent !important; border:none !important; border-radius:8px; box-shadow:none; }
+    [data-testid="stExpander"] details, div[data-testid="stVerticalBlockBorderWrapper"]{
+        background:var(--card) !important; border:1px solid var(--card-brd) !important;
+        border-radius:12px !important; }
+    [data-testid="stExpander"] summary:hover p{ color:var(--txt) !important; }
+    [data-testid="stSidebar"] [data-testid="stExpander"] details{ border-radius:8px !important; }
+    [data-testid="stExpander"] [data-testid="stIconMaterial"],
+    [data-testid="stSidebarCollapseButton"] [data-testid="stIconMaterial"],
+    [data-testid="stSidebarCollapsedControl"] [data-testid="stIconMaterial"],
+    [data-testid="stExpandSidebarButton"] [data-testid="stIconMaterial"],
+    [data-testid="stSidebarCollapsedControl"] svg, [data-testid="stSidebarCollapseButton"] svg{
+        color:var(--sub) !important; fill:var(--sub) !important; opacity:1 !important; }
+    [data-testid="stAlertContainer"]{ border-radius:8px !important; padding:12px 16px !important;
+        background:var(--surf2) !important; border:1px solid var(--card-brd) !important; }
+    [data-testid="stAlertContainer"], [data-testid="stAlertContainer"] *{ color:var(--txt) !important; }
+    [data-testid="stAlertContainer"] p{ font-size:14px !important; }
+    [data-testid="stAlertContainer"]:has([data-testid="stAlertContentError"]){
+        border-color:color-mix(in srgb, var(--c-red) 50%, transparent) !important; }
+    [data-testid="stAlertContainer"]:has([data-testid="stAlertContentWarning"]){
+        border-color:color-mix(in srgb, var(--c-amber) 50%, transparent) !important; }
+    [data-testid="stAlertContainer"]:has([data-testid="stAlertContentSuccess"]){
+        border-color:color-mix(in srgb, var(--c-green) 50%, transparent) !important; }
+
+    /* Ver por / Estado / Rango: la opción activa es un paso de superficie con línea.
+       OJO 1.57: no usa data-selected; la activa es kind="segmented_controlActive". */
+    [data-testid="stButtonGroup"]{ background:transparent !important; border:none !important; padding:0 !important; }
+    button[kind="segmented_control"], button[kind="segmented_controlActive"]{
+        min-height:36px !important; border-radius:8px !important; padding:4px 12px !important;
+        font-family:'Inter',sans-serif; text-transform:none !important; letter-spacing:0 !important;
+        border:1px solid transparent !important; box-shadow:none !important;
+        background:transparent !important; background-color:transparent !important; }
+    button[kind="segmented_control"] p, button[kind="segmented_controlActive"] p{ font-size:14px !important; }
+    button[kind="segmented_control"] *{ color:var(--sub) !important; -webkit-text-fill-color:var(--sub) !important; }
+    button[kind="segmented_control"]:hover *{ color:var(--txt) !important; -webkit-text-fill-color:var(--txt) !important; }
+    button[kind="segmented_controlActive"]{
+        background:var(--surf2) !important; background-color:var(--surf2) !important; border-color:var(--brd2) !important; }
+    button[kind="segmented_controlActive"] *{ font-weight:500 !important;
+        color:var(--txt) !important; -webkit-text-fill-color:var(--txt) !important; }
+
+    /* st.dataframe se dibuja en un lienzo con el tema CLARO de config.toml y no lee variables:
+       en oscuro se invierte (--tabla-filtro), si no queda un rectángulo blanco. */
+    [data-testid="stDataFrame"]{ filter:var(--tabla-filtro); }
+    .stApp code, [data-testid="stDialog"] code{ background:var(--surf2) !important; color:var(--txt) !important;
+        border-radius:4px; padding:0 4px; font-size:13px; }
+
+    /* Popovers de Streamlit cerrados y abiertos: misma superficie */
+    [data-testid="stPopoverButton"], [data-testid="stPopover"] button[aria-expanded="true"]{
+        background:var(--card) !important; background-color:var(--card) !important;
+        border:1px solid var(--brd2) !important; color:var(--txt) !important; }
+    [data-testid="stPopover"] button[aria-expanded="true"] *{ color:var(--txt) !important; }
+
+    /* ---------- Pestañas de Configuración: grupos con relleno, sub-pestañas con subrayado ---------- */
+    .stTabs [data-baseweb="tab-list"]{ gap:4px; flex-wrap:wrap; padding:4px;
+        background:var(--surf2); border:1px solid var(--card-brd); border-radius:12px; }
+    .stTabs [data-baseweb="tab"]{ border-radius:8px; color:var(--sub); padding:8px 16px; height:36px;
+        margin:0 !important; background:transparent; }
+    .stTabs [data-baseweb="tab"] p{ font-size:14px !important; font-weight:400; color:inherit !important; }
+    .stTabs [data-baseweb="tab"]:hover{ color:var(--txt); }
+    .stTabs [aria-selected="true"]{ color:var(--txt) !important; background:var(--card) !important;
+        box-shadow:0 0 0 1px var(--card-brd); }
+    .stTabs [aria-selected="true"] p{ font-weight:500 !important; }
+    .stTabs [data-baseweb="tab-highlight"], .stTabs [data-baseweb="tab-border"]{ display:none !important; }
+    .stTabs [data-baseweb="tab-panel"]{ padding-top:16px; }
+    .stTabs .stTabs [data-baseweb="tab-list"]{ gap:24px; padding:0; background:transparent;
+        border:none; border-bottom:1px solid var(--card-brd); border-radius:0; }
+    .stTabs .stTabs [data-baseweb="tab"]{ padding:8px 0; border-radius:0; background:transparent !important;
+        box-shadow:none !important; position:relative; }
+    .stTabs .stTabs [aria-selected="true"]::after{ content:""; position:absolute; left:0; right:0; bottom:-1px;
+        height:2px; background:var(--acc); }
+
+    /* ---------- Dashboard | Gráficos: títulos que también son pestañas ----------
+       Streamlit 1.57 envuelve st.columns en stLayoutWrapper (antes stHorizontalBlock
+       directo): se apuntan AMBOS. La activa es un <div>; la otra, un <button>. */
+    .toptab.active{ font-size:32px; line-height:40px; color:var(--txt); white-space:nowrap; }
+    [data-testid="stMarkdownContainer"]:has(> .toptab.active){ margin-bottom:0 !important; }
+    html body .stApp [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stHorizontalBlock"] button,
+    html body .stApp [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stLayoutWrapper"] button{
+        background:transparent !important; background-color:transparent !important; border:none !important;
+        padding:0 !important; min-height:40px !important; width:auto !important;
+        justify-content:flex-start !important; transform:none !important; }
+    html body .stApp [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stHorizontalBlock"] button p,
+    html body .stApp [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stLayoutWrapper"] button p{
+        font-size:32px !important; line-height:40px !important; white-space:nowrap !important;
+        color:var(--ter) !important; -webkit-text-fill-color:var(--ter) !important; }
+    html body .stApp [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stHorizontalBlock"] button:hover p,
+    html body .stApp [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stLayoutWrapper"] button:hover p{
+        color:var(--txt) !important; -webkit-text-fill-color:var(--txt) !important; }
+    [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stLayoutWrapper"] [data-testid="stColumn"],
+    [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stHorizontalBlock"] [data-testid="stColumn"]{
+        flex:0 0 auto !important; width:auto !important; min-width:0 !important; }
+    [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stLayoutWrapper"] [data-testid="stHorizontalBlock"],
+    [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stHorizontalBlock"]{ gap:24px !important; }
+    .estado-linea{ font-size:13px; line-height:20px; color:var(--sub); font-variant-numeric:tabular-nums; }
+    .estado-linea span + span::before{ content:"·"; margin:0 8px; color:var(--ter); }
+    .estado-linea .aviso{ color:var(--c-amber); }
+    .st-key-acciones_datos button p{ white-space:nowrap; }
+    .st-key-acciones_datos button{ padding:4px 12px !important; }
+    @container pagina (max-width:1040px){
+        .st-key-acciones_datos button{ padding:4px !important; }
+        .st-key-acciones_datos button p{ font-size:13px !important; }
+        .st-key-acciones_datos [data-testid="stHorizontalBlock"]{ gap:8px !important; } }
+
+    /* Streamlit les pone margin-bottom:-16px a los bloques de texto: aquí se comía el aire. */
+    [data-testid="stMarkdownContainer"]:has(> .caja), [data-testid="stMarkdownContainer"]:has(> .ley),
+    [data-testid="stMarkdownContainer"]:has(> .emb), [data-testid="stMarkdownContainer"]:has(> .estado-linea),
+    [data-testid="stMarkdownContainer"]:has(> .perf-block), [data-testid="stMarkdownContainer"]:has(> .pal-row),
+    [data-testid="stMarkdownContainer"]:has(> .linea-estado){ margin-bottom:0 !important; }
+    .linea-estado{ font-size:14px; line-height:20px; }
+    [data-testid="stMarkdownContainer"]:has(> .pag-txt){ margin-bottom:0 !important; }
+    .pag-txt{ font-size:13px; line-height:40px; color:var(--sub); }
+    .st-key-tabla_nota{ margin-top:16px; }
+
+    /* Punto de estado (cuentas conectadas, filas de la tabla) */
+    .pt{ display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:8px; flex:none;
+        background:var(--ter); }
+    .pt.ok{ background:var(--c-green); } .pt.mal{ background:var(--c-red); } .pt.ojo{ background:var(--c-amber); }
+
+    /* ---------- Firma: la línea de equilibrio ----------
+       El corte del centro es ROAS 1,00x (los ingresos igualan al gasto). El punto es dónde
+       está el anuncio: a la izquierda pierde, a la derecha gana (tope: 2,00x). */
+    .eq{ position:relative; display:block; width:56px; height:8px; }
+    .eq::before{ content:""; position:absolute; left:0; right:0; top:50%; height:1px; background:var(--brd2); }
+    .eq::after{ content:""; position:absolute; left:50%; top:0; width:1px; height:8px; background:var(--sub); }
+    .eq i{ position:absolute; top:50%; width:6px; height:6px; margin:-3px 0 0 -3px; border-radius:50%;
+        background:var(--c-amber); z-index:1; }
+    .eq i.gana{ background:var(--c-green); } .eq i.pierde{ background:var(--c-red); }
+    .gana-t{ color:var(--c-green) !important; } .pierde-t{ color:var(--c-red) !important; }
+    .medio-t{ color:var(--c-amber) !important; }
+
+    /* ---------- Resumen de caja (cifras del Dashboard) ---------- */
+    .caja{ background:var(--card); border:1px solid var(--card-brd); border-radius:12px; overflow:hidden;
+        font-variant-numeric:tabular-nums lining-nums; }
+    .caja-f{ display:grid; }
+    .caja-f.uno{ grid-template-columns:2fr 1fr 1fr; }
+    .caja-f.dos{ grid-template-columns:repeat(4,1fr); border-top:1px solid var(--card-brd); }
+    .caja-c{ padding:20px 24px; min-width:0; }
+    .caja-c + .caja-c{ border-left:1px solid var(--card-brd); }
+    .caja-f.dos .caja-c{ padding:16px 24px; }
+    .caja-l{ font-size:13px; line-height:20px; color:var(--sub); }
+    .caja-v{ font-family:'Archivo',sans-serif; font-stretch:80%; font-weight:500; color:var(--txt);
+        font-size:28px; line-height:40px; white-space:nowrap; }
+    .caja-c.clave .caja-v{ font-size:40px; line-height:48px; font-weight:600; }
+    .caja-c:not(.clave) .caja-v{ padding-top:8px; }
+    .caja-f.dos .caja-v{ font-size:20px; line-height:28px; padding-top:0 !important; }
+    .caja-v small{ font-size:13px; font-weight:400; font-family:'Inter',sans-serif; font-stretch:100%;
+        margin-left:8px; color:var(--sub) !important; }
+    .caja-m{ font-size:12px; line-height:16px; min-height:16px; color:var(--sub); }
+
+    /* ---------- Leyenda con totales (Gráficos) y embudo ---------- */
+    .ley{ display:flex; flex-wrap:wrap; gap:8px 40px; font-variant-numeric:tabular-nums lining-nums; }
+    .ley-i .caja-l{ display:flex; align-items:center; }
+    .ley-i .caja-l i{ width:12px; height:4px; border-radius:2px; margin-right:8px; background:var(--neu); }
+    .ley-i.acento .caja-l i{ background:var(--acc); }
+    .ley-i .caja-v{ font-size:20px; line-height:28px; } .ley-i.acento .caja-v{ font-size:28px; line-height:28px; }
+    .emb{ display:grid; grid-template-columns:max-content max-content max-content 1fr; gap:12px 16px;
+        align-items:center; max-width:880px; font-size:14px; line-height:20px;
+        font-variant-numeric:tabular-nums lining-nums; }
+    .emb .b{ height:8px; border-radius:4px; background:var(--surf2); overflow:hidden; }
+    .emb .b i{ display:block; height:100%; min-width:2px; border-radius:4px; background:var(--neu); }
+    .emb .b.acento i{ background:var(--acc); }
+    .emb .n{ text-align:right; font-weight:500; } .emb .p{ text-align:right; color:var(--sub); font-size:13px; }
+
+    @media (prefers-reduced-motion: reduce){
+        *, *::before, *::after{ animation:none !important; transition:none !important; } }
 
     /* ===================================================================== *
      *  PORTALES de Streamlit (diálogos, popovers, calendario, tooltips,     *
@@ -3737,17 +3563,17 @@ def _inject_css():
      *  hereda var(--txt) del tema activo (claro en oscuro) -> ilegible.      *
      *  Solución: forzar la superficie de cada portal a var(--card)/surf2.    *
      *  Así en oscuro el texto claro queda legible, y en claro var(--card)=   *
-     *  #FFFFFF con texto var(--on-signal) sigue correcto.                            */
+     *  #FFFFFF con texto var(--txt) sigue correcto.                            */
 
     /* Diálogos: Info / Presupuesto / Duplicar (@st.dialog) */
     [data-testid="stDialog"] div[role="dialog"]{
         background:var(--card) !important; color:var(--txt) !important;
-        border:1px solid var(--card-brd) !important; }
+        border:1px solid var(--card-brd) !important; border-radius:16px !important; }
     [data-testid="stDialog"] div[role="dialog"] h1,
     [data-testid="stDialog"] div[role="dialog"] h2,
     [data-testid="stDialog"] div[role="dialog"] h3,
     [data-testid="stDialog"] div[role="dialog"] h4,
-    [data-testid="stDialog"] div[role="dialog"] p,
+    [data-testid="stDialog"] div[role="dialog"] [data-testid="stWidgetLabel"] p,
     [data-testid="stDialog"] div[role="dialog"] label,
     [data-testid="stDialog"] div[role="dialog"] li,
     [data-testid="stDialog"] div[role="dialog"] [data-testid="stMarkdownContainer"]{ color:var(--txt) !important; }
@@ -3762,8 +3588,8 @@ def _inject_css():
     /* Tooltips de ayuda (help= de botones/columnas) */
     [data-baseweb="tooltip"]{
         background:var(--surf2) !important; color:var(--txt) !important;
-        border:1px solid var(--card-brd) !important; border-radius:10px !important; }
-    [data-testid="stTooltipContent"]{ background:var(--surf2) !important; border-radius:10px !important; }
+        border:1px solid var(--card-brd) !important; border-radius:8px !important; }
+    [data-testid="stTooltipContent"]{ background:var(--surf2) !important; border-radius:8px !important; }
     [data-testid="stTooltipContent"], [data-testid="stTooltipContent"] *{ color:var(--txt) !important; }
 
     /* Contenido de popovers (Rango de fechas y cualquier st.popover) */
@@ -3779,13 +3605,13 @@ def _inject_css():
        del tema base — con clases emotion inestables. En vez de perseguirlas: oscurecemos el
        contenedor y ponemos TODO lo interno transparente (que se vea el oscuro), incluido el
        ::after de las celdas (que salía BLANCO en las celdas vacías/de rango). El día
-       seleccionado conserva su aro lima (viene del ::after border del propio BaseWeb). */
+       seleccionado lleva el acento de la paleta. */
     [data-baseweb="calendar"], [data-baseweb="datepicker"]{
         background:var(--card) !important; color:var(--txt) !important;
         border:1px solid var(--card-brd) !important; border-radius:12px !important; }
     [data-baseweb="calendar"] *{ background-color:transparent !important; color:var(--txt) !important; }
     [data-baseweb="calendar"] [role="gridcell"]::after{ background-color:transparent !important; }
-    [data-baseweb="calendar"] [role="gridcell"] > div:hover{ background-color:rgba(128,128,128,.18) !important; }
+    [data-baseweb="calendar"] [role="gridcell"] > div:hover{ background-color:var(--surf2) !important; }
     [data-baseweb="calendar"] [aria-selected="true"] > div{ background-color:var(--signal) !important; color:var(--on-signal) !important; }
 
     /* Menú desplegable de selectbox/multiselect. En Streamlit 1.57 la lista es
@@ -3804,36 +3630,25 @@ def _inject_css():
     [data-testid="stSelectboxVirtualDropdown"] li:hover,
     [data-baseweb="popover"] li[role="option"]:hover,
     [data-baseweb="popover"] li[aria-selected="true"],
-    [role="option"][aria-selected="true"]{ background:rgba(128,128,128,.16) !important; color:var(--txt) !important; }
+    [role="option"][aria-selected="true"]{ background:var(--surf2) !important; color:var(--txt) !important; }
 
     /* Steppers de number_input (+ / -) */
     [data-testid="stNumberInputStepUp"], [data-testid="stNumberInputStepDown"]{
         background:var(--surf2) !important; color:var(--sub) !important; border-color:var(--brd2) !important; }
     [data-testid="stNumberInputStepUp"]:hover, [data-testid="stNumberInputStepDown"]:hover{
-        background:rgba(128,128,128,.18) !important; color:var(--txt) !important; }
+        background:var(--surf2) !important; color:var(--txt) !important; }
 
     /* Avisos st.toast */
     [data-testid="stToast"]{ background:var(--card) !important; color:var(--txt) !important;
         border:1px solid var(--card-brd) !important; }
     [data-testid="stToast"] *{ color:var(--txt) !important; }
 
-    /* Chips de multiselect (BaseWeb tag): lima de marca con tinta */
-    [data-baseweb="tag"]{ background:var(--signal) !important; }
-    [data-baseweb="tag"] span, [data-baseweb="tag"] svg{ color:var(--on-signal) !important; fill:var(--on-signal) !important; }
+    /* Chips de multiselect (BaseWeb tag): superficie neutra */
+    [data-baseweb="tag"]{ background:var(--surf2) !important; border:1px solid var(--card-brd) !important;
+        border-radius:4px !important; }
+    [data-baseweb="tag"] span, [data-baseweb="tag"] svg{ color:var(--txt) !important; fill:var(--sub) !important; }
     </style>
     """, unsafe_allow_html=True)
-
-    # Fondo definitivo con pseudo-elementos FIJOS de .stApp (siempre visibles detrás
-    # del contenido): ::before = verde muy difuminado; ::after = ONDAS SVG arriba.
-    st.markdown(
-        "<style>"
-        ".stApp::before{content:'';position:fixed;inset:0;z-index:0;pointer-events:none;"
-        "background:"
-        "radial-gradient(60% 55% at 14% 8%, var(--glow1) 0%, transparent 62%),"
-        "radial-gradient(55% 50% at 88% 20%, var(--glow2) 0%, transparent 62%),"
-        "radial-gradient(60% 55% at 80% 96%, var(--glow3) 0%, transparent 66%);}"
-        "</style>",
-        unsafe_allow_html=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -3888,7 +3703,7 @@ def _panel_gsheets():
             st.error(r["error"])
 
     st.divider()
-    st.markdown("**🚫 Excluir pestañas (que NO son de ventas)**")
+    st.markdown("**Excluir pestañas que no son de ventas**")
     st.caption("El Sheet se sigue sincronizando solo cada pocos minutos, pero las pestañas "
                "que marques aquí **NO se importan** (p. ej. *Data_Unificada*, *Anuncios*, "
                "resúmenes). Data_Unificada, Anuncios y RETIROS ya se excluyen de fábrica.")
@@ -3998,7 +3813,7 @@ def _panel_gsheets():
 
 
 def _panel_limpieza_ventas():
-    st.subheader("🧹 Limpieza de ventas")
+    st.subheader("Limpieza de ventas")
     st.caption("Herramientas para arreglar descuadres: duplicados (misma venta en dos "
                "fuentes), ventas sin ad_id, o un reset total para reconstruir desde cero.")
     d1, d2 = st.columns(2)
@@ -4028,7 +3843,7 @@ def _panel_limpieza_ventas():
                        "Sincronizar ahora** para reconstruir.")
         else:
             st.session_state["_confirm_reset_ventas"] = True
-            st.error("⚠️ Esto borra TODO el historial de ventas. Pulsa otra vez para confirmar.")
+            st.error("Esto borra TODO el historial de ventas. Pulsa otra vez para confirmar.")
 
 
 def _panel_supabase():
@@ -4073,7 +3888,7 @@ def _panel_supabase():
         r = supa.probar_conexion()
         if r["ok"]:
             if r.get("vacia"):
-                st.warning("Conectado ✅, pero la tabla **devolvió 0 filas**. Causas más comunes:\n\n"
+                st.warning("Conectado, pero la tabla **devolvió 0 filas**. Causas más comunes:\n\n"
                            "1. **RLS (Row Level Security):** la key `anon` no tiene permiso de "
                            "lectura. → Usa la key **`service_role`** en `SUPABASE_KEY` (Supabase → "
                            "Settings → API), o crea una política de lectura.\n"
@@ -4097,7 +3912,7 @@ def _panel_supabase():
             st.success(f"{r['insertadas']} venta(s) importada(s) de Supabase.")
             # Desglose: por qué se saltaron filas (para entender el '3 de 6').
             st.caption(
-                f"📋 Leídas: **{r.get('leidas', 0)}** · "
+                f"Leídas: **{r.get('leidas', 0)}** · "
                 f"Importadas: **{r['insertadas']}** · "
                 f"Ya existían / id repetido: **{r.get('ya_existian', 0)}** · "
                 f"Sin valor legible: **{r.get('sin_valor', 0)}** · "
@@ -4120,7 +3935,7 @@ def _panel_supabase():
                "Colombia→COP…), para convertir cada una a USD con su tasa correcta. "
                "**Hazlo una vez** después de esta actualización para que las ventas viejas "
                "tomen su moneda.")
-    if st.button("🔁 Borrar ventas de Supabase y re-importar (corrige fechas y moneda)"):
+    if st.button("Borrar ventas de Supabase y re-importar (corrige fechas y moneda)"):
         n = db.borrar_ventas(supa.HOJA)
         with st.spinner("Re-importando desde Supabase..."):
             r2 = supa.sincronizar()
@@ -4206,8 +4021,6 @@ def _panel_ia():
 
 
 # Paleta oscura para colorear filas por Business (legible sobre tema oscuro).
-_BIZ_COLORS = ["#1e3a5f", "#3b2f5f", "#5f1e3a", "#1e5f4f", "#5f4a1e", "#2f5f1e",
-               "#5f1e1e", "#1e2f5f", "#4a1e5f", "#5f5f1e", "#1e5f5f", "#5f2f1e"]
 
 
 @st.cache_data(ttl=600, show_spinner=False)
@@ -4219,7 +4032,7 @@ def _cuentas_de_conexion(conexion_id, token, app_id, app_secret):
 def _panel_cuentas():
     st.subheader("Cuentas publicitarias detectadas")
     st.caption("Cada Business conectado aparece aquí aunque todavía no hayas cargado sus "
-               "anuncios. El color de cada fila indica su **Business**.")
+               "anuncios.")
     todos = db.obtener_anuncios(solo_activos=False)
     conexiones = db.obtener_conexiones()
     if not todos and not conexiones:
@@ -4242,13 +4055,13 @@ def _panel_cuentas():
     for c in conexiones:
         alias = _alias_conexion(c["id"], conexiones)
         if not c.get("activo"):
-            resumen.append(("⏸️", alias, "pausado (no se consulta)"))
+            resumen.append(("", alias, "pausado (no se consulta)"))
             continue
         with st.spinner(f"Consultando {alias} en Facebook…"):
             r = _cuentas_de_conexion(c["id"], c.get("token") or "", c.get("app_id"),
                                      c.get("app_secret"))
         if not r.get("ok"):
-            resumen.append(("❌", alias, f"Facebook rechazó la conexión: {r.get('error')}"))
+            resumen.append(("mal", alias, f"Facebook rechazó la conexión: {r.get('error')}"))
             continue
         cuentas = r.get("cuentas") or []
         sin_ads = 0
@@ -4263,13 +4076,13 @@ def _panel_cuentas():
                           "Anuncios": d.get("Anuncios", 0), "Activos": d.get("Activos", 0),
                           "Estado": "Con anuncios" if d.get("Anuncios") else "Sin anuncios cargados"})
         if not cuentas:
-            resumen.append(("⚠️", alias, "conectado, pero el token no ve ninguna cuenta "
+            resumen.append(("ojo", alias, "conectado, pero el token no ve ninguna cuenta "
                                           "publicitaria (asígnale cuentas al usuario del sistema)"))
         elif sin_ads == len(cuentas):
-            resumen.append(("🟡", alias, f"conectado · {len(cuentas)} cuenta(s) · aún sin anuncios: "
-                                          "pulsa **Recargar** en la barra lateral"))
+            resumen.append(("ojo", alias, f"conectado · {len(cuentas)} cuenta(s) · aún sin anuncios: "
+                                          "pulsa Recargar Facebook en el Dashboard"))
         else:
-            resumen.append(("✅", alias, f"conectado · {len(cuentas)} cuenta(s)"))
+            resumen.append(("ok", alias, f"conectado · {len(cuentas)} cuenta(s)"))
 
     # Cuentas con anuncios descargados que Facebook no listó (ENV, o ya sin acceso).
     for k, d in cargados.items():
@@ -4279,21 +4092,15 @@ def _panel_cuentas():
                       "Moneda": d["moneda"], "Anuncios": d["Anuncios"], "Activos": d["Activos"],
                       "Estado": "Con anuncios"})
 
-    for icono, alias, texto in resumen:
-        st.markdown(f"{icono} **{_html.escape(alias)}** — {texto}")
+    for punto, alias, texto in resumen:
+        st.markdown(f'<div class="linea-estado"><span class="pt {punto}"></span>'
+                    f'<b>{_html.escape(alias)}</b> · {_html.escape(str(texto))}</div>',
+                    unsafe_allow_html=True)
     if not filas:
         st.info("Ningún Business devolvió cuentas todavía.")
     else:
         df = pd.DataFrame(filas).sort_values(["Business", "Cuenta"])
-        biz = list(dict.fromkeys(df["Business"]))
-        cmap = {b: _BIZ_COLORS[i % len(_BIZ_COLORS)] for i, b in enumerate(biz)}
-
-        def _fila_color(row):
-            col = cmap.get(row["Business"], "")
-            return [f"background-color: {col}; color: #fff"] * len(row)
-
-        st.dataframe(df.style.apply(_fila_color, axis=1),
-                     use_container_width=True, hide_index=True)
+        st.dataframe(df, use_container_width=True, hide_index=True)
 
     # Limpieza de anuncios de conexiones ya eliminadas (los que salían como "Conexión N").
     _cx_ids = {str(c["id"]) for c in conexiones}
@@ -4302,7 +4109,7 @@ def _panel_cuentas():
     if huerf:
         st.warning(f"Hay **{huerf}** anuncio(s) de una conexión que ya no existe "
                    "(aparecían como «Conexión N»). Puedes borrarlos:")
-        if st.button("🧹 Limpiar anuncios de conexiones eliminadas"):
+        if st.button("Limpiar anuncios de conexiones eliminadas"):
             n = db.borrar_anuncios_huerfanos()
             st.success(f"Listo: {n} anuncio(s) huérfano(s) eliminado(s).")
             st.rerun()
@@ -4392,22 +4199,22 @@ def _panel_apariencia():
     for k, p in PALETAS.items():
         def _sw(T):
             return "".join(f'<i style="background:{T[c]}" title="{c}"></i>'
-                           for c in ("bg", "card", "txt", "signal", "green", "amber", "red", "blue", "purple", "cyan"))
-        marca = " ✓ en uso" if k == pal_actual else ""
+                           for c in ("bg", "surf2", "txt", "sub", "signal", "green", "amber", "red"))
+        marca = "En uso" if k == pal_actual else ""
         filas.append(
             f'<div class="pal-row{" on" if k == pal_actual else ""}">'
             f'<div class="pal-nm"><b>{p["nombre"]}</b><span>{marca}</span><small>{p["desc"]}</small></div>'
             f'<div class="pal-sw"><em>Oscuro</em>{_sw(p["dark"])}</div>'
             f'<div class="pal-sw"><em>Claro</em>{_sw(p["light"])}</div></div>')
     st.markdown(
-        "<style>.pal-row{display:grid;grid-template-columns:1.4fr 1fr 1fr;gap:10px 16px;align-items:center;"
-        "padding:10px 12px;border:1px solid var(--card-brd);border-radius:12px;margin-bottom:8px;background:var(--card);}"
-        ".pal-row.on{box-shadow:0 0 0 2px var(--signal);}"
-        ".pal-nm b{font-size:15px;} .pal-nm span{color:var(--c-green);font-size:12px;margin-left:6px;font-weight:600;}"
+        "<style>.pal-row{display:grid;grid-template-columns:1.4fr 1fr 1fr;gap:8px 16px;align-items:center;"
+        "padding:12px 16px;border:1px solid var(--card-brd);border-radius:12px;margin-bottom:8px;background:var(--card);}"
+        ".pal-row.on{border-color:var(--acc);}"
+        ".pal-nm b{font-size:14px;font-weight:500;} .pal-nm span{color:var(--sub);font-size:12px;margin-left:8px;}"
         ".pal-nm small{display:block;color:var(--sub);font-size:12px;margin-top:2px;}"
-        ".pal-sw{display:flex;align-items:center;gap:4px;flex-wrap:wrap;} .pal-sw em{font-style:normal;font-size:11px;"
-        "color:var(--sub);width:46px;} .pal-sw i{width:18px;height:18px;border-radius:5px;border:1px solid rgba(128,128,128,.35);display:inline-block;}"
-        "@media (max-width:768px){.pal-row{grid-template-columns:1fr;gap:6px;}}</style>"
+        ".pal-sw{display:flex;align-items:center;gap:4px;flex-wrap:wrap;} .pal-sw em{font-style:normal;font-size:12px;"
+        "color:var(--sub);width:48px;} .pal-sw i{width:20px;height:20px;border-radius:4px;border:1px solid var(--brd2);display:inline-block;}"
+        "@media (max-width:768px){.pal-row{grid-template-columns:1fr;gap:8px;}}</style>"
         + "".join(filas), unsafe_allow_html=True)
 
     claves = list(PALETAS)
@@ -4429,10 +4236,9 @@ def _panel_apariencia():
 
 def pagina_configuracion():
     st.title("Configuración")
-    st.caption("Organizada por tipo: de dónde entran tus ventas, cómo conectas tus Business "
-               "de Facebook, y cómo conectas la IA. Cada grupo tiene sus propias pestañas.")
-    grupos = st.tabs(["📥 Fuentes de ventas", "🔗 Conectar Business",
-                      "🤖 Inteligencia Artificial", "🎨 Apariencia", "🛠️ Herramientas"])
+    st.caption("De dónde entran tus ventas, tus Business de Facebook, la IA y los colores de la app")
+    grupos = st.tabs(["Fuentes de ventas", "Conectar Business",
+                      "Inteligencia artificial", "Apariencia", "Herramientas"])
 
     # --- Grupo 1: de dónde entran las ventas ---
     with grupos[0]:
@@ -4480,14 +4286,18 @@ def pagina_configuracion():
             _panel_diagnostico_api()
 
 
-def _fig_editorial(fig, height=300):
-    """Aplica el estilo editorial (fondo transparente, tinta) a una figura Plotly."""
-    fig.update_layout(height=height, margin=dict(t=30, b=10, l=10, r=10),
-                      legend=dict(orientation="h", y=1.12, font=dict(color=TXT_HEX, size=12)),
+def _fig_editorial(fig, height=224):
+    """Estilo común de las gráficas: fondo transparente, rejilla tenue solo horizontal,
+    letra de 12 px y números con coma decimal."""
+    ejes = dict(tickfont=dict(color=SUB_HEX, size=12), title_font=dict(color=SUB_HEX, size=12),
+                zeroline=False, linecolor=GRID_HEX, tickcolor=GRID_HEX)
+    fig.update_layout(height=height, margin=dict(t=24, b=8, l=8, r=8), separators=",.",
+                      legend=dict(orientation="h", y=1.16, x=0, font=dict(color=SUB_HEX, size=12)),
                       paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-                      font=dict(color=TXT_HEX, family="Inter"),
-                      xaxis=dict(gridcolor=GRID_HEX, tickfont=dict(color=SUB_HEX), zeroline=False),
-                      yaxis=dict(gridcolor=GRID_HEX, tickfont=dict(color=SUB_HEX), zeroline=False))
+                      font=dict(color=TXT_HEX, family="Inter", size=12), bargap=0.3,
+                      hoverlabel=dict(font=dict(family="Inter", size=12)))
+    fig.update_xaxes(showgrid=False, type="category", **ejes)
+    fig.update_yaxes(gridcolor=GRID_HEX, **ejes)
     return fig
 
 
@@ -4523,11 +4333,11 @@ def pagina_graficos():
     rate_v = fx.tasa_a_usd(mv)
 
     # ---------- 1) Ventas por hora (hoy) + comparativo con un día anterior ----------
-    st.subheader("Ventas por hora — hoy")
+    st.subheader("Ventas de hoy por hora")
     ayer = (medianoche - timedelta(days=1)).date()
-    cmp_dia = st.date_input("Comparar hoy con:", value=ayer, max_value=ayer,
+    cmp_dia = st.date_input("Comparar hoy con", value=ayer, max_value=ayer,
                             format="DD/MM/YYYY", key="graf_cmp_dia",
-                            help="Elige cualquier día anterior para compararlo con hoy, hora por hora.")
+                            help="Cualquier día anterior, hora por hora")
     horas = [f"{h:02d}" for h in range(24)]
     xh = [f"{h}:00" for h in horas]
     vh = db.ventas_por_hora(medianoche, manana, prods_sel)            # hoy
@@ -4536,20 +4346,19 @@ def pagina_graficos():
     vh_cmp = db.ventas_por_hora(cmp_ini, cmp_ini + timedelta(days=1), prods_sel)  # día elegido
     y_cmp = [vh_cmp.get(h, {}).get("num", 0) for h in horas]
     f1 = go.Figure()
-    f1.add_trace(go.Bar(x=xh, y=y_hoy, name="Hoy", marker_color=C_GREEN,
+    f1.add_trace(go.Bar(x=xh, y=y_hoy, name="Hoy", marker_color=ACC_HEX,
                         hovertemplate="%{x} · %{y} venta(s)<extra>Hoy</extra>"))
     f1.add_trace(go.Scatter(x=xh, y=y_cmp, name=cmp_dia.strftime("%d/%m"),
-                            mode="lines+markers", line=dict(color=C_PURPLE, width=2),
+                            mode="lines", line=dict(color=NEU_HEX, width=2),
                             hovertemplate="%{x} · %{y} venta(s)<extra>" + cmp_dia.strftime("%d/%m") + "</extra>"))
     tope = max(1, max(y_hoy + y_cmp))
-    f1.update_layout(yaxis_title="Ventas",
-                     yaxis=dict(range=[0, tope * 1.25], dtick=1 if tope <= 12 else None,
+    f1.update_layout(yaxis=dict(range=[0, tope * 1.25], dtick=1 if tope <= 12 else None,
                                 rangemode="tozero", zeroline=False),
-                     bargap=0.25)
-    f1.update_traces(selector=dict(type="bar"), marker_line_width=0, opacity=0.95)
+                     )
+    f1.update_traces(selector=dict(type="bar"), marker_line_width=0)
     if sum(y_hoy) == 0:
-        st.caption("Todavía no hay ventas registradas hoy: las barras irán apareciendo a medida "
-                   "que entren. La línea es el día que elegiste para comparar.")
+        st.caption("Hoy aún no hay ventas. Las barras aparecen cuando entren; la línea es el "
+                   "día con el que comparas.")
     st.plotly_chart(_fig_editorial(f1), use_container_width=True, config={"displayModeBar": False})
 
     # Comparativo "a esta hora": acumulado hasta la hora actual (hoy vs día elegido).
@@ -4563,7 +4372,7 @@ def pagina_graficos():
     cb.metric(f"{cmp_dia.strftime('%d/%m')} a las {h_act:02d}:00 (misma hora)",
               f"{acum_cmp} ventas")
     _th, _tc = sum(y_hoy), sum(y_cmp)
-    st.caption(f"Totales del día completo — Hoy: **{_th}** · {cmp_dia.strftime('%d/%m')}: **{_tc}**.")
+    st.caption(f"Día completo · Hoy: {_th} · {cmp_dia.strftime('%d/%m')}: {_tc}")
 
     # ---------- Series diarias (gasto USD e ingresos USD) ----------
     dias = [(medianoche - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(ndias - 1, -1, -1)]
@@ -4589,23 +4398,41 @@ def pagina_graficos():
     etq = [d[5:] for d in dias]  # MM-DD
 
     # ---------- 2) Rendimiento general (gasto vs ingresos) ----------
-    st.subheader("Rendimiento general — últimos días")
+    # La gráfica principal: ingresos en el acento, gasto en neutro. La leyenda lleva los
+    # totales del rango, así el número y su color se leen juntos.
+    st.subheader(f"Ingresos y gasto, últimos {ndias} días")
+    tot_i, tot_g = sum(ing_dia.values()), sum(gasto_dia.values())
+    st.markdown(
+        '<div class="ley">'
+        f'<div class="ley-i acento"><div class="caja-l"><i></i>Ingresos</div>'
+        f'<div class="caja-v">{_num(tot_i)}<small>US$</small></div></div>'
+        f'<div class="ley-i"><div class="caja-l"><i></i>Gasto</div>'
+        f'<div class="caja-v">{_num(tot_g)}<small>US$</small></div></div></div>',
+        unsafe_allow_html=True)
     f2 = go.Figure()
-    f2.add_trace(go.Bar(x=etq, y=[round(gasto_dia[d], 2) for d in dias],
-                        name="Gasto (USD)", marker_color=TXT_HEX))
-    f2.add_trace(go.Scatter(x=etq, y=[round(ing_dia[d], 2) for d in dias],
-                            name="Ingresos (USD)", mode="lines+markers",
-                            line=dict(color=C_GREEN, width=3)))
-    st.plotly_chart(_fig_editorial(f2, 320), use_container_width=True, config={"displayModeBar": False})
+    f2.add_trace(go.Bar(x=etq, y=[round(gasto_dia[d], 2) for d in dias], name="Gasto",
+                        marker_color=NEU_HEX,
+                        hovertemplate="%{x} · %{y:,.2f} US$<extra>Gasto</extra>"))
+    f2.add_trace(go.Scatter(x=etq, y=[round(ing_dia[d], 2) for d in dias], name="Ingresos",
+                            mode="lines+markers", line=dict(color=ACC_HEX, width=3),
+                            marker=dict(color=ACC_HEX, size=6),
+                            hovertemplate="%{x} · %{y:,.2f} US$<extra>Ingresos</extra>"))
+    f2.update_layout(showlegend=False)
+    st.plotly_chart(_fig_editorial(f2, 360), use_container_width=True, config={"displayModeBar": False})
 
     # ---------- 4) Ganancia a través de los días ----------
     st.subheader("Ganancia por día")
     gan = [round(ing_dia[d] - gasto_dia[d], 2) for d in dias]
     cols = [C_GREEN if g >= 0 else C_RED for g in gan]
     f4 = go.Figure(go.Bar(x=etq, y=gan, marker_color=cols,
-                          hovertemplate="%{x} · %{y:$,.2f}<extra></extra>"))
-    f4.update_layout(yaxis_title="Ganancia (USD)")
-    st.plotly_chart(_fig_editorial(f4, 300), use_container_width=True, config={"displayModeBar": False})
+                          hovertemplate="%{x} · %{y:,.2f} US$<extra></extra>"))
+    # La línea de equilibrio: ahí los ingresos igualan al gasto (ROAS 1,00x).
+    f4.add_hline(y=0, line=dict(color=SUB_HEX, width=1))
+    f4.add_annotation(text="Equilibrio", x=1, xref="paper", xanchor="left", xshift=8, y=0,
+                      yref="y", yanchor="middle", showarrow=False,
+                      font=dict(color=SUB_HEX, size=12))
+    _fig_editorial(f4).update_layout(margin_r=80)   # sitio para el rótulo, fuera de las barras
+    st.plotly_chart(f4, use_container_width=True, config={"displayModeBar": False})
 
     # ---------- Insights del rango (para conversión y embudo) ----------
     ins = _insights_cache(preset, "ad", "", "")   # {ad_id: {impressions, clicks, conversaciones, ...}}
@@ -4615,25 +4442,34 @@ def pagina_graficos():
     ventas_rango = sum(v.get("num", 0) for v in vdt.values())
 
     # ---------- 3) % de conversaciones que terminan en venta ----------
-    st.subheader("Conversión: conversaciones → ventas")
+    st.subheader("De conversación a venta")
     pct = (ventas_rango / conversaciones * 100.0) if conversaciones > 0 else 0.0
     m1, m2, m3 = st.columns(3)
     m1.metric("Conversaciones", f"{int(conversaciones):,}".replace(",", "."))
     m2.metric("Ventas", f"{int(ventas_rango):,}".replace(",", "."))
-    m3.metric("% conv. → venta", f"{pct:.1f}%")
-    st.caption("Este mismo porcentaje aparece también en los KPIs de arriba del Dashboard.")
+    m3.metric("Terminan en venta", _pct(pct, 1))
+    st.caption("El Dashboard muestra este porcentaje debajo de Ventas, para el rango elegido allí")
 
     # ---------- 5) Embudo: Impresiones → Clics → Conversaciones → Ventas ----------
     st.subheader("Embudo")
-    f5 = go.Figure(go.Funnel(
-        y=["Impresiones", "Clics", "Conversaciones", "Ventas"],
-        x=[int(impresiones), int(clics), int(conversaciones), int(ventas_rango)],
-        textinfo="value+percent initial",
-        marker=dict(color=[C_BLUE, C_CYAN, C_AMBER, C_GREEN])))
-    st.plotly_chart(_fig_editorial(f5, 340), use_container_width=True, config={"displayModeBar": False})
+    # Lista con barras finas: cada paso, su cantidad y su parte de las impresiones.
+    pasos = [("Impresiones", impresiones), ("Clics", clics),
+             ("Conversaciones", conversaciones), ("Ventas", ventas_rango)]
+    filas_emb = ""
+    for nombre, n in pasos:
+        parte = (n / impresiones * 100.0) if impresiones > 0 else 0.0
+        ancho = min(100.0, parte)
+        cantidad = f"{int(n):,}".replace(",", ".")
+        barra = f'<i style="width:{ancho:.2f}%"></i>' if n else ""
+        filas_emb += (
+            f'<span>{nombre}</span><span class="n">{cantidad}</span>'
+            f'<span class="p">{_pct(parte)}</span>'
+            f'<span class="b{" acento" if nombre == "Ventas" else ""}">{barra}</span>')
+    st.markdown(f'<div class="emb" title="Porcentaje sobre las impresiones">{filas_emb}</div>',
+                unsafe_allow_html=True)
     if impresiones == 0:
-        st.caption("Impresiones/Clics/Conversaciones vienen de Facebook (conecta y pulsa "
-                   "Recargar). Ventas salen de tus fuentes importadas.")
+        st.caption("Las impresiones, los clics y las conversaciones vienen de Facebook: conéctalo "
+                   "y pulsa Recargar Facebook. Las ventas salen de tus fuentes.")
 
 
 def pagina_productos():
@@ -4641,7 +4477,7 @@ def pagina_productos():
     (por la columna 'producto' de las ventas). Da ROAS, CPA y ganancia por producto."""
     st.title("Rendimiento por producto")
     ahora = db.ahora()
-    st.selectbox("📅 Rango",
+    st.selectbox("Rango",
                  ["Hoy", "Ayer", "Últimos 7 días", "Últimos 30 días", "Este mes", "Máximo"],
                  key="f_rango")
     date_preset, since, until, cutoff, hasta = _rango_actual(ahora)
@@ -4780,7 +4616,7 @@ def pagina_ventas():
     ventas = db.ventas_en_rango(cutoff)
     st.caption(f"Todas las ventas registradas desde **{cutoff.strftime('%d/%m %H:%M')}** hasta ahora "
                "(todas las fuentes: Excel, Google Sheets, Supabase y manuales). "
-               "Para corregir una venta mal subida usa **🩹 Corregir venta** en el Dashboard.")
+               "Para corregir una venta mal subida usa **Corregir venta** en el Dashboard.")
     if not ventas:
         st.info("No hay ventas registradas en los últimos 3 días.")
         return
@@ -4806,8 +4642,8 @@ def pagina_ventas():
             "Fuente": v.get("hoja_origen") or "",
         })
     df = pd.DataFrame(filas)
-    st.caption("✏️ Editable: corrige el **Valor** de cualquier venta, o borra filas con el icono "
-               "🗑️ de la izquierda. Luego pulsa **Guardar cambios**.")
+    st.caption("Corrige el **Valor** de cualquier venta, o borra filas con el icono "
+               "de la izquierda. Luego pulsa **Guardar cambios**.")
     edited = st.data_editor(
         df, hide_index=True, use_container_width=True, height=520, num_rows="dynamic",
         key="ventas_editor",
@@ -4816,7 +4652,7 @@ def pagina_ventas():
             "Valor", format="%.2f", min_value=0.0, help="Corrige aquí el valor mal importado.")})
 
     cga, cgb = st.columns([1.2, 3])
-    if cga.button("💾 Guardar cambios", type="primary", use_container_width=True):
+    if cga.button("Guardar cambios", type="primary", use_container_width=True):
         orig = {int(r["#"]): float(r["Valor"]) for r in filas if r.get("#") is not None}
         vistos, n_upd = set(), 0
         for _, row in edited.iterrows():
@@ -4842,7 +4678,7 @@ def pagina_ventas():
             st.rerun()
         else:
             st.info("No hubo cambios que guardar.")
-    cgb.download_button("⬇️ Descargar CSV", df.to_csv(index=False).encode("utf-8"),
+    cgb.download_button("Descargar CSV", df.to_csv(index=False).encode("utf-8"),
                         "ventas_3dias.csv", "text/csv", use_container_width=True)
 
 
@@ -4852,19 +4688,17 @@ def pagina_actividad():
 
 
 def _panel_actividad():
-    st.subheader("📒 Bitácora de actividad")
-    st.caption("Registro de cada cambio: subir/bajar presupuesto, pausar/activar. Guarda el "
-               "contexto (ROAS, gasto, ventas) del momento — la base para, más adelante, "
-               "enseñarle a una IA a decidir.")
+    st.caption("Cada cambio de presupuesto y cada anuncio pausado o activado, con el ROAS, el "
+               "gasto y las ventas de ese momento.")
     total = db.contar_bitacora()
     filtro = st.radio("Ver", ["Todo", "Solo presupuesto", "Solo estado"],
                       horizontal=True, key="bit_filtro")
     acc = {"Solo presupuesto": "presupuesto", "Solo estado": "estado"}.get(filtro)
     filas = db.leer_bitacora(limite=1000, accion=acc)
-    st.caption(f"{total} evento(s) en total.")
+    st.caption(f"{total} evento(s) en total")
     if not filas:
-        st.info("Aún no hay actividad registrada. Cambia un presupuesto o pausa/activa un "
-                "anuncio y aquí quedará el registro.")
+        st.info("Aún no hay actividad. Cuando cambies un presupuesto, o pauses o actives un "
+                "anuncio, quedará registrado aquí.")
         return
 
     def _fmt(r):
@@ -4873,7 +4707,7 @@ def _panel_actividad():
         if r["accion"] == "presupuesto":
             cambio = f"{_usd(r.get('valor_anterior') or 0)} → {_usd(r.get('valor_nuevo') or 0)}"
         elif r["accion"] == "estado":
-            cambio = "▶ Activado" if (r.get("valor_nuevo") or 0) else "⏸ Pausado"
+            cambio = "Activado" if (r.get("valor_nuevo") or 0) else "Pausado"
         else:
             cambio = r.get("detalle") or ""
         # Contexto legible (ROAS/ventas) desde el JSON del detalle.
@@ -4881,7 +4715,7 @@ def _panel_actividad():
         try:
             d = json.loads(r.get("detalle") or "{}")
             if isinstance(d, dict) and "roas" in d:
-                ctx = f"ROAS {d.get('roas')} · {d.get('ventas', 0)} ventas · gasto {_usd(d.get('gasto_usd') or 0)}"
+                ctx = f"ROAS {_x(d.get('roas'))} · {d.get('ventas', 0)} ventas · gasto {_usd(d.get('gasto_usd') or 0)}"
         except Exception:
             ctx = r.get("detalle") or ""
         return {"Fecha": cuando, "Acción": r["accion"], "Anuncio": r.get("nombre") or "",
@@ -4890,7 +4724,7 @@ def _panel_actividad():
     df = pd.DataFrame([_fmt(r) for r in filas])
     st.dataframe(df, hide_index=True, use_container_width=True, height=460)
     c1, c2 = st.columns(2)
-    c1.download_button("⬇️ Descargar CSV (para la IA)", df.to_csv(index=False).encode("utf-8"),
+    c1.download_button("Descargar CSV (para la IA)", df.to_csv(index=False).encode("utf-8"),
                        "bitacora_actividad.csv", "text/csv", use_container_width=True)
     if c2.button("Borrar toda la bitácora", use_container_width=True):
         if st.session_state.get("_confirm_borrar_bit"):
@@ -4938,7 +4772,7 @@ def _panel_diagnostico_api():
     """Muestra el estado real de los llamados a Facebook (para ver si el freno es
     real o estaba 'pegado')."""
     st.subheader("Diagnóstico de la API de Facebook")
-    if st.button("🔄 Actualizar diagnóstico"):
+    if st.button("Actualizar diagnóstico"):
         st.rerun()
     est = fb.obtener_estado()
     ahora = db.ahora()
@@ -4957,7 +4791,7 @@ def _panel_diagnostico_api():
     # Cambios de presupuesto en cola (por el límite de Facebook): se reintentan solos.
     pend = fb.pendientes_presupuesto()
     if pend:
-        st.warning(f"⏳ Hay **{len(pend)}** cambio(s) de presupuesto en cola (Facebook estaba "
+        st.warning(f"Hay **{len(pend)}** cambio(s) de presupuesto en cola (Facebook estaba "
                    "frenado). Se reintentan solos cada ~2 min; también puedes forzarlo:")
         st.dataframe(pd.DataFrame([
             {"Objeto": p.get("etiqueta") or p.get("obj_id"),
@@ -4970,7 +4804,7 @@ def _panel_diagnostico_api():
                        "Facebook sigue frenado; siguen en cola, se reintentarán solos.")
             st.rerun()
     else:
-        st.caption("✅ No hay cambios de presupuesto pendientes.")
+        st.caption("No hay cambios de presupuesto pendientes")
     if tts and not reciente:
         st.success("El último freno ya pasó (hace más de ~12 min). El aviso NO debería "
                    "estar saliendo; si lo ves, es que aún hay frenos recientes.")
@@ -5017,28 +4851,20 @@ def _timer_actualizacion():
         est = fb.obtener_estado()
     except Exception:
         est = {}
-    # Línea de estado como micro-badges (pills) separados por puntos.
-    # La versión va PRIMERO y visible en la barra superior (el sidebar no se ve en el
-    # iframe de Datibot): sirve para confirmar de un vistazo que el redespliegue tomó
-    # el código nuevo (si sigue una versión vieja, el build no se actualizó).
-    badges = [f"⚙️ {APP_VERSION}", f"🔄 Anuncios: {cuando}", f"automática {cad}"]
-    uso = est.get("uso_api")
-    if uso:  # solo si es > 0 (0% no aporta y confunde)
-        badges.append(f"Uso API {uso}%")
-    if fb._throttled_reciente():  # se limpia solo cuando ya se recuperó
-        badges.append("⚠️ Facebook frenó el ritmo (temporal)")
+    # Línea de estado en texto. La versión va PRIMERO (el sidebar no se ve en el iframe de
+    # Datibot): confirma de un vistazo que el redespliegue tomó el código nuevo.
+    partes = [f"<span>{APP_VERSION}</span>", f"<span>Anuncios: {cuando}</span>",
+              f"<span>Se actualizan {cad}</span>"]
     vent_check = db.get_config("ultima_sync_ventas", "") or ""
     dtv = db.a_fecha(vent_check) if vent_check else None
     if dtv:
-        badges.append(f"Ventas {_fmt_hace(dtv, ahora)}")
-    pills = ('<span class="tb-dot">·</span>'.join(
-        f'<span class="tb-pill">{b}</span>' for b in badges))
-    st.markdown(
-        '<style>.tb-row{display:flex;flex-wrap:wrap;align-items:center;gap:4px;margin:2px 0 4px;}'
-        '.tb-pill{background:var(--card);border:1px solid var(--card-brd);'
-        "border-radius:7px;padding:2px 9px;font-size:11px;color:var(--sub);font-family:'Archivo',sans-serif;}"
-        '.tb-dot{color:var(--ter);margin:0 2px;}</style>'
-        f'<div class="tb-row">{pills}</div>', unsafe_allow_html=True)
+        partes.append(f"<span>Ventas: {_fmt_hace(dtv, ahora)}</span>")
+    uso = est.get("uso_api")
+    if uso:  # solo si es > 0 (0% no aporta y confunde)
+        partes.append(f"<span>Uso de la API: {uso}%</span>")
+    if fb._throttled_reciente():  # se limpia solo cuando ya se recuperó
+        partes.append('<span class="aviso">Facebook frenó el ritmo por un momento</span>')
+    st.markdown(f'<div class="estado-linea">{"".join(partes)}</div>', unsafe_allow_html=True)
 
     # Si llegaron datos nuevos (anuncios o ventas) desde el último render, OFRECEMOS
     # actualizar con un botón — NO hacemos un st.rerun() automático. Motivo: un rerun
@@ -5054,9 +4880,8 @@ def _timer_actualizacion():
     if prev is None:
         st.session_state["_ult_sync_visto"] = firma
     elif prev != firma:
-        if st.button("🔄 Hay datos nuevos — actualizar", key="_btn_datos_nuevos",
-                     use_container_width=True,
-                     help="Llegaron anuncios o ventas nuevos. Toca para verlos."):
+        if st.button("Ver datos nuevos", icon=":material/refresh:", key="_btn_datos_nuevos",
+                     help="Llegaron anuncios o ventas nuevos"):
             st.session_state["_ult_sync_visto"] = firma
             st.rerun()
 
@@ -5069,8 +4894,8 @@ def _panel_sync_ventas():
     ahora = db.ahora()
     vs = db.get_config("ultima_sync_ventas", "")
     dtv = db.a_fecha(vs) if vs else None
-    titulo = ("✅ Ventas al día" if hilos.get("ventas_vivo")
-              else "⚠️ Sincronización de ventas detenida")
+    titulo = ("Ventas al día" if hilos.get("ventas_vivo")
+              else "Sincronización de ventas detenida")
     with st.expander(f"{titulo} · diagnóstico y sincronización manual", expanded=False):
         c1, c2, c3 = st.columns(3)
         c1.metric("Hilo de ventas", "Activo" if hilos.get("ventas_vivo") else "Detenido")
@@ -5089,15 +4914,15 @@ def _panel_sync_ventas():
                    f"Fuente del dashboard: **{fuente}**")
         if fuente not in ("todas", "gsheets"):
             st.error(
-                f"⚠️ El dashboard está contando **solo '{fuente}'**, así que NO suma las "
+                f"El dashboard está contando **solo '{fuente}'**, así que NO suma las "
                 "ventas del Google Sheet aunque sí se sincronizan. Ve a **Configuración → "
                 "Moneda → Fuente de las ventas** y elige **'Todas'** o **'Solo Google Sheets'**.")
         en_curso = fb.sync_ventas_en_curso()
         if en_curso:
-            st.info("⏳ Sincronizando en segundo plano… el conteo se actualiza solo al terminar. "
+            st.info("Sincronizando en segundo plano… el conteo se actualiza solo al terminar. "
                     "Puedes seguir usando la app.")
         b1, b2 = st.columns(2)
-        if b1.button("🔄 Sincronizar ventas AHORA", type="primary",
+        if b1.button("Sincronizar ventas ahora", type="primary",
                      use_container_width=True, disabled=en_curso):
             # NO bloquea la UI: corre en segundo plano y el timer refresca al terminar.
             if fb.sincronizar_ventas_async():
@@ -5106,7 +4931,7 @@ def _panel_sync_ventas():
             else:
                 st.info("Ya hay una sincronización en curso.")
             st.rerun()
-        if b2.button("♻️ Reiniciar hilos de fondo", use_container_width=True,
+        if b2.button("Reiniciar hilos de fondo", use_container_width=True,
                      help="Vuelve a lanzar los hilos si se detuvieron."):
             fb.iniciar_polling()
             st.success("Hilos reiniciados.")
@@ -5119,21 +4944,20 @@ def _panel_sync_ventas():
 
 def pagina_dashboard():
     _top_tabs("dashboard")
-    top1, top2 = st.columns([2.5, 2.5])
+    top1, top2 = st.columns([2, 3], vertical_alignment="center")
     with top1:
         _timer_actualizacion()
-    with top2:
-        st.write("")
-        # Tres botones de datos: Recargar es la acción principal (lima); los otros dos, secundarios.
+    with top2, st.container(key="acciones_datos"):
+        # Tres botones de datos: Recargar es la acción principal; los otros dos, secundarios.
         b1, b2, b3 = st.columns(3)
-        if b1.button("🔄 Recargar Facebook", use_container_width=True, type="primary",
+        if b1.button("Recargar Facebook", icon=":material/sync:", use_container_width=True, type="primary",
                      help="COMPLETO y pesado (unos segundos): vuelve a descubrir cuentas, "
                           "re-lista TODOS los anuncios/conjuntos/campañas y refresca el gasto. "
                           "Úsalo cuando creaste, duplicaste, prendiste/apagaste o cambiaste algo "
                           "en el Administrador de Anuncios y quieres que aparezca aquí. La app "
                           "también lo hace sola cada 30 min."):
             _recargar_facebook()
-        if b2.button("↻ Actualizar cifras", use_container_width=True, type="secondary",
+        if b2.button("Actualizar cifras", icon=":material/refresh:", use_container_width=True, type="secondary",
                      help="RÁPIDO: refresca solo el gasto/CPM/conversaciones y recalcula la "
                           "tabla, SIN volver a descubrir cuentas ni re-listar anuncios. Úsalo "
                           "para ver cifras al día sin la espera del Recargar completo."):
@@ -5143,7 +4967,7 @@ def pagina_dashboard():
             except Exception:
                 pass
             st.rerun()
-        if b3.button("🧾 Leer ventas del Sheet", use_container_width=True, type="secondary",
+        if b3.button("Leer ventas del Sheet", icon=":material/receipt_long:", use_container_width=True, type="secondary",
                      help="Lee Google Sheets e importa las ventas NUEVAS (no toca Facebook). "
                           "Úsalo cuando registras o editas una venta a mano en el Sheet y quieres "
                           "verla al instante, sin esperar la sincronización automática."):
