@@ -49,7 +49,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v164 · 2026-11-29"
+APP_VERSION = "v165 · 2026-11-29"
 
 # --------------------------------------------------------------------------- #
 #  Paleta editorial (tema "papel"). Estos colores se usan en los estilos inline
@@ -1449,8 +1449,8 @@ def seccion_vista_general():
     filas = _ordenar_filas(filas)
     st.markdown(_TABLA_CSS, unsafe_allow_html=True)
     _barra_acciones_conjunto(filas)
-    # Contenedor con key -> clase .st-key-tabla_ads: en celular la tabla se desliza
-    # de lado en vez de apilar cada celda (ver _inject_responsive_css).
+    # Contenedor con key -> clase .st-key-tabla_ads. En computador, si no cabe, se desliza
+    # de lado; en celular cada fila es el nombre y 4 datos (ver _TABLA_CSS).
     filas_pag, pag, paginas, total, tam = _paginar(filas, nivel)
     nota = "Montos en US$"
     if paginas > 1:
@@ -1458,6 +1458,11 @@ def seccion_vista_general():
         nota += f" · Mostrando {ini + 1}–{ini + len(filas_pag)} de {total}"
     with st.container(key="tabla_nota"):
         st.caption(nota)
+    # Solo celular: las filas muestran 4 datos y las acciones (casilla, interruptor, Info,
+    # Presupuesto, Duplicar) quedan guardadas, para no encender algo sin querer al deslizar.
+    # El CSS lee este interruptor (ver _TABLA_CSS); en computador no aparece.
+    with st.container(key="solo_movil"):
+        st.toggle("Mostrar acciones", key="movil_acciones")
     with st.container(key="tabla_ads"):
         _render_lista_nativa(filas_pag, nivel)
     _controles_pagina(pag, paginas, total)
@@ -1979,11 +1984,23 @@ def _render_lista_nativa(filas, nivel):
             costov,
             _money_html(f["ingresos"],
                         sub=(_sub_local(f["ingresos"]) if f.get("ingresos_cop") else None)),
-            f'<div class="big {gcls}">{"+" if round(g, 2) > 0 else ""}{_num(g)}</div>',
-            _roas_cell(f["roas"], f["gasto"]),
+            None,   # ganancia y ROAS: se llenan abajo (los comparte la fila de celular)
+            None,
             ultmod_cell,
             spark_cell,
         ]
+        # Fila de celular: nombre y 4 datos. En computador está oculta.
+        ganancia_cell = f'<div class="big {gcls}">{"+" if round(g, 2) > 0 else ""}{_num(g)}</div>'
+        roas_cell = _roas_cell(f["roas"], f["gasto"])
+        cells[10], cells[11] = ganancia_cell, roas_cell
+        movil_html = (
+            f'<div class="fm"><div class="fm-n ad-mov"><span class="pt {est_cls}" title="{est_txt}" '
+            f'role="img" aria-label="{est_txt}"></span>'
+            f'<div class="nm"><span class="n{vig}">{esc(str(f["nombre"])[:120])}</span></div></div>'
+            + "".join(f'<div class="fm-v"><span class="fm-l">{lbl}: </span>{c}</div>' for lbl, c in (
+                ("Ventas", f'<div class="big">{f["num"]}</div>'), ("Gasto", gastado_cell),
+                ("Ganancia", ganancia_cell), ("ROAS", roas_cell)))
+            + '</div>')
         rc = st.columns(ACC, vertical_alignment="center")
         rc[0].checkbox(" ", key=f"sel_{f['sub']}", label_visibility="collapsed",
                        help="Seleccionar para modificar en conjunto (varios a la vez)")
@@ -1992,6 +2009,7 @@ def _render_lista_nativa(filas, nivel):
                      label_visibility="collapsed",
                      help="Encender o apagar en Facebook")
         with rc[1]:
+            st.markdown(movil_html, unsafe_allow_html=True)
             dcols = st.columns(GRID_W, gap="small", vertical_alignment="top")
             for i, (col, cell) in enumerate(zip(dcols, cells)):
                 col.markdown(f'<div class="gcell{" izq" if i < 2 else ""}">{cell}</div>',
@@ -2334,6 +2352,65 @@ html body .stApp .st-key-tabla_ads [data-testid="stElementContainer"]:has(.iconb
     .st-key-tabla_ads{ overflow-x:auto !important; overscroll-behavior-x:contain; padding-bottom:8px; }
     .st-key-tabla_ads [data-testid="stHorizontalBlock"]{ flex-wrap:nowrap !important; }
     .st-key-tabla_ads > *{ min-width:1080px !important; }
+}
+/* ===== Celular: cada fila es el nombre y 4 datos (Ventas, Gasto, Ganancia, ROAS) ===== */
+[data-testid="stLayoutWrapper"]:has(> .st-key-solo_movil),  /* el contenedor también: si no, deja un hueco */
+.st-key-tabla_ads [data-testid="stElementContainer"]:has(.fm){ display:none; }
+@media (max-width:940px){
+    [data-testid="stLayoutWrapper"]:has(> .st-key-solo_movil){ display:flex; }
+    .st-key-solo_movil label{ min-height:44px; align-items:center; }
+    .st-key-tabla_ads{ overflow:visible !important; padding-bottom:0;
+        --fm-cols:minmax(0,.7fr) minmax(0,1.1fr) minmax(0,1.2fr) minmax(0,1fr); }
+    .st-key-tabla_ads > *{ min-width:0 !important; }
+    .st-key-tabla_ads [data-testid="stColumn"]{ width:auto !important; flex:none !important; }
+    /* Se muestra la fila de celular y se esconde la rejilla de 14 columnas que va después. */
+    .st-key-tabla_ads [data-testid="stElementContainer"]:has(.fm){ display:block; width:100%; }
+    .st-key-tabla_ads [data-testid="stElementContainer"]:has(.fm) ~ *{ display:none !important; }
+    .fm{ display:grid; grid-template-columns:var(--fm-cols); gap:4px 8px; align-items:start; }
+    .fm-n{ grid-column:1 / -1; display:flex; align-items:flex-start; min-width:0; }
+    .fm-n .pt{ margin-top:6px; flex:none; }
+    .fm-n .nm{ font-size:14px; line-height:20px; font-weight:500; color:var(--txt); min-width:0;
+        overflow-wrap:anywhere; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
+    .fm-v{ text-align:right; min-width:0; } .fm-v .eq{ margin:0 4px 0 auto; }  /* 4 px: cabe el punto */
+    .st-key-tabla_ads .fm-v .big{ font-size:16px; line-height:24px; font-stretch:85%; }
+    .fm-l{ position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
+    /* Títulos: solo esos 4, en el orden de la fila; se tocan para ordenar. */
+    [data-testid="stElementContainer"]:has(.tbl-hdr-anchor) + * > [data-testid="stHorizontalBlock"] > [data-testid="stColumn"]:not(:has([class*="st-key-sort_"])),
+    [data-testid="stElementContainer"]:has(.tbl-hdr-anchor) + * [data-testid="stColumn"] [data-testid="stColumn"]:not(:has(.st-key-sort_num, .st-key-sort_gasto, .st-key-sort_ganancia, .st-key-sort_roas)){
+        display:none !important; }
+    .st-key-tabla_ads [data-testid="stColumn"]:has(.st-key-sort_num):has(.st-key-sort_roas){ width:100% !important; }
+    .st-key-tabla_ads [data-testid="stColumn"] [data-testid="stHorizontalBlock"]:has([class*="st-key-sort_"]){
+        display:grid !important; grid-template-columns:var(--fm-cols); gap:8px !important; }
+    .st-key-tabla_ads [data-testid="stColumn"] [data-testid="stColumn"]:has(.st-key-sort_num){ order:1; }
+    .st-key-tabla_ads [data-testid="stColumn"] [data-testid="stColumn"]:has(.st-key-sort_gasto){ order:2; }
+    .st-key-tabla_ads [data-testid="stColumn"] [data-testid="stColumn"]:has(.st-key-sort_ganancia){ order:3; }
+    .st-key-tabla_ads [data-testid="stColumn"] [data-testid="stColumn"]:has(.st-key-sort_roas){ order:4; }
+    .st-key-tabla_ads button[kind="tertiary"]{ height:44px; min-height:44px !important; }
+    .st-key-tabla_ads .th, .st-key-tabla_ads button[kind="tertiary"] p{ font-size:13px !important; font-stretch:85%; }
+    /* Los títulos quedan fijos debajo de la barra del menú, para que la flecha no los tape. */
+    [data-testid="stElementContainer"]:has(.tbl-hdr-anchor) + *{ padding:0 !important; }
+    .stApp:has([data-testid="stHeader"] button) [data-testid="stHeader"]{
+        background:var(--bg) !important; height:48px !important; min-height:48px; }
+    .stApp:has([data-testid="stHeader"] button) [data-testid="stElementContainer"]:has(.tbl-hdr-anchor) + *{ top:48px; }
+    /* Acciones: guardadas hasta encender "Mostrar acciones"; entonces van en una línea bajo los datos. */
+    .st-key-tabla_ads [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .fm){
+        display:grid !important; grid-template-columns:1fr auto auto auto; gap:8px !important; align-items:center; }
+    .st-key-tabla_ads [data-testid="stHorizontalBlock"] > [data-testid="stColumn"]:has(.fm){
+        grid-column:1 / -1; order:-1; width:100% !important; }
+    .stApp:not(:has(.st-key-movil_acciones input:checked)) .st-key-tabla_ads
+        [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .fm) > [data-testid="stColumn"]:not(:has(.fm)){ display:none !important; }
+    .st-key-tabla_ads [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .fm) > [data-testid="stColumn"]:first-child > [data-testid="stVerticalBlock"]{
+        flex-direction:row !important; align-items:center; gap:16px !important; }
+    .st-key-tabla_ads [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .fm) > [data-testid="stColumn"]:first-child [data-testid="stElementContainer"]{ width:auto !important; }
+    .st-key-tabla_ads [class*="st-key-sel_"] label, .st-key-tabla_ads [class*="st-key-tg_"] label{ min-height:44px; min-width:44px; align-items:center; }
+    html body .stApp .st-key-tabla_ads [data-testid="stElementContainer"]:has(.iconbtn-anchor) + [data-testid="stElementContainer"] button{
+        width:44px !important; min-height:44px !important; height:44px; }
+    /* Celular acostado y tableta: el nombre a la izquierda y los 4 datos en la misma línea. */
+    @container pagina (min-width:560px){
+        .st-key-tabla_ads{ --fm-cols:minmax(0,1fr) 56px 88px 96px 80px; }
+        .fm-n{ grid-column:1; }
+        .st-key-tabla_ads [data-testid="stColumn"] [data-testid="stHorizontalBlock"]:has([class*="st-key-sort_"])::before{ content:""; order:0; }
+    }
 }
 /* Bloque "Rendimiento desde el último cambio" (ventana Info) */
 .perf-block{ display:flex; flex-wrap:wrap; align-items:center; gap:8px 24px; padding:12px 16px;
