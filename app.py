@@ -49,7 +49,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v163 · 2026-11-29"
+APP_VERSION = "v164 · 2026-11-29"
 
 # --------------------------------------------------------------------------- #
 #  Paleta editorial (tema "papel"). Estos colores se usan en los estilos inline
@@ -2813,9 +2813,10 @@ _LOGIN_CSS = """
 [data-testid="collapsedControl"], header[data-testid="stHeader"], [data-testid="stToolbar"]{ display:none !important; }
 [data-testid="stAppViewContainer"], .stApp{ background:var(--bg) !important; }
 [data-testid="stElementContainer"]:has([data-testid="stMarkdownContainer"] > style:only-child){ display:none !important; }
-[data-testid="stMain"]{ display:flex !important; align-items:center !important; justify-content:center !important; min-height:100vh; }
+/* Centrado con márgenes automáticos: si la pantalla es baja, se puede subir hasta el logo. */
+[data-testid="stMain"]{ display:flex !important; align-items:center !important; justify-content:flex-start !important; min-height:100vh; }
 [data-testid="stMainBlockContainer"], .block-container{ max-width:432px !important; width:100%;
-    padding:32px 16px !important; }
+    margin-block:auto !important; padding:32px 16px !important; }
 .stApp, .stApp [data-testid="stMarkdownContainer"], .stApp p, .stApp label, .stApp input, .stApp button{ font-family:'Inter',sans-serif; color:var(--txt); }
 
 [data-testid="stMarkdownContainer"]:has(> .login-brand),
