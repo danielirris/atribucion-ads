@@ -619,77 +619,133 @@ def _leer_campaign_budget(campaign_id: str, api=None, moneda=None) -> Optional[f
 # --------------------------------------------------------------------------- #
 #  Insights agregados de todas las conexiones/cuentas
 # --------------------------------------------------------------------------- #
-def obtener_insights(date_preset: str = "today", nivel: str = "ad",
-                     time_range: Optional[dict] = None) -> dict:
-    """
-    Métricas agregadas de todas las conexiones/cuentas, al nivel indicado:
-      nivel='ad'       → clave = ad_id
-      nivel='adset'    → clave = adset_id
-      nivel='campaign' → clave = campaign_id
-    Cada valor: {spend, cpm, ctr, impressions, clicks, conversaciones, costo_conversacion}.
-    Nunca lanza.
-    """
+def motivo_seguro(e) -> str:
+    """Motivo corto de un error de Facebook, apto para pantalla y registros. NUNCA incluye
+    el texto original: los errores de red traen la URL completa, con el token."""
+    try:
+        cod = int(e.api_error_code())
+    except Exception:
+        cod = None
+    if _es_rate_limit(e):
+        return "límite de uso de Facebook" + (f" (código {cod})" if cod else "")
+    if cod == 190:
+        return "token vencido o revocado (código 190)"
+    if cod is not None and (cod in (3, 10) or 200 <= cod <= 299):
+        return f"falta un permiso (código {cod})"
+    if cod in (1, 2):
+        return f"error temporal de Facebook (código {cod})"
+    if cod is not None:
+        return f"error de Facebook (código {cod})"
+    return f"no se pudo completar la consulta ({type(e).__name__})"
+
+
+def _descargar_por_cuenta(leer) -> dict:
+    """Recorre todas las conexiones y cuentas, y devuelve cada cuenta POR SEPARADO junto
+    con lo que falló. Así, si una cuenta falla, se sabe cuál es y no se confunde con
+    "no gastó nada". `leer(cuenta_api, cta)` hace la consulta y lee TODAS sus páginas.
+
+    {"partes": {(conexion_id, act_id): {"nombre", "datos"}},
+     "fallos": [{"con", "act", "nombre", "motivo"}]}      (act=None: falló la conexión)"""
+    res = {"partes": {}, "fallos": []}
     if not SDK_DISPONIBLE:
-        return {}
-    nivel = nivel if nivel in ("ad", "adset", "campaign") else "ad"
-    id_field = {"ad": "ad_id", "adset": "adset_id", "campaign": "campaign_id"}[nivel]
-    cons = _conexiones_efectivas()
-    resultado = {}
-    for con in cons:
+        return res
+
+    def _fallo(con, cta, motivo):
+        res["fallos"].append({"con": con["id"], "act": cta["act_id"] if cta else None,
+                              "nombre": cta["name"] if cta else con["alias"], "motivo": motivo})
+
+    for con in _conexiones_efectivas():
         try:
             api = _api_desde(con["token"], con["app_id"], con["app_secret"])
             cuentas = _descubrir_cuentas(api, con.get("env_account"))
         except Exception as e:
-            _log(f"Insights: fallo en {con['alias']}: {e}")
+            if _es_rate_limit(e):
+                _marcar_throttle(e, con["alias"])
+            _fallo(con, None, motivo_seguro(e))
             continue
+        # Sin error pero sin cuentas: solo es normal si esta conexión nunca trajo anuncios.
+        if not cuentas and any(str(a.get("conexion_id")) == str(con["id"])
+                               for a in db.obtener_anuncios()):
+            _fallo(con, None, "Facebook no devolvió sus cuentas")
         for idx, cta in enumerate(cuentas):
             if idx:
                 _dormir(STAGGER_SEG)  # espaciar cuentas para no golpear el límite
             try:
-                params = {"level": nivel, "limit": 500}
-                if time_range and time_range.get("since") and time_range.get("until"):
-                    params["time_range"] = {"since": time_range["since"],
-                                            "until": time_range["until"]}
-                else:
-                    params["date_preset"] = date_preset
                 _contar_llamado()
-                filas = AdAccount(cta["act_id"], api=api).get_insights(
-                    params=params,
-                    fields=[id_field, "spend", "cpm", "ctr", "impressions",
-                            "clicks", "actions", "action_values"])
+                datos = leer(AdAccount(cta["act_id"], api=api), cta)
             except Exception as e:
                 if _es_rate_limit(e):
                     _marcar_throttle(e, cta["name"])
-                    break  # salto el resto de cuentas de esta conexión este ciclo
-                _log(f"Insights {cta['name']}: {e}")
+                    for pendiente in cuentas[idx:]:   # salto el resto de esta conexión
+                        _fallo(con, pendiente, motivo_seguro(e))
+                    break
+                _fallo(con, cta, motivo_seguro(e))
                 continue
-            for row in filas:
-                ad_id = row.get(id_field)
-                if not ad_id:
-                    continue
-                spend = _to_float(row.get("spend"))
-                conv = 0.0
-                compras = 0.0
-                for a in (row.get("actions") or []):
-                    at = a.get("action_type")
-                    if at in MSG_ACTION_TYPES:
-                        conv += _to_float(a.get("value"))
-                    if at in PURCHASE_ACTION_TYPES:
-                        compras += _to_float(a.get("value"))
-                compras_valor = 0.0
-                for a in (row.get("action_values") or []):
-                    if a.get("action_type") in PURCHASE_ACTION_TYPES:
-                        compras_valor += _to_float(a.get("value"))
-                resultado[str(ad_id)] = {
-                    "spend": spend, "cpm": _to_float(row.get("cpm")),
-                    "ctr": _to_float(row.get("ctr")),
-                    "impressions": _to_float(row.get("impressions")),
-                    "clicks": _to_float(row.get("clicks")),
-                    "conversaciones": conv,
-                    "costo_conversacion": (spend / conv) if conv > 0 else None,
-                    "compras": compras, "compras_valor": compras_valor,
-                }
-    return resultado
+            res["partes"][(con["id"], cta["act_id"])] = {"nombre": cta["name"], "datos": datos}
+    for f in res["fallos"]:
+        _log(f"Facebook no entregó datos de {f['nombre']}: {f['motivo']}")
+    return res
+
+
+def unir_partes(partes: dict, vacio):
+    """Junta los datos de todas las cuentas en un solo dict (por anuncio) o una sola lista."""
+    total = vacio()
+    for p in partes.values():
+        (total.extend if isinstance(total, list) else total.update)(p["datos"])
+    return total
+
+
+def _params_rango(date_preset: str, time_range: Optional[dict]) -> dict:
+    if time_range and time_range.get("since") and time_range.get("until"):
+        return {"time_range": {"since": time_range["since"], "until": time_range["until"]}}
+    return {"date_preset": date_preset}
+
+
+def descargar_insights(date_preset: str = "today", nivel: str = "ad",
+                       time_range: Optional[dict] = None) -> dict:
+    """
+    Métricas por cuenta (ver _descargar_por_cuenta), al nivel indicado:
+      nivel='ad'       → clave = ad_id
+      nivel='adset'    → clave = adset_id
+      nivel='campaign' → clave = campaign_id
+    Cada valor: {spend, cpm, ctr, impressions, clicks, conversaciones, costo_conversacion}.
+    """
+    nivel = nivel if nivel in ("ad", "adset", "campaign") else "ad"
+    id_field = {"ad": "ad_id", "adset": "adset_id", "campaign": "campaign_id"}[nivel]
+
+    def leer(cuenta, _cta):
+        resultado = {}
+        for row in cuenta.get_insights(
+                params={"level": nivel, "limit": 500, **_params_rango(date_preset, time_range)},
+                fields=[id_field, "spend", "cpm", "ctr", "impressions",
+                        "clicks", "actions", "action_values"]):
+            ad_id = row.get(id_field)
+            if not ad_id:
+                continue
+            spend = _to_float(row.get("spend"))
+            conv = 0.0
+            compras = 0.0
+            for a in (row.get("actions") or []):
+                at = a.get("action_type")
+                if at in MSG_ACTION_TYPES:
+                    conv += _to_float(a.get("value"))
+                if at in PURCHASE_ACTION_TYPES:
+                    compras += _to_float(a.get("value"))
+            compras_valor = 0.0
+            for a in (row.get("action_values") or []):
+                if a.get("action_type") in PURCHASE_ACTION_TYPES:
+                    compras_valor += _to_float(a.get("value"))
+            resultado[str(ad_id)] = {
+                "spend": spend, "cpm": _to_float(row.get("cpm")),
+                "ctr": _to_float(row.get("ctr")),
+                "impressions": _to_float(row.get("impressions")),
+                "clicks": _to_float(row.get("clicks")),
+                "conversaciones": conv,
+                "costo_conversacion": (spend / conv) if conv > 0 else None,
+                "compras": compras, "compras_valor": compras_valor,
+            }
+        return resultado
+    return _descargar_por_cuenta(leer)
 
 
 def _to_float(v) -> float:
@@ -703,7 +759,8 @@ def serie_diaria(obj_id: str, nivel: str, conexion_id: Optional[int] = None,
                  date_preset: str = "last_7d") -> list:
     """
     Gasto por día (últimos 7 días) de un anuncio/conjunto/campaña.
-    Devuelve [{"date": "YYYY-MM-DD", "spend": nativo}]. Nunca lanza.
+    Devuelve [{"date": "YYYY-MM-DD", "spend": nativo}], o None si Facebook falló.
+    Nunca lanza.
     """
     if not SDK_DISPONIBLE or not obj_id:
         return []
@@ -722,131 +779,60 @@ def serie_diaria(obj_id: str, nivel: str, conexion_id: Optional[int] = None,
             fields=["spend"])
         return [{"date": r.get("date_start"), "spend": _to_float(r.get("spend"))}
                 for r in rows]
-    except Exception:
-        return []
+    except Exception as e:
+        _log(f"Facebook no entregó la gráfica de {obj_id}: {motivo_seguro(e)}")
+        return None
 
 
-def gasto_diario_todos(date_preset: str = "last_7d") -> dict:
-    """Gasto por DÍA y por anuncio de todas las conexiones/cuentas (para el mini
-    gráfico por fila). Una sola llamada de insights por cuenta (level=ad,
-    time_increment=1). Devuelve {ad_id: {"YYYY-MM-DD": spend_nativo}}. Nunca lanza.
+def descargar_gasto_diario(date_preset: str = "last_7d") -> dict:
+    """Gasto por DÍA y por anuncio, separado por cuenta (para el mini gráfico por fila).
+    Una sola llamada de insights por cuenta (level=ad, time_increment=1). Los datos de
+    cada cuenta son {ad_id: {"YYYY-MM-DD": spend_nativo}}.
 
     El gasto viene en la moneda de la cuenta; el llamador lo pasa a USD."""
-    if not SDK_DISPONIBLE:
-        return {}
-    cons = _conexiones_efectivas()
-    resultado: dict = {}
-    for con in cons:
-        try:
-            api = _api_desde(con["token"], con["app_id"], con["app_secret"])
-            cuentas = _descubrir_cuentas(api, con.get("env_account"))
-        except Exception as e:
-            _log(f"Gasto diario: fallo en {con['alias']}: {e}")
-            continue
-        for idx, cta in enumerate(cuentas):
-            if idx:
-                _dormir(STAGGER_SEG)  # espaciar cuentas para no golpear el límite
-            try:
-                _contar_llamado()
-                filas = AdAccount(cta["act_id"], api=api).get_insights(
-                    params={"level": "ad", "limit": 500,
-                            "date_preset": date_preset, "time_increment": 1},
-                    fields=["ad_id", "spend"])
-            except Exception as e:
-                if _es_rate_limit(e):
-                    _marcar_throttle(e, cta["name"])
-                    break  # salto el resto de cuentas de esta conexión este ciclo
-                _log(f"Gasto diario {cta['name']}: {e}")
-                continue
-            for row in filas:
-                ad_id = row.get("ad_id")
-                dia = row.get("date_start")
-                if not ad_id or not dia:
-                    continue
+    def leer(cuenta, _cta):
+        resultado: dict = {}
+        for row in cuenta.get_insights(
+                params={"level": "ad", "limit": 500,
+                        "date_preset": date_preset, "time_increment": 1},
+                fields=["ad_id", "spend"]):
+            ad_id = row.get("ad_id")
+            dia = row.get("date_start")
+            if ad_id and dia:
                 resultado.setdefault(str(ad_id), {})[dia] = _to_float(row.get("spend"))
-    return resultado
+        return resultado
+    return _descargar_por_cuenta(leer)
 
 
-def gasto_lifetime_todos(date_preset: str = "maximum") -> dict:
-    """Gasto ACUMULADO (lifetime) por anuncio de todas las conexiones/cuentas.
-    {ad_id: spend_nativo}. Una llamada de insights por cuenta (sin time_increment ->
-    total del rango 'maximum'). Se usa para el snapshot al cambiar presupuesto y para
-    calcular el gasto real desde el cambio. Nunca lanza."""
-    if not SDK_DISPONIBLE:
-        return {}
-    cons = _conexiones_efectivas()
-    resultado: dict = {}
-    for con in cons:
-        try:
-            api = _api_desde(con["token"], con["app_id"], con["app_secret"])
-            cuentas = _descubrir_cuentas(api, con.get("env_account"))
-        except Exception as e:
-            _log(f"Gasto lifetime: fallo en {con['alias']}: {e}")
-            continue
-        for idx, cta in enumerate(cuentas):
-            if idx:
-                _dormir(STAGGER_SEG)
-            try:
-                _contar_llamado()
-                filas = AdAccount(cta["act_id"], api=api).get_insights(
+def descargar_gasto_lifetime(date_preset: str = "maximum") -> dict:
+    """Gasto ACUMULADO (lifetime) por anuncio, separado por cuenta: {ad_id: spend_nativo}.
+    Una llamada de insights por cuenta (sin time_increment -> total del rango 'maximum').
+    Se usa para el snapshot al cambiar presupuesto y para calcular el gasto real desde
+    el cambio."""
+    def leer(cuenta, _cta):
+        return {str(row["ad_id"]): _to_float(row.get("spend"))
+                for row in cuenta.get_insights(
                     params={"level": "ad", "limit": 500, "date_preset": date_preset},
                     fields=["ad_id", "spend"])
-            except Exception as e:
-                if _es_rate_limit(e):
-                    _marcar_throttle(e, cta["name"])
-                    break
-                _log(f"Gasto lifetime {cta['name']}: {e}")
-                continue
-            for row in filas:
-                ad_id = row.get("ad_id")
-                if not ad_id:
-                    continue
-                resultado[str(ad_id)] = _to_float(row.get("spend"))
-    return resultado
+                if row.get("ad_id")}
+    return _descargar_por_cuenta(leer)
 
 
-def gasto_por_pais(date_preset: str = "today", time_range: Optional[dict] = None) -> list:
+def descargar_gasto_por_pais(date_preset: str = "today", time_range: Optional[dict] = None) -> dict:
     """
-    Gasto REAL por país usando el desglose (breakdown) de Facebook, a nivel de
-    cuenta. Devuelve [{"country": code, "spend": nativo, "moneda": cur}, ...]
-    agregando todas las conexiones/cuentas. Nunca lanza.
+    Gasto REAL por país usando el desglose (breakdown) de Facebook, separado por cuenta.
+    Los datos de cada cuenta son [{"country": code, "spend": nativo, "moneda": cur}, ...].
     """
-    if not SDK_DISPONIBLE:
-        return []
-    cons = _conexiones_efectivas()
-    filas = []
-    for con in cons:
-        try:
-            api = _api_desde(con["token"], con["app_id"], con["app_secret"])
-            cuentas = _descubrir_cuentas(api, con.get("env_account"))
-        except Exception:
-            continue
-        for idx, cta in enumerate(cuentas):
-            if idx:
-                _dormir(STAGGER_SEG)
-            moneda = cta.get("moneda") or "USD"
-            try:
-                params = {"level": "account", "breakdowns": ["country"], "limit": 500}
-                if time_range and time_range.get("since") and time_range.get("until"):
-                    params["time_range"] = {"since": time_range["since"], "until": time_range["until"]}
-                else:
-                    params["date_preset"] = date_preset
-                _contar_llamado()
-                rows = AdAccount(cta["act_id"], api=api).get_insights(
-                    params=params, fields=["spend"])
-            except Exception as e:
-                if _es_rate_limit(e):
-                    _marcar_throttle(e, cta["name"])
-                    break
-                _log(f"Gasto por país {cta['name']}: {e}")
-                continue
-            for r in rows:
-                pais = r.get("country")
-                if not pais:
-                    continue
-                filas.append({"country": str(pais).upper(),
-                              "spend": _to_float(r.get("spend")), "moneda": moneda})
-    return filas
+    def leer(cuenta, cta):
+        moneda = cta.get("moneda") or "USD"
+        return [{"country": str(r["country"]).upper(),
+                 "spend": _to_float(r.get("spend")), "moneda": moneda}
+                for r in cuenta.get_insights(
+                    params={"level": "account", "breakdowns": ["country"], "limit": 500,
+                            **_params_rango(date_preset, time_range)},
+                    fields=["spend"])
+                if r.get("country")]
+    return _descargar_por_cuenta(leer)
 
 
 # --------------------------------------------------------------------------- #

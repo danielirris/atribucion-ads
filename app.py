@@ -9,6 +9,8 @@ Ejecutar con:
 import base64
 import os
 import copy
+import itertools
+import re
 import threading
 import time
 import json
@@ -49,7 +51,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v165 · 2026-11-29"
+APP_VERSION = "v167 · 2026-11-29"
 
 # --------------------------------------------------------------------------- #
 #  Paleta editorial (tema "papel"). Estos colores se usan en los estilos inline
@@ -163,6 +165,20 @@ def _equilibrio_html(roas) -> str:
             f'<i class="{cls}" style="left:{min(r, 2.0) * 50:.0f}%"></i></span>')
 
 
+def _roas_cls(roas, gasto) -> str:
+    """Color del ROAS: verde gana, ámbar apenas, rojo pierde. Sin gasto, neutro."""
+    if not gasto or gasto <= 0:
+        return "neutro-t"
+    r = roas or 0.0
+    return "gana-t" if r >= 2 else "medio-t" if r >= 1 else "pierde-t"
+
+
+def _partir_nombre(nombre: str):
+    """("Tricotín | Video", " [2]"): separa el final que distingue a las copias."""
+    m = re.search(r"\s*(?:\[\d+\]|[-–—]\s*copia(?:\s*\d+)?)\s*$", nombre, re.IGNORECASE)
+    return (nombre[:m.start()], nombre[m.start():]) if m and m.start() else (nombre, "")
+
+
 def _roas_cell(roas, gasto) -> str:
     """ROAS de una fila con su línea de equilibrio. Sin gasto no hay nada que comparar."""
     if not gasto or gasto <= 0:
@@ -248,7 +264,15 @@ def _fecha_corta(iso):
 @st.cache_resource
 def _swr_almacen():
     """Almacén compartido (sobrevive a los reruns) de los datos de Facebook."""
-    return {"datos": {}, "en_curso": {}, "lock": threading.Lock()}
+    # "turno": contador que ordena descargas y pedidos de refresco. Es un número y no la hora
+    # para que un ajuste del reloj del servidor no los confunda.
+    return {"datos": {}, "en_curso": {}, "forzar": {}, "turno": itertools.count(1),
+            "lock": threading.Lock()}
+
+
+# Si una descarga falla se reintenta antes de que venza el dato, pero no en cada clic. Si
+# Facebook frenó por límite de uso se espera el plazo normal, para no empeorarlo.
+REINTENTO_FALLO_SEG = 120
 
 
 class _CacheFB:
@@ -260,28 +284,90 @@ class _CacheFB:
     quedaba gris (parecía que los botones no funcionaban). Ahora, si el dato está
     vencido se devuelve el último al instante y se refresca en un hilo aparte; solo
     la primera carga (o tras "Actualizar cifras"/"Recargar") espera a Facebook.
+
+    Los datos se guardan POR CUENTA. Si una cuenta falla, conserva sus últimos datos
+    buenos (antes quedaban vacíos: el gasto desaparecía y la ganancia salía inflada) y
+    `estado()` dice cuál falló, de qué hora son sus datos y por qué. Nunca se usan datos
+    de OTRO DÍA para un rango que se mueve con la fecha ("Hoy", "Ayer"…).
+
+    `fn` devuelve lo mismo que fb._descargar_por_cuenta. `otro_dia`: los datos llevan su
+    propia fecha o son acumulados, así que sirven aunque cambie el día.
     """
 
-    def __init__(self, nombre, fn, ttl):
+    def __init__(self, nombre, fn, ttl, vacio=dict, otro_dia=False):
         self.nombre, self.fn, self.ttl = nombre, fn, ttl
+        self.vacio, self.otro_dia = vacio, otro_dia
+
+    def _vale(self, args, dia):
+        """¿Unos datos descargados el día `dia` sirven hoy para este rango?"""
+        fechas_fijas = any(re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(a)) for a in args)
+        return (dia == db.ahora().date() or self.otro_dia or "maximum" in args or fechas_fijas)
+
+    def _lista(self, args):
+        """La entrada guardada si se puede mostrar ya, o None. Llamar con el lock tomado."""
+        alm = _swr_almacen()
+        e = alm["datos"].get((self.nombre,) + tuple(args))
+        if e is None or not self._vale(args, e["cuando"].date()):
+            return None
+        pedido = max(alm["forzar"].get(self.nombre, 0), e["forzar"])
+        return e if e["turno"] > pedido else None
+
+    def falta(self, args):
+        """True si al pedir estos datos habría que esperar a Facebook."""
+        with _swr_almacen()["lock"]:
+            return self._lista(args) is None
 
     def _traer(self, args):
-        t = time.time()
-        val = self.fn(*args)
-        print(f"[perf] Facebook {self.nombre}{args}: {time.time() - t:.1f}s", flush=True)
-        return val
-
-    def _refrescar(self, clave, args):
-        alm = _swr_almacen()
+        """Descarga y guarda. Nunca lanza: si algo falla, quedan los últimos datos buenos."""
+        t, turno, cuando = time.time(), next(_swr_almacen()["turno"]), db.ahora()
         try:
-            val = self._traer(args)
-            with alm["lock"]:
-                alm["datos"][clave] = {"ts": time.time(), "val": val, "refrescando": False}
+            d = self.fn(*args)
         except Exception as e:
-            print(f"[perf] Facebook {self.nombre}{args}: falló el refresco ({e})", flush=True)
-            with alm["lock"]:
-                if clave in alm["datos"]:
-                    alm["datos"][clave]["refrescando"] = False
+            d = {"partes": {}, "fallos": [{"con": None, "act": None, "todo": True,
+                                           "nombre": "tus cuentas", "motivo": fb.motivo_seguro(e)}]}
+        nota = "" if not d["fallos"] else " · FALLÓ: " + "; ".join(
+            f"{f['nombre']}: {f['motivo']}" for f in d["fallos"][:5])
+        if len(d["fallos"]) > 5:
+            nota += f" y {len(d['fallos']) - 5} más"
+        print(f"[perf] Facebook {self.nombre}{args}: {time.time() - t:.1f}s{nota}", flush=True)
+        return self._guardar(args, d, turno, cuando)
+
+    def _guardar(self, args, d, turno, cuando):
+        alm = _swr_almacen()
+        clave = (self.nombre,) + tuple(args)
+        with alm["lock"]:
+            previa = alm["datos"].get(clave)
+            if previa and previa["turno"] > turno:    # otra descarga más nueva ya terminó
+                previa["refrescando"] = False
+                return previa["val"]
+            viejas = previa["partes"] if previa else {}
+            nuevas = {k: {**p, "cuando": cuando} for k, p in d["partes"].items()}
+            # La misma cuenta puede llegar por dos conexiones: si una sí respondió, basta.
+            con_dato = {act for _con, act in nuevas}
+            rescatadas, atrasadas, sin_datos = {}, [], []
+            for f in d["fallos"]:
+                if f["act"] in con_dato:
+                    continue
+                suyas = {k: p for k, p in viejas.items()
+                         if f.get("todo") or (k[0] == f["con"] and f["act"] in (None, k[1]))}
+                utiles = {k: p for k, p in suyas.items()
+                          if k[1] not in con_dato and self._vale(args, p["cuando"].date())}
+                for k, p in utiles.items():
+                    if k not in rescatadas:
+                        rescatadas[k] = p
+                        atrasadas.append({"nombre": p["nombre"], "cuando": p["cuando"],
+                                          "motivo": f["motivo"]})
+                if not utiles and not (suyas and all(k[1] in con_dato for k in suyas)):
+                    sin_datos.append(f)
+            partes = {**rescatadas, **nuevas}           # lo nuevo siempre manda
+            hay_fallo = bool(atrasadas or sin_datos)
+            frenado = any("límite" in x["motivo"] for x in atrasadas + sin_datos)
+            alm["datos"][clave] = {
+                "ts": time.time(), "turno": turno, "cuando": cuando, "forzar": 0,
+                "ttl": min(self.ttl, REINTENTO_FALLO_SEG) if hay_fallo and not frenado else self.ttl,
+                "partes": partes, "val": fb.unir_partes(partes, self.vacio),
+                "atrasadas": atrasadas, "sin_datos": sin_datos, "refrescando": False}
+            return alm["datos"][clave]["val"]
 
     def _cargar(self, args):
         """Descarga y guarda. Si otra descarga de la MISMA clave ya está en curso (p. ej. el
@@ -289,7 +375,7 @@ class _CacheFB:
         alm = _swr_almacen()
         clave = (self.nombre,) + tuple(args)
         with alm["lock"]:
-            e = alm["datos"].get(clave)
+            e = self._lista(args)
             if e is not None:
                 return e["val"]
             ev = alm["en_curso"].get(clave)
@@ -299,15 +385,12 @@ class _CacheFB:
         if not dueno:
             ev.wait(timeout=180)
             with alm["lock"]:
-                e = alm["datos"].get(clave)
+                e = self._lista(args)
             if e is not None:
                 return e["val"]
-            return self._cargar(args)          # la otra descarga falló: intentar de nuevo
+            return self._cargar(args)          # cambió el día o pidieron refrescar: otra vez
         try:
-            val = self._traer(args)
-            with alm["lock"]:
-                alm["datos"][clave] = {"ts": time.time(), "val": val, "refrescando": False}
-            return val
+            return self._traer(args)
         finally:
             with alm["lock"]:
                 alm["en_curso"].pop(clave, None)
@@ -315,43 +398,113 @@ class _CacheFB:
 
     def __call__(self, *args):
         alm = _swr_almacen()
-        clave = (self.nombre,) + tuple(args)
         with alm["lock"]:
-            e = alm["datos"].get(clave)
-            lanzar = bool(e) and time.time() - e["ts"] >= self.ttl and not e["refrescando"]
+            e = self._lista(args)
+            lanzar = bool(e) and time.time() - e["ts"] >= e["ttl"] and not e["refrescando"]
             if lanzar:
                 e["refrescando"] = True
         if e is not None:
             if lanzar:
-                threading.Thread(target=self._refrescar, args=(clave, args), daemon=True).start()
+                threading.Thread(target=self._traer, args=(args,), daemon=True).start()
             return copy.deepcopy(e["val"])
         return copy.deepcopy(self._cargar(args))
 
-    def clear(self):
+    def estado(self, *args):
+        """Qué cuentas muestran datos anteriores y cuáles no tienen datos. No descarga."""
+        with _swr_almacen()["lock"]:
+            e = _swr_almacen()["datos"].get((self.nombre,) + tuple(args))
+            return ((list(e["atrasadas"]), list(e["sin_datos"])) if e else ([], []))
+
+    def quienes_faltan(self, *args):
+        """Función que dice si a un ANUNCIO le falta el dato porque su cuenta falló y no hay
+        nada guardado. Sirve para no confundir "Facebook no respondió" con "gastó 0"."""
+        with _swr_almacen()["lock"]:
+            e = _swr_almacen()["datos"].get((self.nombre,) + tuple(args))
+            sin, con_dato = (e["sin_datos"], {act for _c, act in e["partes"]}) if e else ([], set())
+
+        def falta(a):
+            act = str(a.get("cuenta_id") or "")
+            return act not in con_dato and any(
+                x.get("todo") or x["act"] == act
+                or (x["act"] is None and str(x["con"]) == str(a.get("conexion_id") or 0))
+                for x in sin)
+        return falta if sin else (lambda a: False)
+
+    def clear(self, solo_fallidas=False):
+        """Obliga a descargar de nuevo la próxima vez. NO borra los datos: si esa descarga
+        falla, son los que se siguen mostrando."""
         alm = _swr_almacen()
         with alm["lock"]:
-            for k in [k for k in alm["datos"] if k[0] == self.nombre]:
-                del alm["datos"][k]
+            if not solo_fallidas:
+                alm["forzar"][self.nombre] = next(alm["turno"])
+                return
+            for k, e in alm["datos"].items():
+                if k[0] == self.nombre and (e["atrasadas"] or e["sin_datos"]):
+                    e["forzar"] = next(alm["turno"])
+
+
+def _nombres(items, maximo=4) -> str:
+    """Nombres de cuentas sin repetir, listos para Markdown: "A, B y 2 más"."""
+    vistos = list(dict.fromkeys(re.sub(r"([\\\\`*_\[\]$~<>])", r"\\\1", str(x["nombre"])) for x in items))
+    extra = len(vistos) - maximo
+    return ", ".join(vistos[:maximo]) + (f" y {extra} más" if extra > 0 else "")
+
+
+def _aviso_fb(llamadas, si_falta, reintento="Pulsa **Actualizar cifras** para reintentar.") -> str:
+    """Aviso (Markdown) si Facebook no entregó algo de `llamadas` [(caché, args)]: qué cuentas
+    usan datos anteriores y de qué hora, a cuáles no se les conoce el gasto, por qué, y qué
+    hacer. `si_falta`: qué pasa en pantalla con las que no tienen datos. "" si todo está bien."""
+    atrasadas, sin_datos = [], []
+    for c, a in llamadas:
+        atr, sin = c.estado(*a)
+        atrasadas += atr
+        sin_datos += sin
+    if not (atrasadas or sin_datos):
+        return ""
+    ahora, txt = db.ahora(), []
+    if sin_datos:
+        txt.append(f"**No se conoce el gasto de {_nombres(sin_datos)}.** Facebook no respondió y no "
+                   f"hay datos guardados que sirvan para estas fechas. {si_falta}")
+    if atrasadas:
+        mas_vieja = min(x["cuando"] for x in atrasadas)
+        hora = mas_vieja.strftime("%H:%M" if mas_vieja.date() == ahora.date() else "%d/%m %H:%M")
+        desde = "desde las" if len({x["cuando"] for x in atrasadas}) > 1 else "de las"
+        txt.append(f"**Los datos de {_nombres(atrasadas)} son {desde} {hora}** "
+                   f"({_fmt_hace(mas_vieja, ahora)}). Facebook no entregó unos más nuevos.")
+    motivos = list(dict.fromkeys(x["motivo"] for x in atrasadas + sin_datos))
+    txt.append(f"Motivo: {'; '.join(motivos[:3])}.")
+    todo = " ".join(motivos)
+    if "token" in todo or "permiso" in todo or "no devolvió sus cuentas" in todo:
+        txt.append("Revisa esa conexión en **Configuración → Conectar Business**.")
+    elif "límite" in todo:
+        txt.append("Espera unos minutos. " + reintento)
+    else:
+        txt.append(reintento)
+    txt.append("Compara con Meta antes de pausar o cambiar presupuestos.")
+    return " ".join(txt)
 
 
 def _insights_fb(date_preset: str, nivel: str = "ad", since: str = "", until: str = ""):
     """Insights de Facebook (gasto/CPM/conversaciones) por rango y nivel. Registra la
-    hora del último llamado real para mostrar qué tan fresco está el gasto."""
+    hora de la última descarga COMPLETA (sin cuentas caídas)."""
     tr = {"since": since, "until": until} if (since and until) else None
-    res = fb.obtener_insights(date_preset, nivel, time_range=tr)
-    try:
-        db.set_config("ultima_insights_ts", db.a_texto(db.ahora()))
-    except Exception:
-        pass
-    return res
+    d = fb.descargar_insights(date_preset, nivel, time_range=tr)
+    if not d["fallos"]:
+        try:
+            db.set_config("ultima_insights_ts", db.a_texto(db.ahora()))
+        except Exception:
+            pass
+    return d
 
 
 # Gasto diario por anuncio (mini gráfico de cada fila) y gasto acumulado (lifetime,
 # para "gasto desde el último cambio"). Misma frescura que los insights.
 _insights_cache = _CacheFB("insights", _insights_fb, INSIGHTS_TTL)
-_gasto_diario_cache = _CacheFB("gasto_diario", lambda date_preset="last_7d": fb.gasto_diario_todos(date_preset),
-                               INSIGHTS_TTL)
-_gasto_lifetime_cache = _CacheFB("gasto_lifetime", lambda: fb.gasto_lifetime_todos(), INSIGHTS_TTL)
+_gasto_diario_cache = _CacheFB("gasto_diario",
+                               lambda date_preset="last_7d": fb.descargar_gasto_diario(date_preset),
+                               INSIGHTS_TTL, otro_dia=True)
+_gasto_lifetime_cache = _CacheFB("gasto_lifetime", lambda: fb.descargar_gasto_lifetime(),
+                                 INSIGHTS_TTL, otro_dia=True)
 
 
 def _cambiar_periodo_snapshot(ad_ids, nativo):
@@ -359,12 +512,15 @@ def _cambiar_periodo_snapshot(ad_ids, nativo):
     acumulado (lifetime) en ese instante. Así el 'gasto desde el cambio' luego es
     exacto: gasto_lifetime_actual - snapshot. Una sola llamada a FB para el snapshot."""
     try:
-        life = fb.gasto_lifetime_todos()   # snapshot fresco del gasto acumulado
+        d = fb.descargar_gasto_lifetime()   # snapshot fresco del gasto acumulado
+        life, completo = fb.unir_partes(d["partes"], dict), not d["fallos"]
     except Exception:
-        life = {}
+        life, completo = {}, False
     for aid in ad_ids:
         pid = db.cambiar_periodo(aid, nativo)
-        if life:
+        # "No aparece" solo significa 0 si respondieron TODAS las cuentas. Si alguna falló,
+        # no se guarda nada: un 0 falso contaría todo su gasto histórico como "desde el cambio".
+        if str(aid) in life or (life and completo):
             db.set_periodo_snapshot(pid, float(life.get(str(aid), 0.0) or 0.0))
 
 
@@ -416,6 +572,7 @@ def _recargar_facebook():
             _insights_cache.clear()
             _gasto_diario_cache.clear()
             _gasto_lifetime_cache.clear()
+            _gasto_pais_cache.clear(solo_fallidas=True)
         except Exception:
             pass
     if r["num_anuncios"]:
@@ -763,7 +920,7 @@ def _agregar_insights(ad_ids, insights):
     }
 
 
-def _construir_filas(anuncios, nivel, insights, ventas_agg, ahora):
+def _construir_filas(anuncios, nivel, insights, ventas_agg, ahora, falta_gasto=lambda a: False):
     # Tipo de cambio a USD (todo se muestra en dólares).
     _rate_cache = {}
 
@@ -803,6 +960,9 @@ def _construir_filas(anuncios, nivel, insights, ventas_agg, ahora):
     # Gasto acumulado (lifetime) por anuncio, para el gasto REAL desde el cambio
     # con el método snapshot (gasto_actual - snapshot guardado al cambiar).
     _gastolife = _gasto_lifetime_cache() if hay_conexion else {}
+    # Anuncios cuya cuenta falló en esas descargas: ahí "no aparece" no significa 0.
+    _falta7, _falta_life = (_gasto_diario_cache.quienes_faltan("last_7d"),
+                            _gasto_lifetime_cache.quienes_faltan())
 
     grupos = {}
     for a in anuncios:
@@ -894,6 +1054,9 @@ def _construir_filas(anuncios, nivel, insights, ventas_agg, ahora):
             gasto_nat = sum((calculos.metricas_periodo_actual(x["ad_id"], ahora) or {}).get(
                 "gasto_estimado", 0.0) for x in ads)
         gasto = gasto_nat * rate_c
+        # La cuenta falló y no hay nada guardado: el gasto NO es 0, no se conoce (se ve "—").
+        sin_gasto = hay_conexion and any(
+            str(x["ad_id"]) not in insights and falta_gasto(x) for x in ads)
 
         cpm = (ins.get("cpm") * rate_c) if ins.get("cpm") is not None else None
         costo_conv_nat = ins.get("costo_conversacion")
@@ -923,12 +1086,13 @@ def _construir_filas(anuncios, nivel, insights, ventas_agg, ahora):
             #  3) Estimado por presupuesto (solo sin conexión a Facebook).
             _snaps = db.snapshots_periodo_abierto(ad_ids_grupo)
             _todos_snap = bool(_gastolife) and all(
-                _snaps.get(aid) is not None for aid in ad_ids_grupo)
+                _snaps.get(aid) is not None for aid in ad_ids_grupo) and not any(
+                map(_falta_life, ads))
             if _todos_snap:
                 gmod_nat = sum(max(0.0, (_gastolife.get(str(aid), 0.0) or 0.0) - _snaps[aid])
                                for aid in ad_ids_grupo)
                 gmod_es_real = True
-            elif _gastodia7:
+            elif _gastodia7 and not any(map(_falta7, ads)):
                 _desde_dia = inicio_mod.strftime("%Y-%m-%d") if inicio_mod else "9999"
                 gmod_nat = sum(
                     sp for aid in ad_ids_grupo
@@ -964,7 +1128,7 @@ def _construir_filas(anuncios, nivel, insights, ventas_agg, ahora):
         serie7 = []
         # Solo dibujamos la línea de gasto si hay datos de Facebook (si no, quedaría
         # una línea plana en 0 que confunde).
-        gasto7 = [] if not _gastodia7 else None
+        gasto7 = [] if not _gastodia7 or any(map(_falta7, ads)) else None
         _g_tmp = []
         for _d in _dias7:
             _pm_d = {}
@@ -990,6 +1154,7 @@ def _construir_filas(anuncios, nivel, insights, ventas_agg, ahora):
             "num": num, "ingresos": ingresos, "ingresos_nat": ingresos_nat,
             "ingresos_cop": ingresos_cop,
             "ganancia": ingresos - (gasto or 0.0), "roas": roas,
+            "sin_gasto": sin_gasto, "estimado": spend is None and not hay_conexion,
             "creado": rep.get("fecha_creacion"), "ult_mod": inicio_mod,
             "num_cambios": _ncambios, "ult_mod_ts": _ultmod_ts,
             "roas_mod": roas_mod, "ingresos_mod": imod_usd,
@@ -1003,6 +1168,7 @@ def _construir_filas(anuncios, nivel, insights, ventas_agg, ahora):
             # datos para acciones (modificar presupuesto / duplicar / prender-apagar)
             "ad_rep": rep["ad_id"], "ad_ids": [x["ad_id"] for x in ads],
             "adset_rep": rep.get("adset_id"),
+            "conjuntos": len({x.get("adset_id") for x in ads}),
             "conexion_id": rep.get("conexion_id"),
             "budget_obj_id": rep.get("budget_obj_id") or rep.get("adset_id"),
             "budget_nivel": rep.get("budget_nivel") or "adset",
@@ -1137,9 +1303,9 @@ def _rango_actual(ahora):
 
 _gasto_pais_cache = _CacheFB(
     "gasto_pais",
-    lambda date_preset, since="", until="": fb.gasto_por_pais(
+    lambda date_preset, since="", until="": fb.descargar_gasto_por_pais(
         date_preset, {"since": since, "until": until} if (since and until) else None),
-    900)
+    900, vacio=list)
 
 
 def _llamadas_dashboard(date_preset, since, until):
@@ -1155,9 +1321,7 @@ def _precalentar_fb(llamadas, esperar=True):
     (país 4,9 s + insights 6,4 s + 7 días 4,6 s + acumulado 8,2 s ≈ 24 s); en paralelo
     tarda lo que la más lenta."""
     from concurrent.futures import ThreadPoolExecutor
-    alm = _swr_almacen()
-    with alm["lock"]:
-        faltan = [(c, a) for c, a in llamadas if (c.nombre,) + tuple(a) not in alm["datos"]]
+    faltan = [(c, a) for c, a in llamadas if c.falta(a)]
     if len(faltan) < 2:
         return                                   # 0 o 1: no vale la pena paralelizar
     ex = ThreadPoolExecutor(max_workers=len(faltan))
@@ -1199,6 +1363,8 @@ def seccion_por_pais():
     for r in _gasto_pais_cache(date_preset, since, until):
         nombre = fb.pais_nombre(r["country"])
         gasto[nombre] = gasto.get(nombre, 0.0) + r["spend"] * fx.tasa_a_usd(r["moneda"])
+    aviso = _aviso_fb([(_gasto_pais_cache, (date_preset, since, until))],
+                      "Falta en esta tabla.") if _hay_conexion_fb() else ""
 
     # Facturación por país (solo ventas que traen país) -> USD
     mv = db.get_config("moneda_ventas", "auto")
@@ -1223,6 +1389,8 @@ def seccion_por_pais():
         ventas_n[nombre] = ventas_n.get(nombre, 0) + d["num"]
 
     st.subheader("Rendimiento por país")
+    if aviso:
+        st.caption(aviso)
     paises = sorted(set(gasto) | set(ingresos))
     if not paises:
         st.caption("El **gasto por país** aparece al conectar Facebook y pulsar Recargar. "
@@ -1383,7 +1551,8 @@ def seccion_vista_general():
     fuente = db.get_config("fuente_ventas", "todas")
     ventas_agg = db.ventas_agg_por_ad(cutoff, hasta_dt,
                                       fuente if fuente != "meta" else "todas")
-    filas = _construir_filas(anuncios, nivel, insights, ventas_agg, ahora)
+    filas = _construir_filas(anuncios, nivel, insights, ventas_agg, ahora,
+                             _insights_cache.quienes_faltan(date_preset, "ad", since, until))
 
     # Ventas realmente SIN ad_id (POST ID vacío), SIEMPRE dentro del rango de fechas
     # (ventas_agg ya viene filtrado por cutoff/hasta). Se suman al total. Las ventas
@@ -1424,13 +1593,23 @@ def seccion_vista_general():
         if sa_num:
             sin_adid = {"num": sa_num, "ingreso_usd": sa_ing_usd}
 
+    # Si Facebook falló, se dice ANTES de las cifras: de eso dependen las decisiones.
+    aviso = _aviso_fb([(_insights_cache, (date_preset, "ad", since, until))],
+                      "Sus filas muestran «—», y la ganancia y el ROAS totales **no están completos**.") if _hay_conexion_fb() else ""
+    if aviso:
+        st.warning(aviso)
     _render_totales(filas, sin_adid)
 
     # Solo mostramos aviso si Facebook frenó (el gasto puede quedar corto). La frescura
     # rutinaria del gasto ya no se muestra (ruido); el botón ↻ Actualizar la refresca.
-    if fb._throttled_reciente():
-        st.caption("Facebook frenó hace poco: puede que el gasto de algunas cuentas "
-                   "esté **incompleto**. Al liberarse se corrige solo.")
+    if not aviso and _hay_conexion_fb():
+        otro = _aviso_fb([(_gasto_diario_cache, ("last_7d",)), (_gasto_lifetime_cache, ())],
+                         "Puede faltar en el gráfico de 7 días y en «desde el último cambio».")
+        if otro:
+            st.caption(otro)
+        elif fb._throttled_reciente():
+            st.caption("Facebook frenó hace poco: la lista de anuncios y sus presupuestos pueden "
+                       "tardar en ponerse al día.")
 
     _cuadre_ventas(todos, ventas_agg, filas, rango_lbl, cutoff, hasta_dt)
 
@@ -1439,9 +1618,11 @@ def seccion_vista_general():
     st.session_state["_ia_filas"] = filas
     st.session_state["_ia_contexto"] = (
         f"Vista por: {nivel_lbl} · estado: {filtro} · rango: {rango_lbl} · "
-        f"{len(filas)} elementos · montos en USD")
+        f"{len(filas)} elementos · montos en USD"
+        + (f" · AVISO, no saques conclusiones del gasto, la ganancia ni el ROAS de esas cuentas: {aviso}"
+           if aviso else ""))
 
-    if not insights:
+    if not insights and not aviso:
         st.info("El **gasto**, CPM y conversaciones vienen de Facebook. Aún no se ven porque no "
                 "hay conexión activa: agrega un token en **Configuración → Conectar Business** y pulsa "
                 "**Recargar Facebook**. Mientras tanto el gasto es estimado.")
@@ -1450,7 +1631,7 @@ def seccion_vista_general():
     st.markdown(_TABLA_CSS, unsafe_allow_html=True)
     _barra_acciones_conjunto(filas)
     # Contenedor con key -> clase .st-key-tabla_ads. En computador, si no cabe, se desliza
-    # de lado; en celular cada fila es el nombre y 4 datos (ver _TABLA_CSS).
+    # de lado; en celular cada fila es una línea: nombre, Gasto y ROAS (ver _TABLA_CSS).
     filas_pag, pag, paginas, total, tam = _paginar(filas, nivel)
     nota = "Montos en US$"
     if paginas > 1:
@@ -1458,11 +1639,10 @@ def seccion_vista_general():
         nota += f" · Mostrando {ini + 1}–{ini + len(filas_pag)} de {total}"
     with st.container(key="tabla_nota"):
         st.caption(nota)
-    # Solo celular: las filas muestran 4 datos y las acciones (casilla, interruptor, Info,
-    # Presupuesto, Duplicar) quedan guardadas, para no encender algo sin querer al deslizar.
-    # El CSS lee este interruptor (ver _TABLA_CSS); en computador no aparece.
+    # Solo celular: muestra la casilla de cada fila para cambiar varias a la vez. Lo demás
+    # (cifras, gráfica, presupuesto, duplicar, encender) sale al tocar la fila.
     with st.container(key="solo_movil"):
-        st.toggle("Mostrar acciones", key="movil_acciones")
+        st.toggle("Seleccionar", key="movil_seleccionar")
     with st.container(key="tabla_ads"):
         _render_lista_nativa(filas_pag, nivel)
     _controles_pagina(pag, paginas, total)
@@ -1642,19 +1822,34 @@ def _render_totales(filas, sin_adid=None):
              "gana-t" if roas >= 2 else "medio-t" if roas >= 1 else "pierde-t")
     # % de conversaciones que terminan en compra (ventas ÷ conversaciones).
     conv_pct = (num / conv * 100.0) if conv > 0 else 0.0
+    v_gan, v_gas, v_roas = _us(ganancia, signo=True), _us(gasto), _x(roas)
+    v_cv, v_cc = _us(costo_venta), _us(costo_conv)
+    m_gan, m_gas, m_roas = nat["Ganancia"], nat["Gasto total"], "Equilibrio en 1,00x"
+    m_cv, m_cc, m_ven = nat["Costo/venta"], nat["Costo/conv"], f"{_pct(conv_pct, 1)} de las conversaciones"
+    # Si Facebook no entregó el gasto de algunas filas, lo que sale de restar o dividir por él
+    # NO es el valor real: es un tope. Se dice con palabras y sin verde. Si faltan todas, "—".
+    faltan = sum(1 for f in filas if f.get("sin_gasto"))
+    if faltan:
+        cls_g = cls_r = ""
+        v_cc, m_cc, m_ven = "—", "Sin dato", ""        # tampoco se conocen las conversaciones
+        if faltan == len(filas):
+            v_gan = v_gas = v_roas = v_cv = "—"
+            m_gan = m_gas = m_roas = m_cv = "Sin dato"
+        else:
+            de = f"falta el gasto de {faltan} fila{'s' if faltan != 1 else ''}"
+            m_gan = m_roas = f"Como máximo: {de}"
+            m_gas = m_cv = f"Como mínimo: {de}"
     arriba = (
-        _celda("Ganancia", _us(ganancia, signo=True), nat["Ganancia"], cls_g, clave=True,
-               ayuda="Ingresos menos gasto")
+        _celda("Ganancia", v_gan, m_gan, cls_g, clave=True, ayuda="Ingresos menos gasto")
         + _celda("Ingresos", _us(ingresos), nat["Ingresos"])
-        + _celda("Gasto", _us(gasto), nat["Gasto total"]))
+        + _celda("Gasto", v_gas, m_gas))
     abajo = (
-        _celda("Ventas", f"{num:,}".replace(",", "."),
-               f"{_pct(conv_pct, 1)} de las conversaciones",
+        _celda("Ventas", f"{num:,}".replace(",", "."), m_ven,
                ayuda="Conversaciones que terminan en compra: ventas ÷ conversaciones")
-        + _celda("ROAS", _x(roas), "Equilibrio en 1,00x", cls_r,
+        + _celda("ROAS", v_roas, m_roas, cls_r,
                  ayuda="En 1,00x los ingresos igualan al gasto")
-        + _celda("Costo por venta", _us(costo_venta), nat["Costo/venta"])
-        + _celda("Costo por conversación", _us(costo_conv), nat["Costo/conv"]))
+        + _celda("Costo por venta", v_cv, m_cv)
+        + _celda("Costo por conversación", v_cc, m_cc))
     st.markdown(f'<div class="caja"><div class="caja-f uno">{arriba}</div>'
                 f'<div class="caja-f dos">{abajo}</div></div>', unsafe_allow_html=True)
 
@@ -1806,6 +2001,8 @@ def _barra_acciones_conjunto(filas):
         if c2.button(btn_lbl, type="primary", key="bulk_pres_btn",
                      use_container_width=True):
             hay = bool(fb._conexiones_efectivas()) if fb.SDK_DISPONIBLE else False
+            saltadas = [f for f in sel if _presupuesto_repartido(f)]
+            sel = [f for f in sel if not _presupuesto_repartido(f)]
             for f in sel:
                 rate = f.get("rate_c") or 1.0
                 # % -> se aplica al presupuesto propio de cada anuncio; fijo -> mismo monto.
@@ -1821,9 +2018,12 @@ def _barra_acciones_conjunto(filas):
                         f.get("conexion_id"), etiqueta=str(f.get("nombre", ""))[:40],
                         moneda=f.get("moneda"))
             resumen = btn_lbl if factor is not None else f"→ {_usd(nuevo)}"
-            st.session_state["_estado_msg"] = ("ok",
-                f"Presupuesto de {len(sel)} anuncio(s): {resumen}. "
-                "Aplicándose en Facebook.")
+            omitidas = (f" No se cambiaron {len(saltadas)} campaña(s): {_MSG_REPARTIDO}"
+                        if saltadas else "")
+            st.session_state["_estado_msg"] = (
+                ("ok", f"Presupuesto de {len(sel)} anuncio(s): {resumen}. "
+                       f"Aplicándose en Facebook.{omitidas}") if sel
+                else ("err", omitidas.strip()))
             _limpiar_seleccion(filas)
             st.rerun()
         if c3.button("Pausar", icon=":material/pause:", key="bulk_pause", use_container_width=True):
@@ -1864,6 +2064,8 @@ def _render_lista_nativa(filas, nivel):
     _msg = st.session_state.pop("_estado_msg", None)
     if _msg:
         (st.success if _msg[0] == "ok" else st.error)(_msg[1])
+        if st.session_state.pop("_msg_flotante", False):
+            st.toast(_msg[1])
     primera = {"ad": "Anuncio", "adset": "Conjunto", "campaign": "Campaña"}[nivel]
     # Encabezado y datos usan la MISMA rejilla de columnas nativas -> alineación exacta.
     labels = [primera, "Cuenta", "Presupuesto", "Gasto", "Conv.", "Costo/conv.", "CPM",
@@ -1921,6 +2123,9 @@ def _render_lista_nativa(filas, nivel):
         conv = int(f["conv"]) if f["conv"] is not None else "—"
         costoc = _money_html(f["costo_conv"] if f.get("costo_conv") is not None else None)
         costov = _money_html(f["costo_venta"] if f.get("costo_venta") else None)
+        # Su cuenta falló y no hay datos guardados: "—", nunca un 0 que parezca real.
+        sin_gasto = f.get("sin_gasto")
+        raya = '<div class="big">—</div>'
         # El punto junto al nombre dice el estado: verde activo, gris apagado, ámbar mixto.
         a_n, t_n = f["activos"], f["total"]
         if t_n and a_n == t_n:
@@ -1950,7 +2155,8 @@ def _render_lista_nativa(filas, nivel):
             f'aria-label="{est_txt}"></span><div>'
             f'<div class="nm"><span class="n{vig}">{esc(str(f["nombre"])[:120])}</span></div>'
             f'<div class="sub">{esc(str(f["sub"]))}{act_txt}</div>{aviso}</div></div>')
-        gastado_cell = _money_html(f["gasto"], sub=("estimado" if f["spend"] is None else None))
+        gastado_cell = (_money_html(None, sub="sin dato") if sin_gasto
+                        else _money_html(f["gasto"], sub=("estimado" if f["estimado"] else None)))
         # Mini gráfica de 7 días: ingresos (barras) y gasto (línea).
         serie7 = f.get("serie7") or []
         gasto7 = f.get("gasto7") or []
@@ -1989,18 +2195,22 @@ def _render_lista_nativa(filas, nivel):
             ultmod_cell,
             spark_cell,
         ]
-        # Fila de celular: nombre y 4 datos. En computador está oculta.
-        ganancia_cell = f'<div class="big {gcls}">{"+" if round(g, 2) > 0 else ""}{_num(g)}</div>'
-        roas_cell = _roas_cell(f["roas"], f["gasto"])
+        ganancia_cell = raya if sin_gasto else (
+            f'<div class="big {gcls}">{"+" if round(g, 2) > 0 else ""}{_num(g)}</div>')
+        roas_cell = raya if sin_gasto else _roas_cell(f["roas"], f["gasto"])
         cells[10], cells[11] = ganancia_cell, roas_cell
+        # Fila de celular: nombre, Gasto y ROAS en una línea (en computador está oculta). Si el
+        # nombre no cabe se corta, pero nunca su final "[2]" o "- Copia 2": distingue las copias.
+        base, fin = _partir_nombre(str(f["nombre"])[:120])
         movil_html = (
-            f'<div class="fm"><div class="fm-n ad-mov"><span class="pt {est_cls}" title="{est_txt}" '
-            f'role="img" aria-label="{est_txt}"></span>'
-            f'<div class="nm"><span class="n{vig}">{esc(str(f["nombre"])[:120])}</span></div></div>'
-            + "".join(f'<div class="fm-v"><span class="fm-l">{lbl}: </span>{c}</div>' for lbl, c in (
-                ("Ventas", f'<div class="big">{f["num"]}</div>'), ("Gasto", gastado_cell),
-                ("Ganancia", ganancia_cell), ("ROAS", roas_cell)))
-            + '</div>')
+            f'<div class="fm"><div class="fm-n"><span class="pt {est_cls}" title="{est_txt}" '
+            f'role="img" aria-label="{est_txt}"></span><span class="fm-t{vig}">{esc(base)}</span>'
+            f'<span class="fm-f">{esc(fin)}</span></div>'
+            f'<div class="fm-v"><span class="fm-l">Gasto: </span>'
+            f'<span class="big">{"—" if sin_gasto else _num(f["gasto"])}</span></div>'
+            f'<div class="fm-v"><span class="fm-l">ROAS: </span>'
+            f'<span class="big {"" if sin_gasto else _roas_cls(f["roas"], f["gasto"])}">'
+            f'{"—" if sin_gasto else _x(f["roas"])}</span></div></div>')
         rc = st.columns(ACC, vertical_alignment="center")
         rc[0].checkbox(" ", key=f"sel_{f['sub']}", label_visibility="collapsed",
                        help="Seleccionar para modificar en conjunto (varios a la vez)")
@@ -2018,6 +2228,8 @@ def _render_lista_nativa(filas, nivel):
         if rc[2].button("", icon=":material/info:", key=f"info_{f['sub']}",
                         help=_perf_help_text(f, ahora)):
             st.session_state["info_row"] = f
+            for k in ("accion", "pct", "pres", "dup"):   # abre limpio: nada a medio cambiar
+                st.session_state.pop(f"det_{k}_{f['sub']}", None)
             _dialog_info()
         # Presupuesto y Duplicar: botones (no popovers) que abren un diálogo —
         # los popovers no se renderizaban en columnas angostas.
@@ -2043,8 +2255,290 @@ def _dialog_info():
     st.markdown(f"#### {f['nombre']}")
     st.caption(f"{f.get('cuenta','')} · ID del anuncio: {f.get('sub','')}")
 
-    # Bloque "Rendimiento desde el último cambio" (mismo de la fila), en tiempo real.
     st.markdown(_TABLA_CSS, unsafe_allow_html=True)
+    # Solo en celular (en computador ya está en la fila): cifras, mini gráfica, presupuesto
+    # y acciones. Allí lo demás se abre con "Más información" (ver _TABLA_CSS).
+    with st.container(key="det_movil"):
+        st.markdown(_cifras_detalle_html(f) + _mini_grafica_html(f), unsafe_allow_html=True)
+        _editar_detalle(f)
+    with st.container(key="det_info"):
+        _detalle_info(f)
+    with st.container(key="det_grafica"):
+        _detalle_grafica(f)
+
+
+def _cifras_detalle_html(f) -> str:
+    """Las cifras de la fila que en celular no caben en la lista."""
+    sin, g = f.get("sin_gasto"), f["ganancia"] or 0.0
+    gcls = "gana-t" if round(g, 2) > 0 else "pierde-t" if round(g, 2) < 0 else ""
+
+    def monto(v):
+        return _num(v) if v is not None else "—"
+    datos = [
+        ("Gasto", "—" if sin else monto(f["gasto"]), ""),
+        ("ROAS", "—" if sin else _x(f["roas"]), "" if sin else _roas_cls(f["roas"], f["gasto"])),
+        ("Ganancia", "—" if sin else ("+" if round(g, 2) > 0 else "") + _num(g), "" if sin else gcls),
+        ("Ventas", str(f["num"]), ""),
+        ("Ingresos", monto(f["ingresos"]), ""),
+        ("Costo/venta", monto(f["costo_venta"] or None), ""),
+        ("Conversac.", str(int(f["conv"])) if f["conv"] is not None else "—", ""),
+        ("Costo/conv.", monto(f.get("costo_conv")), ""),
+    ]
+    celdas = "".join(f'<div><span class="sub">{n}</span><span class="big {c}">{v}</span></div>'
+                     for n, v, c in datos)
+    rango = _html.escape(str(st.session_state.get("f_rango", "Hoy")))
+    estado = f'{f["activos"]}/{f["total"]} activos' if f["total"] > 1 else (
+        "Activo" if f["activos"] else "Apagado")
+    # tabindex: la ventana enfoca lo primero que encuentra. Sin esto enfoca "−35 %" y, si la
+    # pantalla es baja, se abre deslizada hasta allí en vez de mostrar las cifras.
+    return (f'<div class="sub det-pie" tabindex="0">{rango} · US$ · {estado}</div>'
+            f'<div class="det">{celdas}</div>')
+
+
+def _corto(v) -> str:
+    """Monto para un espacio mínimo: 9,4 · 128 · 12,3k."""
+    v = float(v or 0)
+    if v >= 10000:
+        return f"{v / 1000:.1f}k".replace(".", ",")
+    return f"{v:.0f}" if v >= 100 or v == 0 else f"{v:.1f}".replace(".", ",")
+
+
+def _mini_grafica_html(f) -> str:
+    """La mini gráfica de la fila en grande: barras = ingresos, línea = gasto. Debajo van las
+    cifras de cada día (en el celular no hay mouse para verlas) y sirven de leyenda."""
+    ing, gas = f.get("serie7") or [], f.get("gasto7") or []
+    dias = [db.a_fecha(f"{d} 00:00:00") for d in f.get("dias7") or []]
+    hi = max(ing + gas + [0.01])
+    semana = ("lun", "mar", "mié", "jue", "vie", "sáb", "dom")
+    barras = "".join(f'<i style="height:{v / hi * 100:.1f}%"></i>' for v in ing)
+    linea = ""
+    if gas:
+        pts = " ".join(f"{i * 10 + 5},{100 - v / hi * 100:.1f}" for i, v in enumerate(gas))
+        linea = (f'<svg viewBox="0 0 {len(gas) * 10} 100" preserveAspectRatio="none" '
+                 f'aria-hidden="true"><polyline class="b" points="{pts}"/>'
+                 f'<polyline points="{pts}"/></svg>')
+
+    def fila(nombre, celdas, cls=""):
+        return f'<tr class="{cls}"><th scope="row">{nombre}</th>{"".join(celdas)}</tr>'
+    tabla = (
+        "<table><tbody>"
+        + fila('<span class="fm-l">Día</span>',
+               [f'<td>{"hoy" if i == len(dias) - 1 else semana[d.weekday()]}</td>'
+                for i, d in enumerate(dias)], "d")
+        + fila('<span class="k i"></span>Ingresos', [f"<td>{_corto(v)}</td>" for v in ing])
+        + fila('<span class="k g"></span>Gasto',
+               [f"<td>{_corto(v)}</td>" for v in gas] or ["<td>—</td>"] * len(ing))
+        + "</tbody></table>")
+    total = (f"ROAS {_x(sum(ing) / sum(gas))}" if sum(gas) > 0
+             else "Gasto sin dato" if not gas else "Sin gasto")
+    return (f'<div class="mini"><div class="mini-t"><span>Últimos 7 días</span><span>{total}</span>'
+            f'</div><div class="mini-g">{barras}{linea}</div>{tabla}</div>')
+
+
+# El presupuesto de una campaña puede estar repartido en varios conjuntos. La fila muestra la
+# SUMA, pero Facebook solo acepta cambios conjunto por conjunto: enviar el total a uno lo dispara.
+_MSG_REPARTIDO = ("Su presupuesto está repartido en varios conjuntos y aquí ves la suma. "
+                  "Cámbialo conjunto por conjunto en la vista «Conjunto de anuncios».")
+
+
+def _presupuesto_repartido(f) -> bool:
+    return (f.get("status_nivel") == "campaign" and f.get("budget_nivel") != "campaign"
+            and (f.get("conjuntos") or 1) > 1)
+
+
+@st.fragment
+def _editar_detalle(f):
+    """Presupuesto y acciones del celular. Es un fragmento aparte: al tocar un botón no se
+    vuelve a pedir la gráfica a Facebook."""
+    with st.container(key="det_pres"):
+        _presupuesto_movil(f)
+    with st.container(key="det_acciones"):
+        _acciones_detalle(f)
+
+
+def _presupuesto_movil(f):
+    """Subir o bajar el presupuesto: se elige el cambio, se ve el resultado y se confirma."""
+    sub, conocido = f["sub"], f["presupuesto"] is not None
+    actual = round(float(f["presupuesto"] or 0.0), 2)
+    st.markdown(f'<div class="mini-t"><span>Presupuesto diario</span><span class="big">'
+                f'{_num(actual) if conocido else "—"}</span></div>', unsafe_allow_html=True)
+    if _presupuesto_repartido(f):
+        st.caption(_MSG_REPARTIDO)
+        return
+    k_pct, k_monto = f"det_pct_{sub}", f"det_pres_{sub}"
+
+    def por_porcentaje():
+        pct = st.session_state.get(k_pct) or 0
+        st.session_state[k_monto] = round(actual * (1 + pct / 100), 2)
+
+    def a_mano():
+        st.session_state[k_pct] = None
+    if actual > 0:
+        st.segmented_control("Cambiar un porcentaje", [-35, -20, 20, 35], key=k_pct,
+                             format_func=lambda v: f"{'+' if v > 0 else '−'}{abs(v)} %",
+                             on_change=por_porcentaje, label_visibility="collapsed",
+                             width="stretch")
+    st.session_state.setdefault(k_monto, actual)
+    nuevo = round(st.number_input("Nuevo presupuesto diario (US$)", min_value=0.0, step=1.0,
+                                  key=k_monto, on_change=a_mano,
+                                  label_visibility="collapsed") or 0.0, 2)
+    de_quien = {("ad", "adset"): "Es el presupuesto del conjunto: cambia para todos sus anuncios.",
+                ("ad", "campaign"): "Es el presupuesto de la campaña: cambia para todos sus conjuntos.",
+                ("adset", "campaign"): "Es el presupuesto de la campaña: cambia para todos sus conjuntos.",
+                }.get((f.get("status_nivel"), f.get("budget_nivel")))
+    if nuevo == actual or nuevo <= 0:
+        if de_quien:
+            st.caption(de_quien)
+        return
+    subir = nuevo > actual
+    pct = f" ({'+' if subir else '−'}{abs(nuevo / actual - 1) * 100:.0f} %)" if actual else ""
+    moneda = (f.get("moneda") or "USD").upper()
+    local = (f" Facebook recibe ≈ {_num(nuevo / (f.get('rate_c') or 1))} {moneda}."
+             if moneda != "USD" else "")
+    st.markdown(f'<div class="det-cambio"><b>{_num(actual)} → {_num(nuevo)} US$ al día</b>{pct}.'
+                f'{local} {de_quien or ""}</div>', unsafe_allow_html=True)
+    if actual and nuevo > actual * 2:
+        st.warning("Es más del doble del presupuesto actual. Revisa el monto.")
+    verbo = "Subir" if subir else "Bajar"
+    with st.container(horizontal=True, gap="small", key="det_pres_ok"):
+        cambiar = st.button(f"{verbo} a {_num(nuevo)}", type="primary", key=f"det_presok_{sub}",
+                            width="stretch")
+        vigilar = st.button(f"{verbo} y vigilar", key=f"det_presvig_{sub}", width="stretch")
+    if cambiar or vigilar:
+        with st.spinner("Guardando el cambio…"):
+            _aplicar_presupuesto(f, actual, nuevo, vigilar)
+        st.session_state["_msg_flotante"] = True
+        st.rerun()      # cierra la ventana; el resultado sale en la lista
+
+
+def _estado_desde_detalle(f, activar):
+    """Enciende o apaga desde la ventana, igual que el interruptor de la fila."""
+    st.session_state[f"tg_{f['sub']}"] = activar
+    _toggle_estado_cb(f)
+    st.session_state["_msg_flotante"] = True   # se ve aunque se esté al final de la lista
+
+
+def _acciones_detalle(f):
+    """Acciones del celular: cada una se abre debajo de los botones."""
+    activo = f["activos"] > 0
+    cambiar = "Apagar" if activo else "Encender"
+    accion = st.segmented_control("Acciones", ["Duplicar", cambiar, "Más información"],
+                                  key=f"det_accion_{f['sub']}", label_visibility="collapsed",
+                                  width="stretch")
+    if accion in ("Duplicar", cambiar):
+        with st.container(key="det_panel"):
+            if accion == "Duplicar":
+                _duplicar_movil(f)
+            else:
+                _confirmar_estado(f, cambiar)
+    elif accion:
+        # La gráfica grande y los datos ya están en la ventana: esta marca los muestra.
+        st.markdown('<span class="det-mas"></span>', unsafe_allow_html=True)
+    if accion:
+        # Lo que se abre queda debajo: se suben los botones para que se vea. Va sin animación
+        # para que ningún botón de confirmar pase por debajo del dedo.
+        st.html(f"""<script>/* {accion} */ requestAnimationFrame(() => {{
+            const b = document.querySelector('.st-key-det_acciones');
+            if (b && b.offsetParent) b.scrollIntoView({{block: 'start'}});
+        }});</script>""", unsafe_allow_javascript=True)
+
+
+def _confirmar_estado(f, cambiar):
+    """Encender puede gastar dinero: siempre pide confirmar y dice cuánto."""
+    activar = cambiar == "Encender"
+    if activar:
+        tope = (f" Su presupuesto es de {_usd(f['presupuesto'])} al día."
+                if f["presupuesto"] is not None else "")
+        st.warning(f"Facebook puede empezar a gastar.{tope}")
+    else:
+        st.caption("Se pausa en Facebook y deja de gastar.")
+    if st.button(f"Sí, {cambiar.lower()}", type="primary", key=f"det_estado_{f['sub']}",
+                 use_container_width=True, on_click=_estado_desde_detalle, args=(f, activar)):
+        st.rerun()      # cierra la ventana; el resultado sale en la lista
+
+
+def _duplicar_movil(f):
+    """Duplicar desde el celular: solo pide lo que sí cambia en Facebook."""
+    sub, nivel = f["sub"], f.get("status_nivel", "ad")
+    lbl = {"adset": "conjunto", "campaign": "campaña"}.get(nivel, "anuncio")
+    if not (fb.SDK_DISPONIBLE and fb._conexiones_efectivas()):
+        st.info("Necesitas una conexión de Facebook activa para duplicar.")
+        return
+    # El anuncio copiado usa el presupuesto de su conjunto; con presupuesto de campaña, el de
+    # la campaña. Solo se pide un monto cuando cada conjunto nuevo tiene el suyo.
+    pide_monto = nivel != "ad" and f.get("budget_nivel") != "campaign"
+    with st.container(horizontal=True, gap="small", key="det_dup_campos"):
+        n = int(st.number_input("Copias", min_value=1, max_value=10, value=4, step=1,
+                                key=f"det_dupn_{sub}"))
+        presu = (st.number_input("US$ al día por conjunto", min_value=0.5, value=4.0, step=1.0,
+                                 key=f"det_dupp_{sub}") if pide_monto else None)
+    activar = st.toggle("Encender las copias de una vez", value=False, key=f"det_dupa_{sub}")
+    if nivel == "ad":
+        nota = "Las copias quedan en el mismo conjunto y comparten su presupuesto."
+    elif nivel == "adset":
+        nota = (f"En total, {_usd(n * presu)} al día." if pide_monto
+                else "Las copias comparten el presupuesto de la campaña.")
+    elif pide_monto:
+        nota = "Cada conjunto copiado tendrá ese presupuesto."
+    else:
+        nota = "Cada copia lleva el mismo presupuesto de la campaña original" + (
+            f": {_usd(f['presupuesto'])} al día." if f["presupuesto"] is not None else ".")
+    if activar:
+        st.warning(f"Facebook puede empezar a gastar. {nota}")
+    else:
+        st.caption(f"{nota} Quedan en pausa. Los anuncios conservan su publicación, con likes "
+                   "y comentarios.")
+    # La clave cambia con cada uso: un segundo toque mientras se crean las copias ya no
+    # corresponde a ningún botón y no duplica otra vez.
+    k_res = f"det_dup_{sub}"
+    vez = st.session_state.setdefault("det_dup_vez", 0)
+    copias = f"{n} copia" + ("s" if n != 1 else "")
+    sitio = st.empty()
+
+    def boton(numero):
+        que = copias if not st.session_state.get(k_res) else (
+            f"otras {copias}" if n != 1 else "otra copia")
+        return sitio.button(f"Crear y encender {que}" if activar
+                            else f"Crear {que} en pausa", type="primary",
+                            key=f"det_dupok_{sub}_{numero}", width="stretch")
+    if boton(vez):
+        st.session_state["det_dup_vez"] = vez + 1
+        st.session_state.pop(k_res, None)
+        nativo = (presu / (f.get("rate_c") or 1)) if pide_monto else float(f.get("presup_nat") or 0)
+        with st.spinner(f"Creando {copias}… No cierres esta ventana."):
+            res = fb.duplicar_objeto(
+                nivel, f.get("status_obj_id"), n, float(nativo), activar=bool(activar),
+                conexion_id=f.get("conexion_id"), cuenta_id=f.get("cuenta_id"),
+                cuenta_nombre=f.get("cuenta_nombre"), reutilizar_post=True, dry_run=False,
+                moneda=f.get("moneda"))
+        st.session_state[k_res] = _avisos_duplicado(res, nivel, lbl, "al inicio de la página")
+        boton(vez + 1)
+    for tipo, texto in st.session_state.get(k_res) or []:
+        getattr(st, tipo)(texto)
+
+
+def _avisos_duplicado(res, nivel, lbl, donde="arriba a la derecha") -> list:
+    """Resultado de duplicar como avisos: [("success" | "info" | "warning" | "error", texto)]."""
+    avisos = [("error", res["error_global"])] if res.get("error_global") else []
+    ok = res.get("exitosas", [])
+    if ok:
+        avisos.append(("success", f"{len(ok)} copia(s) de {lbl} creada(s)."))
+        if nivel == "ad":
+            nrp = res.get("post_reutilizado", 0)
+            if res.get("post_id") and nrp:
+                avisos.append(("info", f"{nrp} copia(s) usan la misma publicación "
+                                       f"({res['post_id']}) → conservan interacciones."))
+            elif not res.get("post_id"):
+                avisos.append(("warning", "No pude leer la publicación del original (creativo "
+                                          "especial); las copias quedaron con su propio post."))
+        else:
+            avisos.append(("info", f"Pulsa **Recargar Facebook** ({donde}) para ver "
+                                   "las copias con sus anuncios en la tabla."))
+    return avisos + [("error", f"{x['nombre']}: {x['error']}") for x in res.get("fallidas", [])]
+
+
+def _detalle_info(f):
+    # Bloque "Rendimiento desde el último cambio" (mismo de la fila), en tiempo real.
     st.markdown("**Rendimiento desde el último cambio**", unsafe_allow_html=True)
     st.markdown(_perf_block_html(f, db.ahora()), unsafe_allow_html=True)
 
@@ -2077,7 +2571,7 @@ def _dialog_info():
     # Métricas para verificar contra Facebook Ads (en un desplegable para no saturar)
     with st.expander("Métricas del rango (para verificar con Facebook Ads)"):
         ver = {
-            "Gasto (USD)": _usd(f["gasto"]),
+            "Gasto (USD)": "Sin dato" if f.get("sin_gasto") else _usd(f["gasto"]),
             "Gasto (moneda cuenta)": (f"{_num(f.get('spend_nat'))} {f['moneda']}"
                                       if f.get("spend_nat") is not None else "—"),
             "Impresiones": (f"{int(f['impresiones']):,}".replace(",", ".")
@@ -2095,6 +2589,8 @@ def _dialog_info():
         }
         st.table(pd.DataFrame(list(ver.items()), columns=["Métrica", "Valor"]))
 
+
+def _detalle_grafica(f):
     # Gráfica: gasto (Facebook) e ingresos (tus ventas). Rango de días configurable.
     ahora = db.ahora()
     _rangos = {"7 días": (7, "last_7d"), "14 días": (14, "last_14d"),
@@ -2103,9 +2599,11 @@ def _dialog_info():
                                 default="7 días", key=f"chart_dias_{f.get('sub')}") or "7 días"
     ndias, preset = _rangos[_sel]
     dias = [(ahora - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(ndias - 1, -1, -1)]
+    rate = f.get("rate_c") or 1.0
     serie = fb.serie_diaria(f.get("status_obj_id"), f.get("status_nivel", "ad"),
                             f.get("conexion_id"), date_preset=preset)
-    gasto_por_dia = {s["date"]: s["spend"] * rate for s in serie if s.get("date")}
+    sin_respuesta = serie is None      # Facebook falló: no es lo mismo que "gastó 0"
+    gasto_por_dia = {s["date"]: s["spend"] * rate for s in (serie or []) if s.get("date")}
     vd = db.ventas_diarias(f["ad_ids"], ahora - timedelta(days=ndias))
     # Cada venta se convierte con SU moneda (país); '?' usa la moneda de la cuenta.
     _mv_fb = f.get("moneda") or "USD"
@@ -2118,12 +2616,16 @@ def _dialog_info():
     etiquetas = [d[5:] for d in dias]  # MM-DD
 
     fig = go.Figure()
-    fig.add_trace(go.Bar(x=etiquetas, y=gastos, name="Gasto (US$)", marker_color=NEU_HEX))
+    if not sin_respuesta:
+        fig.add_trace(go.Bar(x=etiquetas, y=gastos, name="Gasto (US$)", marker_color=NEU_HEX))
     fig.add_trace(go.Scatter(x=etiquetas, y=ingresos, name="Ingresos (US$)", mode="lines",
                              line=dict(color=ACC_HEX, width=2.5)))
     st.plotly_chart(_fig_editorial(fig, 280), use_container_width=True,
                     config={"displayModeBar": False})
-    if not serie:
+    if sin_respuesta:
+        st.caption("Facebook no respondió: la gráfica muestra solo los ingresos. El gasto de "
+                   "estos días **no es 0**; cierra y vuelve a abrir esta ventana para reintentar.")
+    elif not serie:
         st.caption("El gasto por día se llena cuando hay conexión de Facebook. Los ingresos "
                    "salen de tus ventas importadas.")
 
@@ -2158,11 +2660,36 @@ def _toggle_estado_cb(f):
         st.session_state["_estado_msg"] = ("err", f"No se pudo cambiar el estado: {r['error']}")
 
 
+def _aplicar_presupuesto(f, actual, nuevo, vigilar: bool):
+    """Guarda el cambio al instante y lo envía a Facebook en SEGUNDO PLANO."""
+    rate = f.get("rate_c") or 1.0
+    nativo = (nuevo / rate) if rate else nuevo
+    _cambiar_periodo_snapshot(f["ad_ids"], nativo)  # guarda snapshot del gasto
+    _set_vigilancia(f["ad_ids"], vigilar)     # vigila o quita según el botón
+    _bitacora_presupuesto(f, actual, nuevo)   # registra en la bitácora
+    _ojo = " En vigilancia." if vigilar else ""
+    hay = bool(fb._conexiones_efectivas()) if fb.SDK_DISPONIBLE else False
+    if fb.SDK_DISPONIBLE and hay and f.get("budget_obj_id"):
+        fb.actualizar_presupuesto_async(
+            f["budget_obj_id"], f.get("budget_nivel", "adset"), nativo,
+            f.get("conexion_id"), etiqueta=str(f.get("nombre", ""))[:40],
+            moneda=f.get("moneda"))
+        st.session_state["_estado_msg"] = (
+            "ok", f"Presupuesto de '{str(f['nombre'])[:35]}' → {_usd(nuevo)}.{_ojo} "
+            "Aplicándose en Facebook en segundo plano.")
+    else:
+        st.session_state["_estado_msg"] = (
+            "ok", f"Presupuesto guardado localmente (sin conexión de Facebook).{_ojo}")
+
+
 def _pop_presupuesto(f):
     st.markdown(f"**{esc_nombre(f)}**")
     actual = float(f["presupuesto"] or 0.0)
     st.caption(f"Presupuesto actual: {_usd(actual)}"
                + (f" ({_num(f['presup_nat'])} {f['moneda']})" if (f['moneda'] or 'USD').upper() != 'USD' else ""))
+    if _presupuesto_repartido(f):
+        st.warning(_MSG_REPARTIDO)
+        return
     modo = st.radio("¿Cómo lo cambias?", ["Monto fijo (USD)", "Porcentaje %"],
                     horizontal=True, key=f"presmodo_{f['sub']}")
     if modo == "Porcentaje %":
@@ -2184,37 +2711,17 @@ def _pop_presupuesto(f):
     if _vig_now:
         st.caption("Este anuncio está en vigilancia")
 
-    def _aplicar_cambio(vigilar: bool):
-        # Rápido: aplica local al instante y empuja a Facebook en SEGUNDO PLANO.
-        rate = f.get("rate_c") or 1.0
-        nativo = (nuevo / rate) if rate else nuevo
-        _cambiar_periodo_snapshot(f["ad_ids"], nativo)  # guarda snapshot del gasto
-        _set_vigilancia(f["ad_ids"], vigilar)     # vigila o quita según el botón
-        _bitacora_presupuesto(f, actual, nuevo)   # registra en la bitácora
-        _ojo = " En vigilancia." if vigilar else ""
-        hay = bool(fb._conexiones_efectivas()) if fb.SDK_DISPONIBLE else False
-        if fb.SDK_DISPONIBLE and hay and f.get("budget_obj_id"):
-            fb.actualizar_presupuesto_async(
-                f["budget_obj_id"], f.get("budget_nivel", "adset"), nativo,
-                f.get("conexion_id"), etiqueta=str(f.get("nombre", ""))[:40],
-                moneda=f.get("moneda"))
-            st.session_state["_estado_msg"] = (
-                "ok", f"Presupuesto de '{str(f['nombre'])[:35]}' → {_usd(nuevo)}.{_ojo} "
-                "Aplicándose en Facebook en segundo plano.")
-        else:
-            st.session_state["_estado_msg"] = (
-                "ok", f"Presupuesto guardado localmente (sin conexión de Facebook).{_ojo}")
-        st.rerun()
-
     # DOS botones: cambiar sin más, o vigilar (subrayar) + cambiar.
     cbt1, cbt2 = st.columns([1, 1.25])
     if cbt1.button("Cambiar presupuesto", type="primary", key=f"presbtn_{f['sub']}",
                    use_container_width=True):
-        _aplicar_cambio(False)
+        _aplicar_presupuesto(f, actual, nuevo, False)
+        st.rerun()
     if cbt2.button("Cambiar y vigilar", icon=":material/visibility:", key=f"presbtnvig_{f['sub']}",
                    use_container_width=True,
                    help="Cambia el presupuesto Y deja el anuncio subrayado en vigilancia."):
-        _aplicar_cambio(True)
+        _aplicar_presupuesto(f, actual, nuevo, True)
+        st.rerun()
 
 
 def _pop_duplicar(f):
@@ -2251,31 +2758,17 @@ def _pop_duplicar(f):
                                      cuenta_nombre=f.get("cuenta_nombre"),
                                      reutilizar_post=bool(reutilizar), dry_run=bool(dry),
                                      moneda=f.get("moneda"))
-        ok = res.get("exitosas", [])
-        fail = res.get("fallidas", [])
-        if res.get("error_global"):
-            st.error(res["error_global"])
         if dry:
+            ok = res.get("exitosas", [])
+            if res.get("error_global"):
+                st.error(res["error_global"])
             st.info("Dry-run: esto es lo que se enviaría a Facebook (no se creó nada).")
             st.json(ok if ok else res)
-            for x in fail:
+            for x in res.get("fallidas", []):
                 st.error(f"{x['nombre']}: {x['error']}")
             return
-        if ok:
-            st.success(f"{len(ok)} copia(s) de {lbl} creada(s).")
-            if nivel == "ad" and reutilizar:
-                nrp = res.get("post_reutilizado", 0)
-                if res.get("post_id") and nrp:
-                    st.info(f"{nrp} copia(s) usan la misma publicación "
-                            f"({res['post_id']}) → conservan interacciones.")
-                elif not res.get("post_id"):
-                    st.warning("No pude leer la publicación del original (creativo especial); "
-                               "las copias quedaron con su propio post.")
-            if nivel != "ad":
-                st.info("Pulsa **Recargar Facebook** (arriba a la derecha) para ver las copias "
-                        "con sus anuncios en la tabla.")
-        for x in fail:
-            st.error(f"{x['nombre']}: {x['error']}")
+        for tipo, texto in _avisos_duplicado(res, nivel, lbl):
+            getattr(st, tipo)(texto)
 
 
 def esc_nombre(f):
@@ -2353,64 +2846,159 @@ html body .stApp .st-key-tabla_ads [data-testid="stElementContainer"]:has(.iconb
     .st-key-tabla_ads [data-testid="stHorizontalBlock"]{ flex-wrap:nowrap !important; }
     .st-key-tabla_ads > *{ min-width:1080px !important; }
 }
-/* ===== Celular: cada fila es el nombre y 4 datos (Ventas, Gasto, Ganancia, ROAS) ===== */
-[data-testid="stLayoutWrapper"]:has(> .st-key-solo_movil),  /* el contenedor también: si no, deja un hueco */
+/* ===== Celular: una línea por fila (nombre, Gasto y ROAS); al tocarla se abre el detalle ===== */
+/* En computador no se ve nada de esto. Se oculta el contenedor: si no, deja un hueco. */
+[data-testid="stLayoutWrapper"]:has(> .st-key-solo_movil),
+[data-testid="stLayoutWrapper"]:has(> .st-key-det_movil),
 .st-key-tabla_ads [data-testid="stElementContainer"]:has(.fm){ display:none; }
+.neutro-t{ color:var(--sub) !important; }
 @media (max-width:940px){
-    [data-testid="stLayoutWrapper"]:has(> .st-key-solo_movil){ display:flex; }
-    .st-key-solo_movil label{ min-height:44px; align-items:center; }
-    .st-key-tabla_ads{ overflow:visible !important; padding-bottom:0;
-        --fm-cols:minmax(0,.7fr) minmax(0,1.1fr) minmax(0,1.2fr) minmax(0,1fr); }
+    /* Nota e interruptor "Seleccionar" comparten una línea */
+    .st-key-tabla_nota{ min-height:40px; justify-content:center; padding-right:152px; }
+    .st-key-tabla_nota p{ font-size:12px !important; line-height:16px !important; }
+    .st-key-tabla_nota p::after{ content:" · Toca para ver más"; }
+    [data-testid="stLayoutWrapper"]:has(> .st-key-solo_movil){ display:flex; width:auto !important; align-self:flex-end;
+        height:40px; margin-top:-56px; }
+    .st-key-solo_movil label{ min-height:40px; align-items:center; }
+    .st-key-solo_movil *{ white-space:nowrap; }
+    .st-key-tabla_ads{ overflow:visible !important; padding-bottom:0; --fm-cols:minmax(0,1fr) 76px 60px; }
     .st-key-tabla_ads > *{ min-width:0 !important; }
-    .st-key-tabla_ads [data-testid="stColumn"]{ width:auto !important; flex:none !important; }
-    /* Se muestra la fila de celular y se esconde la rejilla de 14 columnas que va después. */
+    .st-key-tabla_ads > [data-testid="stLayoutWrapper"], .st-key-tabla_ads > div > [data-testid="stLayoutWrapper"]{ padding:0; }
+    /* La fila: se muestra la línea de celular y se esconde la rejilla de 14 columnas. */
     .st-key-tabla_ads [data-testid="stElementContainer"]:has(.fm){ display:block; width:100%; }
     .st-key-tabla_ads [data-testid="stElementContainer"]:has(.fm) ~ *{ display:none !important; }
-    .fm{ display:grid; grid-template-columns:var(--fm-cols); gap:4px 8px; align-items:start; }
-    .fm-n{ grid-column:1 / -1; display:flex; align-items:flex-start; min-width:0; }
-    .fm-n .pt{ margin-top:6px; flex:none; }
-    .fm-n .nm{ font-size:14px; line-height:20px; font-weight:500; color:var(--txt); min-width:0;
-        overflow-wrap:anywhere; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
-    .fm-v{ text-align:right; min-width:0; } .fm-v .eq{ margin:0 4px 0 auto; }  /* 4 px: cabe el punto */
-    .st-key-tabla_ads .fm-v .big{ font-size:16px; line-height:24px; font-stretch:85%; }
+    .fm{ display:grid; grid-template-columns:var(--fm-cols); gap:8px; align-items:center; height:40px; }
+    .fm-n{ display:flex; align-items:center; min-width:0; font-size:14px; line-height:20px; font-weight:500;
+        color:var(--txt); white-space:pre; }
+    .fm-n .pt{ flex:none; margin-top:0; }
+    .fm-t{ min-width:0; overflow:hidden; text-overflow:ellipsis; } .fm-f{ flex:none; }
+    .fm-v{ text-align:right; min-width:0; }
+    .st-key-tabla_ads .fm-v .big{ font-size:15px; line-height:20px; font-stretch:85%; }
     .fm-l{ position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
-    /* Títulos: solo esos 4, en el orden de la fila; se tocan para ordenar. */
+    .st-key-tabla_ads [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .fm){ position:relative; display:flex !important; flex-wrap:nowrap !important; align-items:center; gap:0 !important; }
+    .st-key-tabla_ads [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .fm) > [data-testid="stColumn"]{ display:none !important; }
+    .st-key-tabla_ads [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .fm) > [data-testid="stColumn"]:has(.fm){ display:block !important; flex:1 1 0 !important; width:auto !important; }
+    /* El botón Info cubre toda la fila, invisible: tocar la fila es tocar ese botón. */
+    .st-key-tabla_ads [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .fm) > [data-testid="stColumn"]:has([class*="st-key-info_"]){ display:block !important; position:absolute; inset:0; width:auto !important; z-index:1; }
+    .st-key-tabla_ads [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .fm) > [data-testid="stColumn"]:has([class*="st-key-info_"]) :is([data-testid="stVerticalBlock"], [class*="st-key-info_"], [class*="st-key-info_"] div){ width:100% !important; height:100% !important; }
+    .st-key-tabla_ads [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .fm) > [data-testid="stColumn"]:has([class*="st-key-info_"]) [data-testid="stElementContainer"]:has(.iconbtn-anchor){ display:none; }
+    html body .stApp .st-key-tabla_ads [data-testid="stElementContainer"]:has(.iconbtn-anchor) + [data-testid="stElementContainer"][class*="st-key-info_"] button{ width:100% !important; height:100% !important; min-height:40px !important; border:0 !important;
+        border-radius:4px !important; background:transparent !important; }
+    html body .stApp .st-key-tabla_ads [data-testid="stElementContainer"]:has(.iconbtn-anchor) + [data-testid="stElementContainer"][class*="st-key-info_"] button *{ opacity:0; }
+    html body .stApp .st-key-tabla_ads [data-testid="stElementContainer"]:has(.iconbtn-anchor) + [data-testid="stElementContainer"][class*="st-key-info_"] button:active{ background:color-mix(in srgb, var(--txt) 8%, transparent) !important; }
+    html body .stApp .st-key-tabla_ads [data-testid="stElementContainer"]:has(.iconbtn-anchor) + [data-testid="stElementContainer"][class*="st-key-info_"] button:focus-visible{ outline:2px solid var(--acc) !important; outline-offset:-2px; }
+    /* "Seleccionar": aparece la casilla a la izquierda; el resto de la fila sigue abriendo el detalle. */
+    .st-key-tabla_ads [class*="st-key-tg_"]{ display:none; }
+    .stApp:has(.st-key-movil_seleccionar input:checked) .st-key-tabla_ads [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .fm) > [data-testid="stColumn"]:first-child{ display:block !important; flex:0 0 40px !important; width:40px !important; }
+    .stApp:has(.st-key-movil_seleccionar input:checked) .st-key-tabla_ads [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .fm) > [data-testid="stColumn"]:has([class*="st-key-info_"]){ left:40px; }
+    .st-key-tabla_ads [class*="st-key-sel_"] label{ width:40px; min-height:40px; align-items:center; }
+    /* Títulos: nombre, Gasto y ROAS; se tocan para ordenar. */
     [data-testid="stElementContainer"]:has(.tbl-hdr-anchor) + * > [data-testid="stHorizontalBlock"] > [data-testid="stColumn"]:not(:has([class*="st-key-sort_"])),
-    [data-testid="stElementContainer"]:has(.tbl-hdr-anchor) + * [data-testid="stColumn"] [data-testid="stColumn"]:not(:has(.st-key-sort_num, .st-key-sort_gasto, .st-key-sort_ganancia, .st-key-sort_roas)){
-        display:none !important; }
-    .st-key-tabla_ads [data-testid="stColumn"]:has(.st-key-sort_num):has(.st-key-sort_roas){ width:100% !important; }
+    [data-testid="stElementContainer"]:has(.tbl-hdr-anchor) + * [data-testid="stColumn"] [data-testid="stColumn"]:not(:has(.st-key-sort_nombre, .st-key-sort_gasto, .st-key-sort_roas)){ display:none !important; }
+    .st-key-tabla_ads [data-testid="stColumn"]:has(.st-key-sort_gasto){ width:auto !important; flex:1 1 0 !important; }
     .st-key-tabla_ads [data-testid="stColumn"] [data-testid="stHorizontalBlock"]:has([class*="st-key-sort_"]){
         display:grid !important; grid-template-columns:var(--fm-cols); gap:8px !important; }
-    .st-key-tabla_ads [data-testid="stColumn"] [data-testid="stColumn"]:has(.st-key-sort_num){ order:1; }
-    .st-key-tabla_ads [data-testid="stColumn"] [data-testid="stColumn"]:has(.st-key-sort_gasto){ order:2; }
-    .st-key-tabla_ads [data-testid="stColumn"] [data-testid="stColumn"]:has(.st-key-sort_ganancia){ order:3; }
-    .st-key-tabla_ads [data-testid="stColumn"] [data-testid="stColumn"]:has(.st-key-sort_roas){ order:4; }
-    .st-key-tabla_ads button[kind="tertiary"]{ height:44px; min-height:44px !important; }
+    .st-key-tabla_ads [data-testid="stColumn"] [data-testid="stColumn"]:has([class*="st-key-sort_"]){ width:auto !important; }
+    .st-key-tabla_ads button[kind="tertiary"]{ height:36px; min-height:36px !important; }
     .st-key-tabla_ads .th, .st-key-tabla_ads button[kind="tertiary"] p{ font-size:13px !important; font-stretch:85%; }
-    /* Los títulos quedan fijos debajo de la barra del menú, para que la flecha no los tape. */
+    /* Quedan fijos debajo de la barra del menú, para que la flecha no los tape. */
     [data-testid="stElementContainer"]:has(.tbl-hdr-anchor) + *{ padding:0 !important; }
     .stApp:has([data-testid="stHeader"] button) [data-testid="stHeader"]{
         background:var(--bg) !important; height:48px !important; min-height:48px; }
     .stApp:has([data-testid="stHeader"] button) [data-testid="stElementContainer"]:has(.tbl-hdr-anchor) + *{ top:48px; }
-    /* Acciones: guardadas hasta encender "Mostrar acciones"; entonces van en una línea bajo los datos. */
-    .st-key-tabla_ads [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .fm){
-        display:grid !important; grid-template-columns:1fr auto auto auto; gap:8px !important; align-items:center; }
-    .st-key-tabla_ads [data-testid="stHorizontalBlock"] > [data-testid="stColumn"]:has(.fm){
-        grid-column:1 / -1; order:-1; width:100% !important; }
-    .stApp:not(:has(.st-key-movil_acciones input:checked)) .st-key-tabla_ads
-        [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .fm) > [data-testid="stColumn"]:not(:has(.fm)){ display:none !important; }
-    .st-key-tabla_ads [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .fm) > [data-testid="stColumn"]:first-child > [data-testid="stVerticalBlock"]{
-        flex-direction:row !important; align-items:center; gap:16px !important; }
-    .st-key-tabla_ads [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .fm) > [data-testid="stColumn"]:first-child [data-testid="stElementContainer"]{ width:auto !important; }
-    .st-key-tabla_ads [class*="st-key-sel_"] label, .st-key-tabla_ads [class*="st-key-tg_"] label{ min-height:44px; min-width:44px; align-items:center; }
-    html body .stApp .st-key-tabla_ads [data-testid="stElementContainer"]:has(.iconbtn-anchor) + [data-testid="stElementContainer"] button{
-        width:44px !important; min-height:44px !important; height:44px; }
-    /* Celular acostado y tableta: el nombre a la izquierda y los 4 datos en la misma línea. */
-    @container pagina (min-width:560px){
-        .st-key-tabla_ads{ --fm-cols:minmax(0,1fr) 56px 88px 96px 80px; }
-        .fm-n{ grid-column:1; }
-        .st-key-tabla_ads [data-testid="stColumn"] [data-testid="stHorizontalBlock"]:has([class*="st-key-sort_"])::before{ content:""; order:0; }
-    }
+    /* Ventana de detalle: cifras, mini gráfica, presupuesto y acciones. Lo demás (gráfica
+       grande y datos) se ve con "Más información". */
+    [data-testid="stLayoutWrapper"]:has(> .st-key-det_movil){ display:flex; order:1; }
+    [data-testid="stLayoutWrapper"]:has(> .st-key-det_grafica){ order:2; }
+    [data-testid="stLayoutWrapper"]:has(> .st-key-det_info){ order:3; }
+    [data-testid="stDialog"]:not(:has(.det-mas)) [data-testid="stLayoutWrapper"]:is(:has(> .st-key-det_grafica), :has(> .st-key-det_info)){ display:none; }
+    [data-testid="stDialog"] [data-testid="stElementContainer"]:has(> [data-testid="stHtml"]){ display:none; }
+    /* Sube desde abajo, a todo el ancho; el título y la X quedan fijos y lo demás se desliza.
+       La altura es fija: si creciera hacia arriba al elegir un monto, al tocar "+" varias veces
+       seguidas el siguiente toque caería sobre el botón que confirma el cambio. */
+    [data-testid="stDialog"]:has(.st-key-det_movil) > div{ align-items:flex-end; justify-content:center; padding:0 !important; height:100%; }
+    [data-testid="stDialog"]:has(.st-key-det_movil) div[role="dialog"]{ display:flex; flex-direction:column; width:100% !important;
+        max-width:600px !important; height:min(94dvh, 740px); margin:0 !important; border-radius:16px 16px 0 0 !important; border-width:1px 0 0 !important; }
+    [data-testid="stDialog"]:has(.st-key-det_movil) div[role="dialog"] > div:first-child{ flex:none; padding:12px 64px 8px 16px !important; }
+    [data-testid="stDialog"]:has(.st-key-det_movil) div[role="dialog"] > div:first-child p{ font-size:13px !important; line-height:20px !important;
+        font-weight:500 !important; color:var(--sub) !important; }
+    [data-testid="stDialog"]:has(.st-key-det_movil) div[role="dialog"] > div:nth-child(2){ flex:1 1 0; overflow-y:auto; overscroll-behavior:contain;
+        padding:0 16px calc(16px + env(safe-area-inset-bottom)) !important; }
+    [data-testid="stDialog"]:has(.st-key-det_movil) div[role="dialog"] > div:nth-child(2) > [data-testid="stVerticalBlock"]{ height:auto !important; }
+    [data-testid="stDialog"]:has(.st-key-det_movil) div[role="dialog"] > button[aria-label="Close"]{ top:0 !important; right:4px !important;
+        width:44px !important; height:44px !important; }
+    [data-testid="stDialog"] [data-testid="stVerticalBlock"]:has(> [data-testid="stLayoutWrapper"] > .st-key-det_movil){ gap:8px; }
+    [data-testid="stDialog"]:has(.st-key-det_movil) h4{ padding:0 !important; font-size:16px !important; line-height:22px !important; overflow-wrap:anywhere; }
+    [data-testid="stDialog"]:has(.st-key-det_movil) h4 + *{ display:none; }
+    [data-testid="stDialog"]:has(.st-key-det_movil) [data-testid="stMarkdownContainer"]:has(> :is(h4, [data-testid="stHeadingWithActionElements"])),
+    [data-testid="stDialog"]:has(.st-key-det_movil) [data-testid="stElementContainer"]:has(h4) :is([data-testid="stMarkdownContainer"], p),
+    [data-testid="stDialog"]:has(.st-key-det_movil) [data-testid="stElementContainer"]:has(h4) + [data-testid="stElementContainer"] [data-testid="stMarkdownContainer"]{ margin-bottom:0 !important; }
+    [data-testid="stDialog"]:has(.st-key-det_movil) [data-testid="stElementContainer"]:has(h4) + [data-testid="stElementContainer"] p{
+        font-family:'Archivo',sans-serif; font-stretch:75%; font-size:12px !important; line-height:16px !important; overflow-wrap:anywhere; }
+    .st-key-det_movil, .st-key-det_pres, .st-key-det_acciones{ gap:12px !important; }
+    .st-key-det_movil [data-testid="stMarkdownContainer"]{ margin-bottom:0 !important; }
+    .det-pie{ margin-bottom:8px; outline:none; }
+    .det{ display:grid; grid-template-columns:repeat(4, minmax(0,auto)); justify-content:space-between; gap:8px;
+        font-variant-numeric:tabular-nums lining-nums; }
+    .det > div{ display:flex; flex-direction:column; min-width:0; }
+    .det .big{ font-size:16px; line-height:24px; }
+    .mini{ margin-top:16px; font-variant-numeric:tabular-nums lining-nums; }
+    .mini-t{ display:flex; justify-content:space-between; align-items:baseline; gap:8px; font-size:13px;
+        line-height:20px; font-weight:500; color:var(--txt); }
+    .mini-t .big{ font-size:16px; }
+    .mini-g{ position:relative; display:grid; grid-auto-flow:column; grid-auto-columns:minmax(0,1fr);
+        align-items:end; justify-items:center; height:56px; margin:8px 0 0 72px; border-bottom:1px solid var(--card-brd); }
+    .mini-g i{ display:block; width:20px; max-width:70%; min-height:1px; background:var(--acc); border-radius:3px 3px 0 0; }
+    .mini-g svg{ position:absolute; inset:0; width:100%; height:100%; overflow:visible; }
+    .mini-g polyline{ fill:none; stroke:var(--txt); stroke-width:2; stroke-linejoin:round; stroke-linecap:round;
+        vector-effect:non-scaling-stroke; }
+    .mini-g polyline.b{ stroke:var(--card); stroke-width:5; }
+    .mini table{ width:100%; table-layout:fixed; border-collapse:collapse; margin:4px 0 0; }
+    .mini tr{ border:0 !important; background:none !important; }
+    .mini :is(th, td){ padding:0 !important; border:0 !important; background:none !important; font-family:'Archivo',sans-serif;
+        font-stretch:78%; font-size:12px; line-height:18px; font-weight:400; text-align:center; color:var(--txt) !important; }
+    .mini th{ width:72px; text-align:left; } .mini :is(th, tr.d td){ color:var(--sub) !important; }
+    .mini .k{ display:inline-block; width:10px; height:10px; margin-right:6px; border-radius:2px; background:var(--acc); vertical-align:-1px; }
+    .mini .k.g{ height:2px; border-radius:1px; background:var(--txt); vertical-align:3px; }
+    /* Espacio para que los botones lleguen arriba: así el de confirmar nunca queda donde se tocó. */
+    .st-key-det_acciones:has(.st-key-det_panel){ min-height:calc(min(94dvh, 740px) - 57px); }
+    .st-key-det_panel{ gap:12px !important; }
+    .st-key-det_pres{ padding-top:12px; border-top:1px solid var(--card-brd); }
+    /* "Más información": gráfica grande y fichas en 2 x 2 */
+    .st-key-det_grafica [data-testid="stElementContainer"]:has(> [data-testid="stButtonGroup"]){ width:100% !important; }
+    .st-key-det_grafica{ gap:8px !important; } .st-key-det_info{ gap:12px !important; padding-bottom:8px; }
+    .st-key-det_info [data-testid="stMarkdownContainer"]{ margin-bottom:0 !important; }
+    .st-key-det_info [data-testid="stElementContainer"]:has(+ [data-testid="stLayoutWrapper"] [data-testid="stMetric"]){ display:none; }
+    .st-key-det_info [data-testid="stHorizontalBlock"]{ display:grid !important; grid-template-columns:1fr 1fr; gap:12px 8px !important; }
+    .st-key-det_info [data-testid="stColumn"]{ width:auto !important; min-width:0 !important; }
+    .st-key-det_info [data-testid="stMetricValue"], .st-key-det_info [data-testid="stMetricValue"] *{ font-size:16px !important; line-height:24px !important; }
+    .st-key-det_info [data-testid="stMetricDelta"], .st-key-det_info [data-testid="stMetricDelta"] *{ font-family:'Archivo',sans-serif;
+        font-stretch:75%; font-size:12px !important; }
+    .st-key-det_info [data-testid="stMetricDelta"] svg{ width:12px; height:12px; }
+    .st-key-det_info [data-testid="stExpander"] summary{ min-height:44px; }
+    .det-cambio{ font-size:13px; line-height:20px; color:var(--sub); } .det-cambio b{ color:var(--txt); font-weight:500; }
+    /* Botones de 44 px que siempre caben en una línea y nunca cambian de sitio */
+    :is(.st-key-det_movil, .st-key-det_grafica) [data-testid="stButtonGroup"], :is(.st-key-det_movil, .st-key-det_grafica) [data-testid="stButtonGroup"] [role]:has(> button){ width:100%; }
+    :is(.st-key-det_movil, .st-key-det_grafica) [data-testid="stButtonGroup"] :has(> button){
+        display:flex; flex-wrap:nowrap !important; gap:6px; width:100%; max-width:100%; }
+    html body .stApp :is(.st-key-det_movil, .st-key-det_grafica) [data-testid="stButtonGroup"] button,
+    [data-testid="stDialog"] :is(.st-key-det_movil, .st-key-det_grafica) [data-testid="stButtonGroup"] button{
+        flex:1 1 auto !important; width:auto !important; min-width:0; margin:0; padding:0 4px !important; height:44px !important; min-height:44px !important;
+        border:1px solid var(--brd2) !important; border-radius:8px !important; }
+    :is(.st-key-det_movil, .st-key-det_grafica) [data-testid="stButtonGroup"] button p{ font-size:13px !important; white-space:nowrap; }
+    .st-key-det_movil .stButton button{ min-height:44px; padding:0 8px; } .st-key-det_movil .stButton button p{ white-space:nowrap; }
+    /* − y + grandes, uno a cada lado del monto. 16 px: con menos, el iPhone agranda la pantalla al escribir. */
+    .st-key-det_movil [data-testid="stNumberInputContainer"]{ height:48px !important; }
+    .st-key-det_movil [data-testid="stNumberInputContainer"] input{ font-size:16px !important; text-align:center; }
+    .st-key-det_movil [data-testid="stNumberInputContainer"] > div:last-child{ display:contents; }
+    .st-key-det_movil [data-testid="stNumberInputContainer"] > div:first-child{ order:1; flex:1 1 0; min-width:0; }
+    .st-key-det_movil [data-testid="stNumberInputContainer"] button{ width:48px !important; min-width:48px; height:100% !important; }
+    .st-key-det_movil [data-testid="stNumberInputContainer"] button svg{ width:12px; height:12px; }
+    .st-key-det_movil [data-testid="stNumberInputStepUp"]{ order:2; }
+}
+@media (max-width:940px) and (max-height:680px){
+    .st-key-det_movil, .st-key-det_pres, .st-key-det_acciones{ gap:8px !important; }
+    .mini{ margin-top:8px; } .mini-g{ height:44px; } .st-key-det_pres{ padding-top:8px; } .det-pie{ margin-bottom:4px; }
 }
 /* Bloque "Rendimiento desde el último cambio" (ventana Info) */
 .perf-block{ display:flex; flex-wrap:wrap; align-items:center; gap:8px 24px; padding:12px 16px;
@@ -4397,6 +4985,7 @@ def pagina_graficos():
     if prods_sel:
         st.caption("Ventas e ingresos filtrados por producto. El gasto de Facebook es el total "
                    "de todas las campañas (Facebook no lo separa por producto).")
+    sitio_aviso = st.empty()   # el aviso de Facebook va arriba, aunque se sepa más abajo
     medianoche = ahora.replace(hour=0, minute=0, second=0, microsecond=0)
     manana = medianoche + timedelta(days=1)
     desde = medianoche - timedelta(days=ndias - 1)   # ndias calendario, incluye hoy
@@ -4514,6 +5103,11 @@ def pagina_graficos():
 
     # ---------- Insights del rango (para conversión y embudo) ----------
     ins = _insights_cache(preset, "ad", "", "")   # {ad_id: {impressions, clicks, conversaciones, ...}}
+    aviso = _aviso_fb([(_gasto_diario_cache, (preset,)), (_insights_cache, (preset, "ad", "", ""))],
+                      "No se suma aquí, así que la ganancia sale **más alta de lo real**.",
+                      "Pulsa **Actualizar cifras** en el Dashboard para reintentar.") if _hay_conexion_fb() else ""
+    if aviso:
+        sitio_aviso.warning(aviso)
     impresiones = sum((m.get("impressions") or 0) for m in ins.values())
     clics = sum((m.get("clicks") or 0) for m in ins.values())
     conversaciones = sum((m.get("conversaciones") or 0) for m in ins.values())
@@ -4565,6 +5159,11 @@ def pagina_productos():
     todos = [a for a in todos
              if a.get("conexion_id") in (None, 0, "0") or str(a.get("conexion_id")) in _cx]
     insights = _insights_cache(date_preset, "ad", since, until)
+    aviso = _aviso_fb([(_insights_cache, (date_preset, "ad", since, until))],
+                      "No se suma aquí, así que la ganancia sale **más alta de lo real**.",
+                      "Pulsa **Actualizar cifras** en el Dashboard para reintentar.") if _hay_conexion_fb() else ""
+    if aviso:
+        st.warning(aviso)
 
     _rate_cache = {}
     def _rate(m):
@@ -5042,6 +5641,8 @@ def pagina_dashboard():
             try:
                 _insights_cache.clear()
                 _gasto_diario_cache.clear()
+                _gasto_lifetime_cache.clear(solo_fallidas=True)
+                _gasto_pais_cache.clear(solo_fallidas=True)
             except Exception:
                 pass
             st.rerun()
