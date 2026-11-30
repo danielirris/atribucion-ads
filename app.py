@@ -51,7 +51,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v168 · 2026-11-29"
+APP_VERSION = "v169 · 2026-11-29"
 
 # --------------------------------------------------------------------------- #
 #  Paleta editorial (tema "papel"). Estos colores se usan en los estilos inline
@@ -1219,15 +1219,18 @@ def _cop_html(cop):
 
 
 # --- Subtítulo del dashboard: el valor GRANDE siempre va en USD (moneda oficial);
-#     debajo se muestra el equivalente en la moneda que el usuario elija (de estas 5).
+#     debajo se muestra el equivalente en la moneda que el usuario elija. Con USD (la
+#     opción inicial) no se repite el mismo monto debajo.
 #     soles = PEN · chi = CLP · ven = VES ---
-_MONEDAS_SUBTITULO = ["MXN", "COP", "VES", "CLP", "PEN"]
+_MONEDAS_SUBTITULO = ["USD", "MXN", "COP", "VES", "CLP", "PEN"]
+# Clave nueva (antes "moneda_subtitulo"): así todos empiezan en USD, sin heredar el COP guardado.
+_CONF_EQUIVALENTE = "moneda_equivalente"
 _DEC_MONEDA = {"MXN": 2, "COP": 0, "VES": 2, "CLP": 0, "PEN": 2}
 
 
 def _moneda_subtitulo():
-    m = db.get_config("moneda_subtitulo", "COP")
-    return m if m in _MONEDAS_SUBTITULO else "COP"
+    m = db.get_config(_CONF_EQUIVALENTE, "USD")
+    return m if m in _MONEDAS_SUBTITULO else "USD"
 
 
 def _fmt_local(monto, dec):
@@ -1239,11 +1242,13 @@ def _fmt_local(monto, dec):
 
 
 def _sub_local(usd, cod=None):
-    """Subtítulo con el equivalente del valor en USD en la moneda elegida (5 opciones).
-    Devuelve None si no hay valor o no hay tipo de cambio."""
+    """Subtítulo con el equivalente del valor en USD en la moneda elegida. Devuelve None
+    si no hay valor, si no hay tipo de cambio o si se eligió USD (ya es el valor grande)."""
     if usd in (None, ""):
         return None
     cod = cod or _moneda_subtitulo()
+    if cod == "USD":
+        return None
     tasa = fx.tasa_a_usd(cod)          # USD por 1 unidad de `cod`
     if not tasa:
         return None
@@ -1784,20 +1789,18 @@ def _render_totales(filas, sin_adid=None):
     costo_venta = (gasto / num) if num > 0 else 0.0
     costo_conv = (gasto / conv) if conv > 0 else 0.0
 
-    # Todo el dashboard va en dólares. Como única referencia en moneda local, bajo
-    # "Ingresos" mostramos su equivalente en PESOS COLOMBIANOS (COP), y solo cuando las
-    # ventas son propias (Supabase/Sheets) — no para las compras que vienen de Meta.
-    # Selector de la moneda del subtítulo, ARRIBA de las tarjetas KPI. El valor
-    # grande siempre es USD (oficial); debajo, el equivalente en la moneda elegida.
+    # Selector de la moneda del subtítulo, ARRIBA de las tarjetas KPI. El valor grande
+    # siempre es USD (oficial); debajo va el equivalente, si se elige otra moneda.
     _c1, _ = st.columns([1, 4])
     csel = _c1.selectbox(
         "Ver equivalente en", _MONEDAS_SUBTITULO,
         index=_MONEDAS_SUBTITULO.index(_moneda_subtitulo()),
-        key="sel_moneda_subtitulo",
-        help="El valor principal siempre está en dólares (moneda oficial). "
-             "Debajo verás su equivalente en la moneda que elijas.")
+        format_func=lambda m: "Dólares (USD)" if m == "USD" else m,
+        key="sel_moneda_equivalente",
+        help="El valor principal siempre está en dólares. Si eliges otra moneda, "
+             "debajo verás su equivalente.")
     if csel != _moneda_subtitulo():
-        db.set_config("moneda_subtitulo", csel)
+        db.set_config(_CONF_EQUIVALENTE, csel)
 
     ingresos_cop = sum(f.get("ingresos_cop") or 0.0 for f in filas)
     # Subtítulo (equivalente en la moneda elegida) bajo cada valor en dinero.
@@ -4210,6 +4213,7 @@ def _inject_css():
     .caja-v small{ font-size:13px; font-weight:400; font-family:'Inter',sans-serif; font-stretch:100%;
         margin-left:8px; color:var(--sub) !important; }
     .caja-m{ font-size:12px; line-height:16px; min-height:16px; color:var(--sub); }
+    .caja-m:empty{ display:none; }    /* en dólares no hay equivalente: sin hueco */
 
     /* ---------- Leyenda con totales (Gráficos) y embudo ---------- */
     .ley{ display:flex; flex-wrap:wrap; gap:8px 40px; font-variant-numeric:tabular-nums lining-nums; }
