@@ -51,7 +51,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v167 · 2026-11-29"
+APP_VERSION = "v168 · 2026-11-29"
 
 # --------------------------------------------------------------------------- #
 #  Paleta editorial (tema "papel"). Estos colores se usan en los estilos inline
@@ -794,6 +794,12 @@ def sidebar_filtros():
         if isinstance(_rp, (list, tuple)) and len(_rp) == 1:
             st.sidebar.caption("Elige también el día final (o repite el mismo para un solo día).")
 
+    # Las descargas empiezan AQUÍ y no antes: tras un reinicio del servidor, el navegador
+    # devuelve el rango elegido justo al dibujar el selector. Antes de eso la app solo ve
+    # "Hoy": esperaba unos datos que nadie pidió y luego bajaba los del rango real de a uno.
+    if _hay_conexion_fb():
+        _precalentar_fb(_llamadas_dashboard(*_rango_actual(db.ahora())[:3]))
+
     todos = db.obtener_anuncios(solo_activos=False)
     conexiones = db.obtener_conexiones()
     # Solo listamos Business REALES: ENV o una conexión que exista de verdad. Así no
@@ -1343,12 +1349,12 @@ def _hay_conexion_fb():
 
 
 @st.cache_resource(show_spinner=False)
-def _precalentar_al_arrancar(date_preset, since, until):
-    """Una vez por proceso, en cuanto alguien abre la app (aunque sea el login), empieza a
-    descargar por detrás los datos del Dashboard. Así, al entrar, ya están listos."""
+def _preparar_hoy():
+    """Una vez por proceso, deja listos por detrás los datos de "Hoy" (el rango con el que
+    abre toda sesión nueva). Se llama en el login, para que al entrar ya estén, y al TERMINAR
+    de dibujar una página: así no compite con las descargas del rango que se está viendo."""
     if _hay_conexion_fb():
-        threading.Thread(target=_precalentar_fb,
-                         args=(_llamadas_dashboard(date_preset, since, until),),
+        threading.Thread(target=_precalentar_fb, args=(_llamadas_dashboard("today", "", ""),),
                          daemon=True).start()
     return True
 
@@ -3579,6 +3585,7 @@ def _gate_password():
         st.session_state["_auth_ok"] = True
         return
 
+    _preparar_hoy()      # mientras se escribe la contraseña
     st.markdown(_LOGIN_CSS, unsafe_allow_html=True)
     st.markdown(_LOGIN_HEADER, unsafe_allow_html=True)
     with st.container(border=True, key="login_card"):
@@ -5671,10 +5678,6 @@ def pagina_dashboard():
 def main():
     _t_rerun = time.time()
     _inject_theme_vars()   # paleta según ?theme= (sigue el tema de Datibot)
-    try:
-        _precalentar_al_arrancar(*_rango_actual(db.ahora())[:3])
-    except Exception:
-        pass
     _gate_password()
     _inject_css()
     _inject_responsive_css()
@@ -5688,8 +5691,6 @@ def main():
     # 'configuracion' sigue siendo válida aunque esté OCULTA del menú (se abre desde Datibot).
     if pagina not in _PAGINAS and pagina != "configuracion":
         pagina = "dashboard"
-    if pagina == "dashboard" and _hay_conexion_fb():
-        _precalentar_fb(_llamadas_dashboard(*_rango_actual(db.ahora())[:3]))
     sidebar_estado(pagina)
     if pagina == "configuracion":
         pagina_configuracion()
@@ -5708,6 +5709,7 @@ def main():
     # La navegación va al FINAL para que quede al pie de la barra lateral,
     # debajo de los paneles (filtros, registrar venta, IA, cuadre).
     _sidebar_nav(pagina)
+    _preparar_hoy()
     print(f"[perf] rerun {pagina}: {time.time() - _t_rerun:.1f}s", flush=True)
 
 
