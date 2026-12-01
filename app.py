@@ -34,6 +34,7 @@ import excel_watcher as watcher
 import supabase_source as supa
 import gsheets as gs
 import reglas
+import productos as catalogo
 import fx
 import ia
 
@@ -52,7 +53,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v173 · 2026-12-01"
+APP_VERSION = "v174 · 2026-12-01"
 
 # --------------------------------------------------------------------------- #
 #  Paleta editorial (tema "papel"). Estos colores se usan en los estilos inline
@@ -752,38 +753,6 @@ def _alias_conexion(conexion_id, conexiones):
     return f"Conexión {conexion_id}"
 
 
-# Palabras que NO son producto (estructura de la campaña, formatos, países...).
-_PROD_STOP = {
-    "CP", "CONJUNTO", "CONJUNTOS", "AD", "ADS", "ADSET", "CAMPANA", "CAMPAÑA", "CBO",
-    "ABO", "RETARGETING", "COMPRADORES", "COMPRADOR", "VIDEO", "VIDEOS", "UGC",
-    "TESTIMONIO", "LARGO", "CORTO", "INTERESES", "INTERES", "LOOKALIKE", "LAL",
-    "ABIERTO", "ADVANTAGE", "COPY", "NUEVO", "NUEVA", "TEST", "PRUEBA", "IMAGEN",
-    "CARRUSEL", "ANUNCIO", "ANUNCIOS", "FRIO", "FRÍO", "CALIENTE", "REMARKETING",
-    "DIA", "DÍA", "DIAS", "DÍAS", "NUEVOS", "NUEVAS", "PROSPECTING",
-}
-_PROD_PAISES = {"BR", "MX", "CO", "AR", "CL", "PE", "US", "USA", "EC", "VE", "BO",
-                "PY", "UY", "GT", "DO", "PA", "CR", "HN", "SV", "NI", "ES"}
-
-
-def _extraer_productos(campanas) -> list:
-    """Saca nombres de PRODUCTO de los nombres de campaña.
-    Separa por | - / y descarta números, países y palabras de estructura."""
-    import re
-    cand = {}
-    for nombre in campanas:
-        for parte in re.split(r"[|/\-–—]", str(nombre)):
-            parte = re.sub(r"#\s*[\d.]+", " ", parte)   # quita "#2", "AD6.1"
-            parte = re.sub(r"[\d.]+", " ", parte)         # quita números sueltos
-            palabras = [w for w in parte.strip().split()
-                        if len(w) >= 3 and w.upper() not in _PROD_STOP
-                        and w.upper() not in _PROD_PAISES]
-            if palabras:
-                clave = " ".join(palabras).strip().title()
-                cand[clave] = cand.get(clave, 0) + 1
-    # ordenados por frecuencia (los productos más usados primero)
-    return [k for k, _ in sorted(cand.items(), key=lambda x: (-x[1], x[0]))]
-
-
 def sidebar_filtros():
     """Filtros globales que afectan al Dashboard (se guardan en session_state).
     En el sidebar: Buscar, Rango de fechas y un expander 'Filtros' con el resto.
@@ -832,16 +801,9 @@ def sidebar_filtros():
     cuentas = sorted({(a.get("cuenta_nombre") or "—") for a in todos})
     paises = sorted({(a.get("cuenta_pais") or "—") for a in todos})
     campanas = sorted({a.get("campaign_nombre") for a in todos if a.get("campaign_nombre")})
-    # Productos: la columna `producto` de las ventas (Supabase) — nombres REALES.
-    # Cada anuncio se cruza por ad_id (sus ventas dicen qué producto es). Si aún no
-    # hay ventas con producto, caemos al viejo extractor por nombre de campaña.
-    productos = db.productos_distintos()
-    if not productos:
-        productos = _extraer_productos(campanas)
-
     # Cuenta cuántos filtros hay activos, para mostrarlo en el título del expander.
     n_act = sum(bool(st.session_state.get(k)) for k in
-                ("f_business", "f_cuenta", "f_campana", "f_producto")) \
+                ("f_business", "f_cuenta", "f_campana")) \
         + (1 if st.session_state.get("f_pais", "Todos") not in ("Todos", None) else 0)
     # Filtro rápido: mostrar solo los anuncios en vigilancia.
     n_vig = len(_get_vigilados())
@@ -860,12 +822,6 @@ def sidebar_filtros():
                        placeholder="Todas las campañas",
                        help="Elige una campaña y pon 'Ver por: Conjunto de anuncios' "
                             "para ver sus conjuntos.")
-        st.multiselect("Producto", productos, key="f_producto",
-                       placeholder=("Todos los productos" if productos
-                                    else "Sin productos aún — sincroniza ventas"),
-                       help="Son los productos REALES de tu columna 'producto' en Supabase. "
-                            "Cada anuncio se cruza por su ad_id (sus ventas dicen qué producto "
-                            "es). Puedes elegir varios.")
         st.selectbox("País", ["Todos"] + paises, key="f_pais")
         _resumen_pais(todos)
 
@@ -1508,11 +1464,41 @@ def _seccion_ia(filas, contexto):
             st.rerun()
 
 
+def _anuncios_vigentes() -> list:
+    """Todos los anuncios, sin los HUÉRFANOS: los de una conexión (business) que ya se
+    eliminó. (ENV = conexion_id NULL/0 siempre válido.) Así no aparecen cuentas fantasma."""
+    conexiones = {str(c["id"]) for c in db.obtener_conexiones()}
+    return [a for a in db.obtener_anuncios(solo_activos=False)
+            if a.get("conexion_id") in (None, 0, "0") or str(a.get("conexion_id")) in conexiones]
+
+
+def _filtro_producto(clasif) -> list:
+    """Filtro «Producto» del Dashboard. Devuelve los ids elegidos ([] = todos)."""
+    if not clasif.productos:
+        st.multiselect("Producto", [], key="f_prod_vacio", disabled=True,
+                       placeholder="Créalos en Configuración",
+                       help="En **Configuración → Productos** escribes tus productos y las "
+                            "palabras que usas en el nombre de sus campañas.")
+        return []
+    ids = [p["id"] for p in clasif.productos] + [catalogo.SIN]
+    if "f_prod" in st.session_state:      # por si borraste uno que estaba elegido
+        st.session_state["f_prod"] = [i for i in st.session_state["f_prod"] if i in ids]
+    elegidos = st.multiselect(
+        "Producto", ids, key="f_prod", format_func=clasif.nombre,
+        placeholder="Todos los productos",
+        help="Se reconoce por el nombre de la campaña. Puedes elegir varios. La lista se edita "
+             "en **Configuración → Productos**.")
+    # Elegirlos todos es lo mismo que no filtrar (si no, saldrían del total las ventas sin ID).
+    return [] if len(elegidos) == len(ids) else elegidos
+
+
 def seccion_vista_general():
     ahora = db.ahora()
+    todos = _anuncios_vigentes()
+    clasif = catalogo.Clasificador(todos)
 
-    # Ver por + Estado ARRIBA (Buscar, Rango y demás filtros están en el sidebar).
-    ct1, ct2 = st.columns([2.2, 2.0])
+    # Ver por, Estado y Producto ARRIBA (Buscar, Rango y demás filtros están en el sidebar).
+    ct1, ct2, ct3 = st.columns([2.2, 1.6, 1.6])
     with ct1:
         nivel_lbl = st.segmented_control(
             "Ver por", ["Campaña", "Conjunto de anuncios", "Anuncio"],
@@ -1523,6 +1509,8 @@ def seccion_vista_general():
         st.segmented_control(
             "Estado", ["Activos", "Apagados", "Todos"],
             default=st.session_state.get("f_estado", "Activos"), key="f_estado")
+    with ct3:
+        productos_sel = _filtro_producto(clasif)
     nivel = _NIVELES.get(nivel_lbl, "adset")
 
     filtro = st.session_state.get("f_estado") or "Activos"
@@ -1533,12 +1521,6 @@ def seccion_vista_general():
 
     date_preset, since, until, cutoff, hasta_dt = _rango_actual(ahora)
 
-    todos = db.obtener_anuncios(solo_activos=False)
-    # Excluir anuncios HUÉRFANOS: los de una conexión (business) que ya se eliminó.
-    # (ENV = conexion_id NULL/0 siempre válido.) Así no aparecen cuentas fantasma.
-    _cx_ids = {str(c["id"]) for c in db.obtener_conexiones()}
-    todos = [a for a in todos
-             if a.get("conexion_id") in (None, 0, "0") or str(a.get("conexion_id")) in _cx_ids]
     anuncios = todos
     if business_sel:
         conexiones = db.obtener_conexiones()
@@ -1549,25 +1531,8 @@ def seccion_vista_general():
     campanas_sel = st.session_state.get("f_campana", []) or []
     if campanas_sel:
         anuncios = [a for a in anuncios if a.get("campaign_nombre") in campanas_sel]
-    productos_sel = st.session_state.get("f_producto", []) or []
     if productos_sel:
-        sel_norm = {_norm_txt(p) for p in productos_sel}
-        # 1) Cruce por ad_id: anuncios cuyas ventas son de un producto seleccionado.
-        mapa = db.ad_ids_por_producto()
-        ids_ok = set()
-        for prod, ids in mapa.items():
-            if _norm_txt(prod) in sel_norm:
-                ids_ok |= ids
-
-        # 2) Respaldo por nombre: anuncios sin ventas aún cuyo nombre contiene el
-        #    producto (así un anuncio nuevo que aún no vende también aparece).
-        def _tiene_producto(a):
-            if str(a.get("ad_id")) in ids_ok:
-                return True
-            blob = _norm_txt((a.get("campaign_nombre") or "") + " "
-                             + (a.get("adset_nombre") or "") + " " + (a.get("nombre") or ""))
-            return any(pn and pn in blob for pn in sel_norm)
-        anuncios = [a for a in anuncios if _tiene_producto(a)]
+        anuncios = [a for a in anuncios if clasif.de(a) in productos_sel]
     if pais_sel != "Todos":
         anuncios = [a for a in anuncios if (a.get("cuenta_pais") or "—") == pais_sel]
     # Solo en vigilancia: deja únicamente los anuncios marcados.
@@ -1607,6 +1572,10 @@ def seccion_vista_general():
     if filtro != "Todos":
         anuncios = [a for a in anuncios if _es_activo(a) == (filtro == "Activos")]
     filas = _construir_filas(anuncios, nivel, cifras)
+    if clasif.productos:
+        de_anuncio = {a["ad_id"]: clasif.nombre(clasif.de(a)) for a in anuncios}
+        for f in filas:
+            f["producto"] = de_anuncio[f["ad_rep"]]
 
     # Ventas realmente SIN ad_id (POST ID vacío), SIEMPRE dentro del rango de fechas
     # (ventas_agg ya viene filtrado por cutoff/hasta). Se suman al total. Las ventas
@@ -1721,7 +1690,8 @@ _TAMANOS_PAGINA = [25, 50, 100]
 def _paginar(filas, nivel):
     total = len(filas)
     tam = st.session_state.get("tabla_tam", _TAMANOS_PAGINA[0])
-    firma = (nivel, st.session_state.get("f_estado"), total, tam)
+    firma = (nivel, st.session_state.get("f_estado"),
+             tuple(st.session_state.get("f_prod") or ()), total, tam)
     if st.session_state.get("_tabla_firma") != firma:   # cambió el filtro → página 1
         st.session_state["_tabla_firma"] = firma
         st.session_state["tabla_pag"] = 1
@@ -1798,7 +1768,7 @@ def _cuadre_ventas(todos, ventas_agg, filas, rango_lbl, cutoff=None, hasta=None)
             "(solo esta fecha). Se reparten así:\n\n"
             f"- **{mostradas}** se muestran en la tabla (anuncios visibles).\n"
             f"- **{sin_id}** sin AD ID (fila vacía) — sí van en el total.\n"
-            f"- **{ocultas}** ocultas en la tabla por filtros (Estado/País/Cuenta/Buscar). "
+            f"- **{ocultas}** ocultas en la tabla por filtros (Estado/Producto/País/Cuenta/Buscar). "
             "Las que oculta **Estado** sí suman en el cuadro de totales. Para ver todas, "
             "pon **Estado = Todos** y quita los demás filtros.\n"
             f"- **{huerfanas}** huérfanas: su ID no coincide con ningún anuncio cargado "
@@ -2218,7 +2188,8 @@ def _render_lista_nativa(filas, nivel):
             f'<div class="ad-name"><span class="pt {est_cls}" title="{est_txt}" role="img" '
             f'aria-label="{est_txt}"></span><div>'
             f'<div class="nm"><span class="n{vig}">{esc(str(f["nombre"])[:120])}</span></div>'
-            f'<div class="sub">{esc(str(f["sub"]))}{act_txt}</div>{aviso}</div></div>')
+            + (f'<div class="sub prod">{esc(f["producto"])}</div>' if f.get("producto") else "")
+            + f'<div class="sub">{esc(str(f["sub"]))}{act_txt}</div>{aviso}</div></div>')
         gastado_cell = (_money_html(None, sub="sin dato") if sin_gasto
                         else _money_html(f["gasto"], sub=("estimado" if f["estimado"] else None)))
         # Mini gráfica de 7 días: ingresos (barras) y gasto (línea).
@@ -2317,7 +2288,8 @@ def _dialog_info():
     if not f:
         return
     st.markdown(f"#### {f['nombre']}")
-    st.caption(f"{f.get('cuenta','')} · ID del anuncio: {f.get('sub','')}")
+    st.caption((f"**{_md(f['producto'])}** · " if f.get("producto") else "")
+               + f"{f.get('cuenta','')} · ID del anuncio: {f.get('sub','')}")
 
     st.markdown(_TABLA_CSS, unsafe_allow_html=True)
     # Solo en celular (en computador ya está en la fila): cifras, mini gráfica, presupuesto
@@ -4132,6 +4104,8 @@ def _inject_css():
     [data-testid="stExpander"] details, div[data-testid="stVerticalBlockBorderWrapper"]{
         background:var(--card) !important; border:1px solid var(--card-brd) !important;
         border-radius:12px !important; }
+    /* Abierto o con el mouse encima, Streamlit le pone un fondo claro: en oscuro no se leía. */
+    [data-testid="stExpander"] summary{ background:transparent !important; }
     [data-testid="stExpander"] summary:hover p{ color:var(--txt) !important; }
     [data-testid="stSidebar"] [data-testid="stExpander"] details{ border-radius:8px !important; }
     [data-testid="stExpander"] [data-testid="stIconMaterial"],
@@ -5022,11 +4996,165 @@ def _panel_apariencia():
         st.rerun()
 
 
+def _n_campanas(campanas) -> str:
+    n, act = len(campanas), sum(any(map(_es_activo, c["anuncios"])) for c in campanas)
+    return (f"{n} campaña{'s' if n != 1 else ''}"
+            + (f", {act} activa{'s' if act != 1 else ''}" if n else ""))
+
+
+def _tabla_campanas(campanas, clasif):
+    """Las campañas, primero las activas, con la forma en que se les puso el producto."""
+    filas = [{"Campaña": c["nombre"] or c["id"], "Cuenta": c["cuenta"],
+              "Activa": "Sí" if any(map(_es_activo, c["anuncios"])) else "No",
+              "Asignación": ("A mano" if c["a_mano"] else
+                             "Coincide con " + " y ".join(map(clasif.nombre, c["candidatos"]))
+                             if c["duda"] else "Por su nombre" if c["candidatos"] else "—")}
+             for c in campanas]
+    filas.sort(key=lambda f: (f["Activa"] == "No", f["Campaña"].lower()))
+    st.dataframe(pd.DataFrame(filas), hide_index=True, use_container_width=True)
+
+
+def _panel_productos():
+    """Crear, editar y borrar productos, y asignar campañas a mano."""
+    clasif = catalogo.Clasificador(_anuncios_vigentes())
+    st.caption("Escribe tus productos y las palabras que usas en el nombre de sus **campañas**. "
+               "La app los reconoce sola, también en las campañas nuevas. No cambia nada en "
+               "Facebook.")
+    for p in clasif.productos:
+        suyas = clasif.de_producto(p["id"])
+        with st.container(border=True, key=f"pr_{p['id']}"):
+            st.markdown(f"**{_md(p['nombre'])}**")
+            st.markdown(f'<div class="rg-s">{_html.escape(", ".join(p["palabras"]))} · '
+                        f'{_n_campanas(suyas)}</div>', unsafe_allow_html=True)
+            if suyas:
+                with st.expander("Ver campañas"):
+                    _tabla_campanas(suyas, clasif)
+            with st.container(horizontal=True, gap="small"):
+                if st.button("Editar", icon=":material/edit:", key=f"pr_ed_{p['id']}"):
+                    _abrir_producto(p)
+                if st.button("Borrar", icon=":material/delete:", key=f"pr_bo_{p['id']}"):
+                    st.session_state["pr_borrar"] = p
+                    _dialog_borrar_producto()
+    if not clasif.productos:
+        st.info("Todavía no tienes productos. Crea el primero con **Nuevo producto**.")
+    if st.button("Nuevo producto", icon=":material/add:", type="primary", key="pr_nuevo"):
+        _abrir_producto({"id": "", "nombre": "", "palabras": []})
+
+    sin = clasif.de_producto(catalogo.SIN)
+    dudas = [c for c in sin if c["duda"]]
+    if dudas:
+        n = len(dudas)
+        st.warning(f"**{n} campaña{'s coinciden' if n != 1 else ' coincide'} con varios "
+                   "productos.** Mientras no elijas uno abajo, cuenta como "
+                   f"«{catalogo.NOMBRE_SIN}»: " + "; ".join(
+                       f"{_md(c['nombre'])} ({_md(' y '.join(map(clasif.nombre, c['candidatos'])))})"
+                       for c in dudas[:5]) + (f" y {n - 5} más." if n > 5 else "."))
+    if sin:
+        with st.expander(f"{catalogo.NOMBRE_SIN} ({_n_campanas(sin)})",
+                         expanded=not clasif.productos):
+            _tabla_campanas(sin, clasif)
+    if clasif.productos and clasif.campanas:
+        _asignar_a_mano(clasif)
+
+
+def _asignar_a_mano(clasif):
+    st.subheader("Asignar a mano")
+    st.caption("Para campañas sin el producto en el nombre, o que coinciden con varios. Lo que "
+               "asignes aquí manda sobre las palabras.")
+    # Primero las dudosas, después las que no tienen producto y luego las demás.
+    orden = sorted(clasif.campanas.values(), key=lambda c: (
+        not c["duda"], c["producto"] != catalogo.SIN,
+        not any(map(_es_activo, c["anuncios"])), c["nombre"].lower()))
+    AUTO = "auto"
+    with st.form("pr_asignar", clear_on_submit=True, border=True):
+        # El final del id distingue las campañas que se llaman igual.
+        elegidas = st.multiselect(
+            "Campañas", [c["id"] for c in orden], key="pr_campanas",
+            placeholder="Elige una o varias",
+            format_func=lambda i: (f"{clasif.campanas[i]['nombre'] or 'Sin nombre'} · "
+                                   f"{clasif.campanas[i]['cuenta']} · …{i[-4:]} · "
+                                   f"{clasif.nombre(clasif.campanas[i]['producto'])}"))
+        destino = st.selectbox(
+            "Producto", [p["id"] for p in clasif.productos] + [catalogo.SIN, AUTO],
+            index=None, placeholder="Elige uno", key="pr_destino",
+            format_func=lambda i: ("Automático (según el nombre)" if i == AUTO
+                                   else clasif.nombre(i)))
+        if st.form_submit_button("Asignar", type="primary"):
+            if not elegidas or not destino:
+                st.error("Elige al menos una campaña y un producto.")
+            else:
+                catalogo.asignar(elegidas, None if destino == AUTO else destino)
+                st.rerun()
+
+
+def _abrir_producto(p):
+    # `n` cambia en cada apertura: los campos empiezan con los valores de ESTE producto.
+    st.session_state["pr_n"] = st.session_state.get("pr_n", 0) + 1
+    st.session_state["pr_edit"] = p
+    _dialog_producto()
+
+
+@st.dialog("Producto", width="medium")
+def _dialog_producto():
+    p, n = st.session_state.get("pr_edit"), st.session_state.get("pr_n")
+    if not p:
+        return
+    nuevo = {"id": p["id"], "nombre": st.text_input(
+        "Nombre", value=p["nombre"], key=f"pr_nom_{n}", max_chars=60,
+        placeholder="Ej.: Tricotín").strip()}
+    nuevo["palabras"] = catalogo.separar(st.text_input(
+        "Palabras en el nombre de la campaña", value=", ".join(p["palabras"]),
+        key=f"pr_pal_{n}", max_chars=300, placeholder="Ej.: tricotin, moldes",
+        help="Sepáralas con comas. Basta con que salga una. No importan las tildes ni las "
+             "mayúsculas, pero debe estar completa: si usas «amigurumi» y «amigurumis», "
+             "escribe las dos. También puedes usar una frase, como «moldes de ropa»."))
+    malos = catalogo.problemas(nuevo)
+    if nuevo["palabras"]:
+        # Vista previa con los demás productos: muestra cómo quedaría todo al guardar.
+        yo = p["id"] or "nuevo"
+        vista = catalogo.Clasificador(
+            _anuncios_vigentes(),
+            [x for x in catalogo.lista() if x["id"] != yo] + [{**nuevo, "id": yo}])
+        suyas = vista.de_producto(yo)
+        dudas = [c for c in vista.campanas.values() if c["duda"] and yo in c["candidatos"]]
+        st.markdown(f"**Vista previa:** {_n_campanas(suyas)}. Pulsa Enter para actualizarla.")
+        if suyas:
+            _tabla_campanas(suyas, vista)
+        if dudas:
+            st.warning("También coinciden con otro producto, así que tendrás que elegir: "
+                       + "; ".join(_md(c["nombre"]) for c in dudas[:5])
+                       + (f" y {len(dudas) - 5} más." if len(dudas) > 5 else "."))
+    if st.button("Guardar", type="primary", key=f"pr_guardar_{n}", width="stretch"):
+        malos = catalogo.guardar(nuevo)
+        if not malos:
+            st.session_state.pop("pr_edit", None)
+            st.rerun()
+        for m in malos:
+            st.error(_md(m))
+    elif nuevo["nombre"] and nuevo["palabras"]:      # mientras escribe, sin regañar por campos vacíos
+        for m in malos:
+            st.caption(_md(m))
+
+
+@st.dialog("Borrar producto")
+def _dialog_borrar_producto():
+    p = st.session_state.get("pr_borrar")
+    if not p:
+        return
+    st.markdown(f"¿Borrar **{_md(p['nombre'])}** de la lista? También se borra lo que le asignaste "
+                "a mano. Tus campañas no cambian.")
+    if st.button("Sí, borrar", type="primary", key="pr_borrar_si", width="stretch"):
+        catalogo.borrar(p["id"])
+        st.session_state.pop("pr_borrar", None)
+        st.rerun()
+
+
 def pagina_configuracion():
     st.title("Configuración")
     st.caption("De dónde entran tus ventas, tus Business de Facebook, la IA y los colores de la app")
-    grupos = st.tabs(["Fuentes de ventas", "Conectar Business", "Reglas de apagado",
-                      "Inteligencia artificial", "Apariencia", "Herramientas"])
+    grupos = st.tabs(["Fuentes de ventas", "Conectar Business", "Productos",
+                      "Reglas de apagado", "Inteligencia artificial", "Apariencia",
+                      "Herramientas"])
 
     # --- Grupo 1: de dónde entran las ventas ---
     with grupos[0]:
@@ -5053,22 +5181,26 @@ def pagina_configuracion():
         with t[1]:
             _panel_cuentas()
 
-    # --- Grupo 3: reglas de apagado (la misma vista de la página Reglas) ---
+    # --- Grupo 3: productos (para filtrar las campañas) ---
     with grupos[2]:
+        _panel_productos()
+
+    # --- Grupo 4: reglas de apagado (la misma vista de la página Reglas) ---
+    with grupos[3]:
         _mis_reglas()
 
-    # --- Grupo 4: IA ---
-    with grupos[3]:
+    # --- Grupo 5: IA ---
+    with grupos[4]:
         st.caption("Conecta el asistente de IA (OpenAI o Anthropic) que responde preguntas "
                    "sobre tus anuncios.")
         _panel_ia()
 
-    # --- Grupo 5: apariencia (paleta y modo) ---
-    with grupos[4]:
+    # --- Grupo 6: apariencia (paleta y modo) ---
+    with grupos[5]:
         _panel_apariencia()
 
-    # --- Grupo 6: herramientas / diagnóstico ---
-    with grupos[5]:
+    # --- Grupo 7: herramientas / diagnóstico ---
+    with grupos[6]:
         t = st.tabs(["Auditoría de ventas", "Limpieza de ventas", "Diagnóstico API"])
         with t[0]:
             _panel_auditoria_ventas()
