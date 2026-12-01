@@ -52,7 +52,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v172 · 2026-12-01"
+APP_VERSION = "v173 · 2026-12-01"
 
 # --------------------------------------------------------------------------- #
 #  Paleta editorial (tema "papel"). Estos colores se usan en los estilos inline
@@ -935,35 +935,112 @@ def _agregar_insights(ad_ids, insights):
     }
 
 
-def _construir_filas(anuncios, nivel, insights, ventas_agg, ahora, falta_gasto=lambda a: False):
-    # Tipo de cambio a USD (todo se muestra en dólares).
-    _rate_cache = {}
+class _Cifras:
+    """Gasto, ventas e ingresos (en USD) de un grupo de anuncios. La tabla y el cuadro de
+    totales usan este mismo cálculo, para que no se contradigan."""
 
-    def _rate(moneda):
+    def __init__(self, insights, ventas_agg, ahora, falta_gasto):
+        self.insights, self.ventas_agg = insights, ventas_agg
+        self.ahora, self.falta_gasto = ahora, falta_gasto
+        self._tasas = {}
+        # Moneda en la que vienen las ventas (Excel/Supabase): 'auto' = la de la cuenta.
+        self.moneda_ventas = db.get_config("moneda_ventas", "auto")
+        # Fuente de ventas del dashboard: excel / gsheets / supabase / todas / meta.
+        self.fuente = db.get_config("fuente_ventas", "todas")
+        # ¿Hay conexión activa a Facebook? Si la hay, el gasto es el REAL de Meta y un
+        # anuncio sin entrega en el período gasta 0 (no se estima, para no inflarlo).
+        try:
+            self.hay_conexion = bool(fb.SDK_DISPONIBLE and fb._conexiones_efectivas())
+        except Exception:
+            self.hay_conexion = False
+
+    def tasa(self, moneda):
+        """Tipo de cambio a USD (todo se muestra en dólares)."""
         moneda = (moneda or "USD").upper()
-        if moneda not in _rate_cache:
-            _rate_cache[moneda] = fx.tasa_a_usd(moneda)
-        return _rate_cache[moneda]
+        if moneda not in self._tasas:
+            self._tasas[moneda] = fx.tasa_a_usd(moneda)
+        return self._tasas[moneda]
 
-    def _ing_usd(por_moneda, fallback):
+    def ing_usd(self, por_moneda, fallback):
         """Convierte un desglose {moneda: total_nativo} a USD usando la tasa de CADA
         moneda. Las ventas cuya moneda quedó desconocida ('?') usan `fallback` (la
         moneda de la cuenta o la configurada). Cada venta se convierte con SU moneda."""
         tot = 0.0
         for mon, val in (por_moneda or {}).items():
-            tot += val * _rate(fallback if mon == "?" else mon)
+            tot += val * self.tasa(fallback if mon == "?" else mon)
         return tot
 
-    # Moneda en la que vienen las ventas (Excel/Supabase): 'auto' = la de la cuenta.
-    moneda_ventas_cfg = db.get_config("moneda_ventas", "auto")
-    # Fuente de ventas del dashboard: excel / gsheets / supabase / todas / meta.
-    fuente_ventas = db.get_config("fuente_ventas", "todas")
-    # ¿Hay conexión activa a Facebook? Si la hay, el gasto es el REAL de Meta y un
-    # anuncio sin entrega en el período gasta 0 (no se estima, para no inflarlo).
-    try:
-        hay_conexion = bool(fb.SDK_DISPONIBLE and fb._conexiones_efectivas())
-    except Exception:
-        hay_conexion = False
+    def grupo(self, ads, estimar=lambda a: True):
+        """Cifras de `ads`, que deben ser de la misma moneda. `estimar(anuncio)`: si se le
+        puede estimar el gasto cuando no hay conexión a Facebook."""
+        # Moneda de la cuenta del grupo y tipo de cambio a USD.
+        moneda = ads[0].get("cuenta_moneda") or "USD"
+        rate_c = self.tasa(moneda)
+        moneda_v = moneda if self.moneda_ventas == "auto" else self.moneda_ventas
+        rate_v = self.tasa(moneda_v)
+
+        # Insights vienen SIEMPRE a nivel anuncio (una sola llamada) y se SUMAN por
+        # grupo (conjunto/campaña) aquí en Python -> cambiar de vista es instantáneo
+        # y no dispara llamados nuevos a Facebook.
+        ins = _agregar_insights([x["ad_id"] for x in ads], self.insights)
+
+        # Fuente de ventas: tus fuentes (ya filtradas en ventas_agg) o Meta (pixel).
+        if self.fuente == "meta":
+            num = int(ins.get("compras") or 0)
+            ingresos_nat = float(ins.get("compras_valor") or 0.0)
+            ingresos = ingresos_nat * rate_c  # compras de Meta vienen en moneda de la cuenta
+        else:
+            ventas = [self.ventas_agg.get(x["ad_id"], {}) for x in ads]
+            num = sum(v.get("num_ventas", 0) for v in ventas)
+            ingresos_nat = sum(v.get("ingreso_total", 0.0) for v in ventas)
+            # Cada venta se convierte con SU moneda (país). moneda_v es el respaldo
+            # para las ventas cuya moneda no se pudo determinar ('?').
+            por_moneda = {}
+            for v in ventas:
+                for mon, val in (v.get("por_moneda") or {}).items():
+                    por_moneda[mon] = por_moneda.get(mon, 0.0) + val
+            ingresos = (self.ing_usd(por_moneda, moneda_v) if por_moneda
+                        else ingresos_nat * rate_v)  # -> USD
+
+        # Equivalente en pesos colombianos (COP) del ingreso, como referencia bajo el
+        # valor en USD. Solo para ventas propias (Supabase/Sheets), no para Meta.
+        rate_cop = self.tasa("COP") or 0.0
+        ingresos_cop = (ingresos / rate_cop
+                        if (self.fuente != "meta" and rate_cop and ingresos) else None)
+
+        spend_nat = ins.get("spend")
+        if spend_nat is not None:
+            gasto_nat = spend_nat
+        elif self.hay_conexion:
+            # Con conexión activa: sin fila de insights = sin entrega = gasto 0.
+            # (Antes se estimaba desde el presupuesto e inflaba el total.)
+            gasto_nat = 0.0
+        else:
+            # Sin conexión a Facebook: mostramos un gasto estimado desde el presupuesto.
+            gasto_nat = sum((calculos.metricas_periodo_actual(x["ad_id"], self.ahora) or {}).get(
+                "gasto_estimado", 0.0) for x in ads if estimar(x))
+        return {
+            "moneda": moneda, "rate_c": rate_c, "moneda_v": moneda_v, "ins": ins,
+            "num": num, "ingresos_nat": ingresos_nat, "ingresos": ingresos,
+            "ingresos_cop": ingresos_cop, "conv": ins.get("conversaciones"),
+            "gasto_nat": gasto_nat, "gasto": gasto_nat * rate_c,
+            # La cuenta falló y no hay nada guardado: el gasto NO es 0, no se conoce (se ve "—").
+            "sin_gasto": self.hay_conexion and any(
+                str(x["ad_id"]) not in self.insights and self.falta_gasto(x) for x in ads)}
+
+    def por_cuenta(self, anuncios):
+        """Las cifras sumadas por cuenta, para el cuadro de totales. No arma las filas de la
+        tabla (períodos, gráficas…): sumar toda la historia de anuncios sería muy lento."""
+        cuentas = {}
+        for a in anuncios:
+            cuentas.setdefault((a.get("cuenta_id"), a.get("cuenta_moneda")), []).append(a)
+        # Un anuncio apagado no gasta: sin conexión, solo se estima el gasto de los activos.
+        return [self.grupo(ads, estimar=_es_activo) for ads in cuentas.values()]
+
+
+def _construir_filas(anuncios, nivel, cifras):
+    insights, ahora = cifras.insights, cifras.ahora
+    hay_conexion, _ing_usd = cifras.hay_conexion, cifras.ing_usd
 
     # Facturación diaria por anuncio de los últimos 7 días (una sola consulta),
     # para el mini gráfico de barras "salud/facturación 7d" de cada fila.
@@ -1001,37 +1078,10 @@ def _construir_filas(anuncios, nivel, insights, ventas_agg, ahora, falta_gasto=l
     filas = []
     for gkey, g in grupos.items():
         ads = g["ads"]
-        # Moneda de la cuenta del grupo y tipo de cambio a USD.
-        moneda_cuenta = ads[0].get("cuenta_moneda") or "USD"
-        rate_c = _rate(moneda_cuenta)
-        moneda_v = moneda_cuenta if moneda_ventas_cfg == "auto" else moneda_ventas_cfg
-        rate_v = _rate(moneda_v)
-
-        # Insights vienen SIEMPRE a nivel anuncio (una sola llamada) y se SUMAN por
-        # grupo (conjunto/campaña) aquí en Python -> cambiar de vista es instantáneo
-        # y no dispara llamados nuevos a Facebook.
-        ins = _agregar_insights([x["ad_id"] for x in ads], insights)
-
-        # Fuente de ventas: tus fuentes (ya filtradas en ventas_agg) o Meta (pixel).
-        if fuente_ventas == "meta":
-            num = int(ins.get("compras") or 0)
-            ingresos_nat = float(ins.get("compras_valor") or 0.0)
-            ingresos = ingresos_nat * rate_c  # compras de Meta vienen en moneda de la cuenta
-        else:
-            num = sum(ventas_agg.get(x["ad_id"], {}).get("num_ventas", 0) for x in ads)
-            ingresos_nat = sum(ventas_agg.get(x["ad_id"], {}).get("ingreso_total", 0.0) for x in ads)
-            # Cada venta se convierte con SU moneda (país). moneda_v es el respaldo
-            # para las ventas cuya moneda no se pudo determinar ('?').
-            _pm = {}
-            for x in ads:
-                for mon, val in (ventas_agg.get(x["ad_id"], {}).get("por_moneda") or {}).items():
-                    _pm[mon] = _pm.get(mon, 0.0) + val
-            ingresos = _ing_usd(_pm, moneda_v) if _pm else ingresos_nat * rate_v  # -> USD
-
-        # Equivalente en pesos colombianos (COP) del ingreso, como referencia bajo el
-        # valor en USD. Solo para ventas propias (Supabase/Sheets), no para Meta.
-        _rcop = _rate("COP") or 0.0
-        ingresos_cop = (ingresos / _rcop) if (fuente_ventas != "meta" and _rcop and ingresos) else None
+        v = cifras.grupo(ads)
+        ins, rate_c, moneda_cuenta, moneda_v = v["ins"], v["rate_c"], v["moneda"], v["moneda_v"]
+        num, ingresos, ingresos_nat = v["num"], v["ingresos"], v["ingresos_nat"]
+        gasto, gasto_nat = v["gasto"], v["gasto_nat"]
 
         if nivel == "campaign":
             # ¿CBO? (presupuesto a nivel CAMPAÑA). Si lo es, el presupuesto es UNO
@@ -1058,21 +1108,6 @@ def _construir_filas(anuncios, nivel, insights, ventas_agg, ahora, falta_gasto=l
 
         spend_nat = ins.get("spend")
         spend = (spend_nat * rate_c) if spend_nat is not None else None
-        if spend_nat is not None:
-            gasto_nat = spend_nat
-        elif hay_conexion:
-            # Con conexión activa: sin fila de insights = sin entrega = gasto 0.
-            # (Antes se estimaba desde el presupuesto e inflaba el total.)
-            gasto_nat = 0.0
-        else:
-            # Sin conexión a Facebook: mostramos un gasto estimado desde el presupuesto.
-            gasto_nat = sum((calculos.metricas_periodo_actual(x["ad_id"], ahora) or {}).get(
-                "gasto_estimado", 0.0) for x in ads)
-        gasto = gasto_nat * rate_c
-        # La cuenta falló y no hay nada guardado: el gasto NO es 0, no se conoce (se ve "—").
-        sin_gasto = hay_conexion and any(
-            str(x["ad_id"]) not in insights and falta_gasto(x) for x in ads)
-
         cpm = (ins.get("cpm") * rate_c) if ins.get("cpm") is not None else None
         costo_conv_nat = ins.get("costo_conversacion")
         costo_conv = (costo_conv_nat * rate_c) if costo_conv_nat is not None else None
@@ -1167,9 +1202,9 @@ def _construir_filas(anuncios, nivel, insights, ventas_agg, ahora, falta_gasto=l
             "pct": (spend / presupuesto * 100) if (spend is not None and presupuesto) else None,
             "cpm": cpm, "ctr": ins.get("ctr"), "costo_venta": costo_venta,
             "num": num, "ingresos": ingresos, "ingresos_nat": ingresos_nat,
-            "ingresos_cop": ingresos_cop,
+            "ingresos_cop": v["ingresos_cop"],
             "ganancia": ingresos - (gasto or 0.0), "roas": roas,
-            "sin_gasto": sin_gasto, "estimado": spend is None and not hay_conexion,
+            "sin_gasto": v["sin_gasto"], "estimado": spend is None and not hay_conexion,
             "creado": rep.get("fecha_creacion"), "ult_mod": inicio_mod,
             "num_cambios": _ncambios, "ult_mod_ts": _ultmod_ts,
             "roas_mod": roas_mod, "ingresos_mod": imod_usd,
@@ -1504,12 +1539,7 @@ def seccion_vista_general():
     _cx_ids = {str(c["id"]) for c in db.obtener_conexiones()}
     todos = [a for a in todos
              if a.get("conexion_id") in (None, 0, "0") or str(a.get("conexion_id")) in _cx_ids]
-    if filtro == "Activos":
-        anuncios = [a for a in todos if _es_activo(a)]
-    elif filtro == "Apagados":
-        anuncios = [a for a in todos if not _es_activo(a)]
-    else:
-        anuncios = todos
+    anuncios = todos
     if business_sel:
         conexiones = db.obtener_conexiones()
         anuncios = [a for a in anuncios
@@ -1558,8 +1588,6 @@ def seccion_vista_general():
             return all(w in blob for w in palabras)
         anuncios = [a for a in anuncios if _match_busqueda(a)]
 
-    fuente = db.get_config("fuente_ventas", "todas")
-
     if not anuncios:
         st.info("No hay datos para este filtro. Cambia los filtros o pulsa **Recargar Facebook** "
                 "para traer los anuncios de Facebook.")
@@ -1571,8 +1599,14 @@ def seccion_vista_general():
     fuente = db.get_config("fuente_ventas", "todas")
     ventas_agg = db.ventas_agg_por_ad(cutoff, hasta_dt,
                                       fuente if fuente != "meta" else "todas")
-    filas = _construir_filas(anuncios, nivel, insights, ventas_agg, ahora,
-                             _insights_cache.quienes_faltan(date_preset, "ad", since, until))
+    cifras = _Cifras(insights, ventas_agg, ahora,
+                     _insights_cache.quienes_faltan(date_preset, "ad", since, until))
+    # El cuadro de totales suma encendidos Y apagados: un anuncio que apagaste hoy también
+    # gastó y vendió hoy. "Estado" solo elige qué filas se ven en la tabla.
+    totales = cifras.por_cuenta(anuncios)
+    if filtro != "Todos":
+        anuncios = [a for a in anuncios if _es_activo(a) == (filtro == "Activos")]
+    filas = _construir_filas(anuncios, nivel, cifras)
 
     # Ventas realmente SIN ad_id (POST ID vacío), SIEMPRE dentro del rango de fechas
     # (ventas_agg ya viene filtrado por cutoff/hasta). Se suman al total. Las ventas
@@ -1618,7 +1652,11 @@ def seccion_vista_general():
                       "Sus filas muestran «—», y la ganancia y el ROAS totales **no están completos**.") if _hay_conexion_fb() else ""
     if aviso:
         st.warning(aviso)
-    _render_totales(filas, sin_adid)
+    fechas = rango_lbl
+    if since:       # calendario: las fechas elegidas (hasta_dt es el día siguiente al último)
+        fechas = " a ".join(dict.fromkeys(
+            d.strftime("%d/%m/%Y") for d in (cutoff, hasta_dt - timedelta(days=1))))
+    _render_totales(totales, sin_adid, fechas, con_filtros=bool(_filtro_acota or business_sel))
 
     # Solo mostramos aviso si Facebook frenó (el gasto puede quedar corto). La frescura
     # rutinaria del gasto ya no se muestra (ruido); el botón ↻ Actualizar la refresca.
@@ -1647,6 +1685,10 @@ def seccion_vista_general():
                 "hay conexión activa: agrega un token en **Configuración → Conectar Business** y pulsa "
                 "**Recargar Facebook**. Mientras tanto el gasto es estimado.")
 
+    if not filas:
+        st.info(f"No hay anuncios {filtro.lower()} con estos filtros. El cuadro de arriba suma "
+                "encendidos y apagados. Para verlos en la tabla, elige **Todos** en Estado.")
+        return
     filas = _ordenar_filas(filas)
     st.markdown(_TABLA_CSS, unsafe_allow_html=True)
     _barra_acciones_conjunto(filas)
@@ -1671,8 +1713,8 @@ def seccion_vista_general():
 # Paginación de la tabla. Sin ella, "Apagados" (o "Todos") dibujaba TODOS los anuncios
 # de la historia: cientos de filas con casilla, interruptor, 3 botones y mini gráfico.
 # El navegador tardaba más de un minuto en pintarlas y, mientras tanto, ningún botón
-# respondía (Info, Presupuesto, Duplicar, el interruptor). Los totales de arriba siguen
-# calculándose con TODAS las filas; solo se dibujan las de la página actual.
+# respondía (Info, Presupuesto, Duplicar, el interruptor). Los totales de arriba no
+# dependen de la página ni de "Estado"; aquí solo se eligen las filas que se dibujan.
 _TAMANOS_PAGINA = [25, 50, 100]
 
 
@@ -1756,8 +1798,9 @@ def _cuadre_ventas(todos, ventas_agg, filas, rango_lbl, cutoff=None, hasta=None)
             "(solo esta fecha). Se reparten así:\n\n"
             f"- **{mostradas}** se muestran en la tabla (anuncios visibles).\n"
             f"- **{sin_id}** sin AD ID (fila vacía) — sí van en el total.\n"
-            f"- **{ocultas}** ocultas por filtros (Estado/País/Cuenta/Buscar): existen "
-            "pero no pasan el filtro. Pon **Estado = Todos** y **País = Todos**.\n"
+            f"- **{ocultas}** ocultas en la tabla por filtros (Estado/País/Cuenta/Buscar). "
+            "Las que oculta **Estado** sí suman en el cuadro de totales. Para ver todas, "
+            "pon **Estado = Todos** y quita los demás filtros.\n"
             f"- **{huerfanas}** huérfanas: su ID no coincide con ningún anuncio cargado "
             "(el anuncio es de una cuenta/token que no está conectado, o fue borrado). "
             "Conecta/recarga esa cuenta para atribuirlas.")
@@ -1783,7 +1826,8 @@ def _cuadre_ventas(todos, ventas_agg, filas, rango_lbl, cutoff=None, hasta=None)
                    "**Configuración → Fuentes de ventas → Excel → Limpieza de ventas**.")
 
 
-def _render_totales(filas, sin_adid=None):
+def _render_totales(filas, sin_adid, rango, con_filtros=False):
+    """El cuadro de totales. `filas`: las cifras por cuenta (ver _Cifras.por_cuenta)."""
     gasto = sum(f["gasto"] or 0 for f in filas)
     ingresos = sum(f["ingresos"] or 0 for f in filas)
     num = sum(f["num"] or 0 for f in filas)
@@ -1854,7 +1898,7 @@ def _render_totales(filas, sin_adid=None):
             v_gan = v_gas = v_roas = v_cv = "—"
             m_gan = m_gas = m_roas = m_cv = "Sin dato"
         else:
-            de = f"falta el gasto de {faltan} fila{'s' if faltan != 1 else ''}"
+            de = f"falta el gasto de {faltan} cuenta{'s' if faltan != 1 else ''}"
             m_gan = m_roas = f"Como máximo: {de}"
             m_gas = m_cv = f"Como mínimo: {de}"
     arriba = (
@@ -1870,6 +1914,8 @@ def _render_totales(filas, sin_adid=None):
         + _celda("Costo por conversación", v_cc, m_cc))
     st.markdown(f'<div class="caja"><div class="caja-f uno">{arriba}</div>'
                 f'<div class="caja-f dos">{abajo}</div></div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="caja-m">{rango} · Encendidos y apagados'
+                f'{" · Con tus filtros" if con_filtros else ""}</div>', unsafe_allow_html=True)
 
     # Nota chica de ventas sin ad_id (van incluidas en el total de arriba).
     if sa_num:
