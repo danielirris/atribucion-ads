@@ -680,7 +680,12 @@ def revisar() -> dict:
         estado["error"] = f"La revisión falló ({type(e).__name__})."
     try:
         db.set_config("reglas_estado", json.dumps(estado, ensure_ascii=False))
-        print(f"[reglas] {estado['error'] or json.dumps(estado.get('cuenta', {}))}", flush=True)
+        sin = estado["cuentas_sin_dato"]
+        nota = "" if not sin else " · SIN DATO: " + "; ".join(
+            f"{x['nombre']}: {x['motivo']}" for x in sin[:5])
+        if len(sin) > 5:
+            nota += f" y {len(sin) - 5} más"
+        print(f"[reglas] {estado['error'] or json.dumps(estado.get('cuenta', {}))}{nota}", flush=True)
     except Exception:
         pass
     finally:
@@ -693,7 +698,7 @@ def _revisar(estado) -> None:
     if not (fb.SDK_DISPONIBLE and fb._conexiones_efectivas()):
         estado["error"] = "No hay una conexión de Facebook activa."
         return
-    if fb._throttled_reciente():
+    if fb._freno_general_reciente():      # el límite de una sola cuenta no frena a las demás
         estado["error"] = "Facebook pidió ir más despacio: se revisa en la próxima vuelta."
         return
     descarga = fb.descargar_dias((ahora.date() - timedelta(days=DIAS_ATRAS)).isoformat(),
@@ -701,9 +706,7 @@ def _revisar(estado) -> None:
     estado["cuentas_sin_dato"] = [{"nombre": f["nombre"], "motivo": f["motivo"]}
                                   for f in descarga["fallos"]]
     if not descarga["partes"]:
-        motivos = "; ".join(dict.fromkeys(f["motivo"] for f in descarga["fallos"]))
-        estado["error"] = "Facebook no entregó el gasto de ninguna cuenta." + (
-            f" Motivo: {motivos}." if motivos else "")
+        estado["error"] = "Facebook no entregó el gasto de ninguna cuenta."
         return
     ctx = _Contexto(ahora, descarga)
     salud = salud_ventas(ctx.ventas, set(ctx.por_id), ctx.fuente, ahora, aj["cobertura_min"])

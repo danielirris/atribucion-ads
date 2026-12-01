@@ -52,7 +52,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v171 · 2026-12-01"
+APP_VERSION = "v172 · 2026-12-01"
 
 # --------------------------------------------------------------------------- #
 #  Paleta editorial (tema "papel"). Estos colores se usan en los estilos inline
@@ -450,6 +450,15 @@ def _nombres(items, maximo=4) -> str:
     vistos = list(dict.fromkeys(re.sub(r"([\\\\`*_\[\]$~<>])", r"\\\1", str(x["nombre"])) for x in items))
     extra = len(vistos) - maximo
     return ", ".join(vistos[:maximo]) + (f" y {extra} más" if extra > 0 else "")
+
+
+def _por_motivo(items) -> str:
+    """[{nombre, motivo}] en Markdown, juntando las cuentas con el mismo motivo:
+    "**A, B:** motivo. **C:** otro motivo."."""
+    grupos = {}
+    for x in items:
+        grupos.setdefault(x["motivo"], []).append(x)
+    return " ".join(f"**{_nombres(v)}:** {m}." for m, v in grupos.items())
 
 
 def _aviso_fb(llamadas, si_falta, reintento="Pulsa **Actualizar cifras** para reintentar.") -> str:
@@ -5487,7 +5496,8 @@ def _reglas_estado(est):
         return
     if est.get("error"):
         # Lo demás (datos, conteos) es de la última revisión completa: sus avisos ya no aplican.
-        st.warning(f"{est['error']} Puede que falten avisos nuevos.")
+        detalle = _por_motivo(est.get("cuentas_sin_dato") or [])
+        st.warning(f"{est['error']} {detalle} Puede que falten avisos nuevos.")
         return
     activas = [r for r in reglas.lista() if r["activa"]]
     bloqueos = (est.get("salud") or {}).get("bloqueos", [])
@@ -5499,9 +5509,8 @@ def _reglas_estado(est):
                        "quedan con dudas.")
     sin = est.get("cuentas_sin_dato") or []
     if sin:
-        motivos = "; ".join(dict.fromkeys(x["motivo"] for x in sin))
-        st.warning(f"**No se revisó {_nombres(sin)}**, porque Facebook no entregó su gasto. "
-                   f"Motivo: {motivos}.")
+        st.warning("No se revisaron estas cuentas, porque Facebook no entregó su gasto. "
+                   + _por_motivo(sin))
 
 
 # ---- Mis reglas (también en Configuración) ----
@@ -5971,6 +5980,16 @@ def _panel_diagnostico_api():
     uso = est.get("uso_api")
     st.caption(f"Uso API reportado por Facebook: **{uso if uso is not None else '—'}%** · "
                f"Cuentas: {est.get('num_cuentas', 0)} · Conexiones: {est.get('num_conexiones', 0)}")
+
+    # Cuentas que llegaron al límite: la app no las consulta hasta la hora que sale aquí.
+    espera = fb.cuentas_en_espera()
+    if espera:
+        st.markdown("**Cuentas en espera:** la app las volverá a consultar después de esta hora. "
+                    "«todas» pausa todas las lecturas de la cuenta. Si sale otro nombre, solo "
+                    "se pausa esa consulta.")
+        st.dataframe(pd.DataFrame([{"Cuenta": x["nombre"], "Consulta": x["consulta"],
+                                    "Motivo": x["motivo"], "Hasta": x["hasta"]} for x in espera]),
+                     hide_index=True, use_container_width=True)
 
     # Cambios de presupuesto en cola (por el límite de Facebook): se reintentan solos.
     pend = fb.pendientes_presupuesto()

@@ -23,6 +23,7 @@ import os
 import re
 import threading
 import traceback
+from datetime import timedelta
 from typing import Optional
 
 import config
@@ -79,6 +80,7 @@ ESTADO = {
     "uso_api": None,        # % de uso máx. reportado por Facebook (0-100)
     "throttled": False,     # True si Facebook nos frenó en el último ciclo
     "throttled_ts": None,   # cuándo fue el último freno (para que el aviso se limpie solo)
+    "freno_general_ts": None,  # último freno de TODA una conexión (no de una sola cuenta)
     "llamados_ciclo": 0,    # llamados a Facebook en el último ciclo
     "pendientes_presupuesto": 0,  # cambios de presupuesto en cola por el límite
     "mensajes": [],
@@ -92,6 +94,17 @@ UMBRAL_USO = int(os.getenv("FB_UMBRAL_USO", "80"))
 # Códigos de error de Facebook que significan "vas muy rápido / límite".
 _RATE_LIMIT_CODES = {4, 17, 32, 613, 80000, 80001, 80002, 80003, 80004,
                      80005, 80006, 80008, 80009, 80014}
+# Estos límites son de UNA cuenta publicitaria: las demás se pueden seguir consultando.
+# https://developers.facebook.com/docs/graph-api/overview/rate-limiting/
+_LIMITES_DE_CUENTA = {80000, 80003, 80004, 80014}
+ESPERA_LIMITE_MIN = 12      # cuánto se espera si Facebook no dice cuánto
+
+
+def _es_limite_de_cuenta(e) -> bool:
+    try:
+        return int(e.api_error_code()) in _LIMITES_DE_CUENTA
+    except Exception:
+        return False
 
 
 def _es_rate_limit(e) -> bool:
@@ -106,8 +119,10 @@ def _es_rate_limit(e) -> bool:
             or "too many calls" in txt or "#80004" in txt or "user request limit" in txt)
 
 
-def _uso_de_headers(headers) -> Optional[int]:
-    """Extrae el % de uso máximo del header x-business-use-case-usage (0-100)."""
+def _uso_de_headers(headers, campos=("call_count", "total_cputime", "total_time",
+                                     "acc_id_util_pct")) -> Optional[int]:
+    """El valor más alto de `campos` en el header de uso de Facebook. Por defecto, el % de
+    uso (0-100)."""
     import json
     try:
         raw = None
@@ -120,12 +135,12 @@ def _uso_de_headers(headers) -> Optional[int]:
             return None
         data = json.loads(raw)
         maxp = 0
-        vals = data.values() if isinstance(data, dict) else [data]
+        # x-business-use-case-usage trae listas por cuenta; x-ad-account-usage, los datos directos.
+        vals = [data, *data.values()] if isinstance(data, dict) else [data]
         for lst in vals:
             for item in (lst if isinstance(lst, list) else [lst]):
                 if isinstance(item, dict):
-                    for kk in ("call_count", "total_cputime", "total_time",
-                               "acc_id_util_pct"):
+                    for kk in campos:
                         try:
                             maxp = max(maxp, int(item.get(kk, 0) or 0))
                         except Exception:
@@ -140,6 +155,15 @@ def _uso_de_error(e) -> Optional[int]:
         return _uso_de_headers(e.http_headers())
     except Exception:
         return None
+
+
+def _espera_de_error(e) -> Optional[int]:
+    """Minutos que Facebook pide esperar, o None si no lo dice."""
+    try:
+        minutos = _uso_de_headers(e.http_headers(), ("estimated_time_to_regain_access",))
+    except Exception:
+        return None
+    return min(minutos, 24 * 60) if minutos and minutos > 0 else None
 
 
 def _dormir(seg: float) -> None:
@@ -159,29 +183,90 @@ def _reiniciar_ciclo() -> None:
         ESTADO["throttled"] = False
 
 
-def _marcar_throttle(e, nombre_cuenta: str) -> None:
-    uso = _uso_de_error(e)
-    _set_estado(throttled=True, throttled_ts=db.ahora(),
+# Cuentas que llegaron a su límite y hasta cuándo no se consultan:
+# {(conexión, cuenta, consulta): {"nombre", "motivo", "hasta"}}. Si Facebook dice cuánto
+# esperar, la pausa vale para toda la cuenta (consulta=None). Si no lo dice, solo para la
+# consulta que falló, porque las demás pueden tener otro cupo. Nunca frena los cambios que
+# hace el usuario (presupuesto, encender, duplicar). Está en memoria: se borra al reiniciar.
+_PAUSAS: dict = {}
+_PAUSAS_LOCK = threading.Lock()
+
+
+def _hora_pausa(hasta) -> str:
+    return hasta.strftime("%H:%M" if hasta.date() == db.ahora().date() else "%d/%m %H:%M")
+
+
+def _pausa(con, cta, consulta: str) -> Optional[str]:
+    """Por qué no se debe consultar esta cuenta ahora, o None si se puede."""
+    ahora = db.ahora()
+    with _PAUSAS_LOCK:
+        for clave in ((con["id"], cta["act_id"], None), (con["id"], cta["act_id"], consulta)):
+            p = _PAUSAS.get(clave)
+            if p and p["hasta"] > ahora:
+                return f"{p['motivo']}, en espera hasta las {_hora_pausa(p['hasta'])}"
+            _PAUSAS.pop(clave, None)
+    return None
+
+
+def cuentas_en_espera() -> list:
+    """Pausas vigentes, para el diagnóstico: [{"nombre", "consulta", "motivo", "hasta"}]."""
+    ahora = db.ahora()
+    with _PAUSAS_LOCK:
+        return sorted(({"nombre": p["nombre"], "consulta": consulta or "todas",
+                        "motivo": p["motivo"], "hasta": _hora_pausa(p["hasta"])}
+                       for (_con, _act, consulta), p in _PAUSAS.items() if p["hasta"] > ahora),
+                      key=lambda x: (x["nombre"], x["consulta"]))
+
+
+def _marcar_throttle(e, con, cta, consulta: str) -> bool:
+    """Anota un límite de Facebook. Si es de UNA cuenta, la pone en espera y devuelve True:
+    se puede seguir con las demás. Si no (o si falló la conexión: cta=None), devuelve False:
+    hay que dejar de consultar esa conexión."""
+    uso, minutos, ahora = _uso_de_error(e), _espera_de_error(e), db.ahora()
+    de_cuenta = bool(cta) and _es_limite_de_cuenta(e)
+    nombre, motivo = (cta["name"] if cta else con["alias"]), motivo_seguro(e)
+    if de_cuenta:
+        hasta = ahora + timedelta(minutes=minutos or ESPERA_LIMITE_MIN)
+        clave = (con["id"], cta["act_id"], None if minutos else consulta)
+        with _PAUSAS_LOCK:
+            previa = _PAUSAS.get(clave)
+            if not previa or previa["hasta"] < hasta:
+                _PAUSAS[clave] = {"nombre": nombre, "motivo": motivo, "hasta": hasta}
+        sigue = f"En espera hasta las {_hora_pausa(hasta)}; sigo con las demás cuentas."
+    else:
+        _set_estado(freno_general_ts=ahora)
+        sigue = "Salto el resto de esta conexión."
+    _set_estado(throttled=True, throttled_ts=ahora,
                 uso_api=(uso if uso is not None else ESTADO.get("uso_api")),
-                ultimo_error=("Facebook aplicó su límite de frecuencia; "
-                              "bajando el ritmo y reintentando en el próximo ciclo."))
-    _log(f"Límite de Facebook en {nombre_cuenta} "
-         f"(uso {uso if uso is not None else '?'}%). Salto el resto de esta conexión.")
+                ultimo_error=f"Facebook aplicó su límite de uso en {nombre}.")
+    texto = (f"Límite de Facebook en {nombre} (consulta: {consulta}; {motivo}; "
+             f"uso {uso if uso is not None else '?'}%; "
+             f"espera pedida: {f'{minutos} min' if minutos else 'no la dice'}). {sigue}")
+    _log(texto)
+    print(f"[facebook] {texto}", flush=True)      # para verlo en los registros del servidor
+    return de_cuenta
+
+
+def _hace_poco(ts, minutos: int) -> bool:
+    try:
+        return bool(ts) and (db.ahora() - ts).total_seconds() < minutos * 60
+    except Exception:
+        return True
 
 
 def _throttled_reciente(minutos: int = 12) -> bool:
     """True solo si hubo un freno de Facebook en los últimos `minutos`.
     Así el aviso de la UI se limpia solo cuando ya se recuperó."""
     with _ESTADO_LOCK:
-        if not ESTADO.get("throttled"):
-            return False
-        ts = ESTADO.get("throttled_ts")
-    if not ts:
-        return False
-    try:
-        return (db.ahora() - ts).total_seconds() < minutos * 60
-    except Exception:
-        return True
+        ts = ESTADO.get("throttled_ts") if ESTADO.get("throttled") else None
+    return _hace_poco(ts, minutos)
+
+
+def _freno_general_reciente(minutos: int = 12) -> bool:
+    """Como `_throttled_reciente`, pero sin contar los límites de una sola cuenta."""
+    with _ESTADO_LOCK:
+        ts = ESTADO.get("freno_general_ts")
+    return _hace_poco(ts, minutos)
 
 _POLLING_THREAD = None
 _POLLING_STOP = threading.Event()
@@ -358,24 +443,31 @@ def cargar_todo(abrir_periodos: bool = True) -> dict:
     total_cuentas = 0
     ids_vistos = []
     errores = []
+    # Lo que no se pudo leer no se marca como apagado: no saber no es lo mismo que apagado.
+    cuentas_leidas, cuentas_sin_leer, conexiones_sin_leer = set(), set(), set()
 
     for con in cons:
         try:
             api = _api_desde(con["token"], con["app_id"], con["app_secret"])
         except Exception as e:
             errores.append(f"{con['alias']}: {e}")
+            conexiones_sin_leer.add(con["id"])
             continue
 
         try:
             cuentas = _descubrir_cuentas(api, con.get("env_account"))
         except FacebookRequestError as e:
             err = _fmt_fb_error(e)
+            if _es_rate_limit(e):
+                _marcar_throttle(e, con, None, "cuentas")
             errores.append(f"{con['alias']}: {err}")
+            conexiones_sin_leer.add(con["id"])
             if con["id"] != ENV_CONEXION_ID:
                 db.actualizar_conexion(con["id"], ultimo_error=err)
             continue
         except Exception as e:
             errores.append(f"{con['alias']}: {e}")
+            conexiones_sin_leer.add(con["id"])
             continue
 
         total_cuentas += len(cuentas)
@@ -383,11 +475,17 @@ def cargar_todo(abrir_periodos: bool = True) -> dict:
         cache_camp = {}
 
         for idx, cta in enumerate(cuentas):
+            en_espera = _pausa(con, cta, "anuncios")
+            if en_espera:
+                errores.append(f"{con['alias']}/{cta['name']}: {en_espera}")
+                cuentas_sin_leer.add(cta["act_id"])
+                continue
             if idx:
                 _dormir(STAGGER_SEG)  # espaciar cuentas (control de ritmo)
             try:
                 _contar_llamado()
-                ads = AdAccount(cta["act_id"], api=api).get_ads(
+                # list(): lee aquí TODAS las páginas. Si una falla, se salta la cuenta entera.
+                ads = list(AdAccount(cta["act_id"], api=api).get_ads(
                     params={"effective_status": ["ACTIVE", "PAUSED",
                                                  "ADSET_PAUSED", "CAMPAIGN_PAUSED"],
                             "limit": 500},
@@ -397,18 +495,28 @@ def cargar_todo(abrir_periodos: bool = True) -> dict:
                         # Presupuesto y país (targeting) VIENEN aquí mismo, para NO
                         # hacer un llamado extra por cada conjunto (evita el rate limit).
                         "adset{name,daily_budget,targeting}"],
-                )
+                ))
             except FacebookRequestError as e:
+                cuentas_sin_leer.add(cta["act_id"])
                 if _es_rate_limit(e):
-                    _marcar_throttle(e, cta["name"])
                     errores.append(f"{con['alias']}/{cta['name']}: límite de Facebook (reintento luego)")
-                    break  # salto el resto de cuentas de esta conexión este ciclo
+                    if _marcar_throttle(e, con, cta, "anuncios"):
+                        continue
+                    # El límite es de toda la conexión: salto el resto este ciclo.
+                    cuentas_sin_leer.update(c["act_id"] for c in cuentas[idx:])
+                    break
                 errores.append(f"{con['alias']}/{cta['name']}: {_fmt_fb_error(e)}")
                 continue
             except Exception as e:
+                cuentas_sin_leer.add(cta["act_id"])
                 errores.append(f"{con['alias']}/{cta['name']}: {e}")
                 continue
 
+            cuentas_leidas.add(cta["act_id"])
+            # Lecturas extra de presupuesto (una por campaña CBO): al primer límite se dejan
+            # de hacer en esta cuenta. Sin ese dato, se conserva el presupuesto guardado.
+            limites = []
+            sin_extras = bool(_pausa(con, cta, "presupuestos"))
             for ad in ads:
                 ad_id = ad.get(Ad.Field.id)
                 nombre = ad.get(Ad.Field.name) or f"Anuncio {ad_id}"
@@ -443,8 +551,10 @@ def cargar_todo(abrir_periodos: bool = True) -> dict:
                                 "presupuesto": (float(raw_b) / _off) if raw_b not in (None, "") else None,
                                 "pais": (", ".join(pais_nombre(c) for c in codigos[:3]) if codigos else None),
                             }
+                        elif sin_extras or limites:
+                            info = {"presupuesto": None, "pais": None}
                         else:  # respaldo (rara vez): llamado extra
-                            info = _leer_adset_info(adset_id, api, cta.get("moneda"))
+                            info = _leer_adset_info(adset_id, api, cta.get("moneda"), limites)
                         cache_budget[adset_id] = info
                     presupuesto = info.get("presupuesto")
                     pais_pauta = info.get("pais")
@@ -456,8 +566,9 @@ def cargar_todo(abrir_periodos: bool = True) -> dict:
                 if presupuesto is None and campaign_id:
                     if campaign_id in cache_camp:
                         presupuesto = cache_camp[campaign_id]
-                    else:
-                        presupuesto = _leer_campaign_budget(campaign_id, api, cta.get("moneda"))
+                    elif not (sin_extras or limites):
+                        presupuesto = _leer_campaign_budget(campaign_id, api, cta.get("moneda"),
+                                                            limites)
                         cache_camp[campaign_id] = presupuesto
                     if presupuesto is not None:
                         budget_nivel = "campaign"
@@ -492,11 +603,19 @@ def cargar_todo(abrir_periodos: bool = True) -> dict:
                         _log(f"Cambio de presupuesto en '{nombre}': "
                              f"{float(ab['presupuesto']):.2f} → {float(presupuesto):.2f}.")
 
+            if limites:
+                errores.append(f"{con['alias']}/{cta['name']}: límite de Facebook al leer "
+                               "presupuestos de campaña")
+                if not _marcar_throttle(limites[0], con, cta, "presupuestos"):
+                    cuentas_sin_leer.update(c["act_id"] for c in cuentas[idx + 1:])
+                    break
+
         if con["id"] != ENV_CONEXION_ID:
             db.actualizar_conexion(con["id"], ultimo_error=None)
 
     if ids_vistos:
-        db.marcar_inactivos(ids_vistos)
+        # Una cuenta puede llegar por dos conexiones: si una sí la leyó, basta.
+        db.marcar_inactivos(ids_vistos, cuentas_sin_leer - cuentas_leidas, conexiones_sin_leer)
 
     _set_estado(api_ok=(total_ads > 0 or not errores),
                 num_anuncios=total_activos, num_cuentas=total_cuentas,
@@ -583,12 +702,14 @@ def _paises_de_targeting(tg) -> list:
     return out
 
 
-def _leer_adset_info(adset_id: str, api=None, moneda=None) -> dict:
+def _leer_adset_info(adset_id: str, api=None, moneda=None, limites=None) -> dict:
     """
     Lee del conjunto: presupuesto diario (según la moneda: /100 o /1 en zero-decimal)
     y el país donde está PAUTADO (targeting.geo_locations), con nombre completo.
-    Devuelve {"presupuesto": float|None, "pais": str|None}.
+    Devuelve {"presupuesto": float|None, "pais": str|None}. Si Facebook responde con un
+    límite de uso, agrega el error a la lista `limites`.
     """
+    _contar_llamado()
     try:
         adset = AdSet(adset_id, api=api).api_get(
             fields=[AdSet.Field.daily_budget, "targeting"])
@@ -597,7 +718,9 @@ def _leer_adset_info(adset_id: str, api=None, moneda=None) -> dict:
         codigos = _paises_de_targeting(adset.get("targeting"))
         pais = ", ".join(pais_nombre(c) for c in codigos[:3]) if codigos else None
         return {"presupuesto": presupuesto, "pais": pais}
-    except Exception:
+    except Exception as e:
+        if limites is not None and _es_rate_limit(e):
+            limites.append(e)
         return {"presupuesto": None, "pais": None}
 
 
@@ -606,13 +729,18 @@ def _leer_daily_budget_adset(adset_id: str, api=None, moneda=None) -> Optional[f
     return _leer_adset_info(adset_id, api, moneda).get("presupuesto")
 
 
-def _leer_campaign_budget(campaign_id: str, api=None, moneda=None) -> Optional[float]:
-    """Presupuesto diario de la campaña (CBO), según la moneda (centavos o unidades)."""
+def _leer_campaign_budget(campaign_id: str, api=None, moneda=None,
+                          limites=None) -> Optional[float]:
+    """Presupuesto diario de la campaña (CBO), según la moneda (centavos o unidades). Si
+    Facebook responde con un límite de uso, agrega el error a la lista `limites`."""
+    _contar_llamado()
     try:
         camp = Campaign(campaign_id, api=api).api_get(fields=[Campaign.Field.daily_budget])
         raw = camp.get(Campaign.Field.daily_budget)
         return (float(raw) / _offset_moneda(moneda)) if raw is not None else None
-    except Exception:
+    except Exception as e:
+        if limites is not None and _es_rate_limit(e):
+            limites.append(e)
         return None
 
 
@@ -639,10 +767,11 @@ def motivo_seguro(e) -> str:
     return f"no se pudo completar la consulta ({type(e).__name__})"
 
 
-def _descargar_por_cuenta(leer) -> dict:
+def _descargar_por_cuenta(leer, consulta: str) -> dict:
     """Recorre todas las conexiones y cuentas, y devuelve cada cuenta POR SEPARADO junto
     con lo que falló. Así, si una cuenta falla, se sabe cuál es y no se confunde con
     "no gastó nada". `leer(cuenta_api, cta)` hace la consulta y lee TODAS sus páginas.
+    `consulta`: su nombre, para las pausas por límite de uso (ver _PAUSAS).
 
     {"partes": {(conexion_id, act_id): {"nombre", "datos"}},
      "fallos": [{"con", "act", "nombre", "motivo"}]}      (act=None: falló la conexión)"""
@@ -660,7 +789,7 @@ def _descargar_por_cuenta(leer) -> dict:
             cuentas = _descubrir_cuentas(api, con.get("env_account"))
         except Exception as e:
             if _es_rate_limit(e):
-                _marcar_throttle(e, con["alias"])
+                _marcar_throttle(e, con, None, consulta)
             _fallo(con, None, motivo_seguro(e))
             continue
         # Sin error pero sin cuentas: solo es normal si esta conexión nunca trajo anuncios.
@@ -668,19 +797,25 @@ def _descargar_por_cuenta(leer) -> dict:
                                for a in db.obtener_anuncios()):
             _fallo(con, None, "Facebook no devolvió sus cuentas")
         for idx, cta in enumerate(cuentas):
+            en_espera = _pausa(con, cta, consulta)
+            if en_espera:
+                _fallo(con, cta, en_espera)
+                continue
             if idx:
                 _dormir(STAGGER_SEG)  # espaciar cuentas para no golpear el límite
             try:
                 _contar_llamado()
                 datos = leer(AdAccount(cta["act_id"], api=api), cta)
             except Exception as e:
-                if _es_rate_limit(e):
-                    _marcar_throttle(e, cta["name"])
-                    for pendiente in cuentas[idx:]:   # salto el resto de esta conexión
-                        _fallo(con, pendiente, motivo_seguro(e))
-                    break
-                _fallo(con, cta, motivo_seguro(e))
-                continue
+                limite = _es_rate_limit(e)
+                seguir = not limite or _marcar_throttle(e, con, cta, consulta)
+                _fallo(con, cta, (limite and _pausa(con, cta, consulta)) or motivo_seguro(e))
+                if seguir:
+                    continue
+                for pendiente in cuentas[idx + 1:]:   # el límite es de toda la conexión
+                    _fallo(con, pendiente,
+                           f"no se consultó por el {motivo_seguro(e)} en {cta['name']}")
+                break
             res["partes"][(con["id"], cta["act_id"])] = {"nombre": cta["name"], "datos": datos}
     for f in res["fallos"]:
         _log(f"Facebook no entregó datos de {f['nombre']}: {f['motivo']}")
@@ -745,7 +880,7 @@ def descargar_insights(date_preset: str = "today", nivel: str = "ad",
                 "compras": compras, "compras_valor": compras_valor,
             }
         return resultado
-    return _descargar_por_cuenta(leer)
+    return _descargar_por_cuenta(leer, "cifras")
 
 
 def _to_float(v) -> float:
@@ -801,7 +936,7 @@ def descargar_gasto_diario(date_preset: str = "last_7d") -> dict:
             if ad_id and dia:
                 resultado.setdefault(str(ad_id), {})[dia] = _to_float(row.get("spend"))
         return resultado
-    return _descargar_por_cuenta(leer)
+    return _descargar_por_cuenta(leer, "gasto diario")
 
 
 def descargar_dias(desde: str, hasta: str) -> dict:
@@ -821,7 +956,7 @@ def descargar_dias(desde: str, hasta: str) -> dict:
                 resultado.setdefault(str(ad_id), {})[dia] = {
                     "gasto": _to_float(row.get("spend")), "conv": conv}
         return resultado
-    return _descargar_por_cuenta(leer)
+    return _descargar_por_cuenta(leer, "reglas")
 
 
 def descargar_gasto_lifetime(date_preset: str = "maximum") -> dict:
@@ -835,7 +970,7 @@ def descargar_gasto_lifetime(date_preset: str = "maximum") -> dict:
                     params={"level": "ad", "limit": 500, "date_preset": date_preset},
                     fields=["ad_id", "spend"])
                 if row.get("ad_id")}
-    return _descargar_por_cuenta(leer)
+    return _descargar_por_cuenta(leer, "gasto acumulado")
 
 
 def descargar_gasto_por_pais(date_preset: str = "today", time_range: Optional[dict] = None) -> dict:
@@ -852,7 +987,7 @@ def descargar_gasto_por_pais(date_preset: str = "today", time_range: Optional[di
                             **_params_rango(date_preset, time_range)},
                     fields=["spend"])
                 if r.get("country")]
-    return _descargar_por_cuenta(leer)
+    return _descargar_por_cuenta(leer, "gasto por país")
 
 
 # --------------------------------------------------------------------------- #

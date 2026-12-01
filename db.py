@@ -298,19 +298,21 @@ def eliminar_conexion(conexion_id: int) -> None:
         conn.commit()
 
 
-def marcar_inactivos(ids_activos: list) -> None:
-    """Marca como inactivos los anuncios que ya no están en la lista de activos."""
+def marcar_inactivos(ids_activos: list, cuentas_sin_leer=(), conexiones_sin_leer=()) -> None:
+    """Marca como inactivos los anuncios que ya no están en la lista. No toca los de cuentas
+    o conexiones que no se pudieron leer: no se sabe si siguen activos."""
     if ids_activos is None:
         return
+    condiciones, valores = [], []
+    for columna, omitir in (("ad_id", [str(i) for i in ids_activos]),
+                            ("COALESCE(cuenta_id, '')", [str(c) for c in cuentas_sin_leer]),
+                            ("COALESCE(conexion_id, 0)", list(conexiones_sin_leer))):
+        if omitir:
+            condiciones.append(f"{columna} NOT IN ({','.join('?' for _ in omitir)})")
+            valores += omitir
     with _LOCK, _conn() as conn:
-        if ids_activos:
-            placeholders = ",".join("?" for _ in ids_activos)
-            conn.execute(
-                f"UPDATE anuncios SET activo = 0 WHERE ad_id NOT IN ({placeholders})",
-                [str(i) for i in ids_activos],
-            )
-        else:
-            conn.execute("UPDATE anuncios SET activo = 0")
+        conn.execute("UPDATE anuncios SET activo = 0"
+                     + (f" WHERE {' AND '.join(condiciones)}" if condiciones else ""), valores)
         conn.commit()
 
 
