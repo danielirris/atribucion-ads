@@ -174,6 +174,35 @@ def _parse_valor(valor) -> Optional[float]:
 
 
 def sincronizar() -> dict:
+    """Importa las ventas de Supabase y anota si la lectura fue CORRECTA y COMPLETA (ver
+    db.marcar_lectura_ventas)."""
+    if not config.supabase_configurado():
+        return _sincronizar()
+    try:
+        r = _sincronizar()
+    except Exception as e:
+        db.marcar_lectura_ventas(HOJA, False, db.motivo_lectura(e))
+        raise
+    if not r.get("ok"):
+        db.marcar_lectura_ventas(HOJA, False, db.motivo_lectura(r.get("error")))
+    elif r.get("total") is None and r["leidas"] >= 1000:
+        db.marcar_lectura_ventas(HOJA, False, f"entregó {r['leidas']} ventas, pero no dijo cuántas "
+                                              "hay en total: pueden faltar las nuevas")
+    elif (r.get("total") or 0) > r["leidas"]:
+        db.marcar_lectura_ventas(HOJA, False, f"solo entregó {r['leidas']} de {r['total']} ventas: "
+                                              "pueden faltar las nuevas")
+    else:
+        db.marcar_lectura_ventas(HOJA, True)
+    return r
+
+
+def _total_de(respuesta) -> Optional[int]:
+    """Cuántas filas tiene la tabla, según "Content-Range: 0-999/1532". None si no lo dice."""
+    fin = str(respuesta.headers.get("Content-Range") or "").rpartition("/")[2]
+    return int(fin) if fin.isdigit() else None
+
+
+def _sincronizar() -> dict:
     """
     Trae las ventas de Supabase y las inserta en `ventas` (dedup por id).
     Devuelve {ok, insertadas, sin_periodo, error}.
@@ -184,11 +213,15 @@ def sincronizar() -> dict:
     m = get_mapeo()
     url = f"{config.SUPABASE_URL}/rest/v1/{m[K_TABLA]}"
     try:
-        r = requests.get(url, headers=_headers(), params={"select": "*", "limit": 10000}, timeout=30)
+        # count=exact: Supabase dice cuántas hay en total. Su límite por consulta puede ser
+        # menor que el que se pide, y entonces entregaría solo una parte sin dar error.
+        r = requests.get(url, headers={**_headers(), "Prefer": "count=exact"},
+                         params={"select": "*", "limit": 10000}, timeout=30)
         if r.status_code >= 400:
             return {"ok": False, "insertadas": 0, "sin_periodo": 0,
                     "error": f"HTTP {r.status_code}: {r.text[:200]}"}
         filas = r.json()
+        total = _total_de(r)
     except Exception as e:
         return {"ok": False, "insertadas": 0, "sin_periodo": 0, "error": str(e)}
 
@@ -235,5 +268,5 @@ def sincronizar() -> dict:
         insertadas += 1
 
     return {"ok": True, "insertadas": insertadas, "sin_periodo": sin_periodo,
-            "leidas": len(filas), "ya_existian": ya_existian, "sin_valor": sin_valor,
+            "leidas": len(filas), "total": total, "ya_existian": ya_existian, "sin_valor": sin_valor,
             "error": None}

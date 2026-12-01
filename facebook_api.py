@@ -804,6 +804,26 @@ def descargar_gasto_diario(date_preset: str = "last_7d") -> dict:
     return _descargar_por_cuenta(leer)
 
 
+def descargar_dias(desde: str, hasta: str) -> dict:
+    """Gasto y conversaciones por DÍA y por anuncio entre dos fechas (incluidas), separado
+    por cuenta. Lo usan las reglas. SOLO LECTURA: una consulta de insights por cuenta.
+    Los datos de cada cuenta son {ad_id: {"YYYY-MM-DD": {"gasto": nativo, "conv": n}}}."""
+    def leer(cuenta, _cta):
+        resultado: dict = {}
+        for row in cuenta.get_insights(
+                params={"level": "ad", "limit": 500, "time_increment": 1,
+                        "time_range": {"since": desde, "until": hasta}},
+                fields=["ad_id", "spend", "actions"]):
+            ad_id, dia = row.get("ad_id"), row.get("date_start")
+            if ad_id and dia:
+                conv = sum(_to_float(a.get("value")) for a in (row.get("actions") or [])
+                           if a.get("action_type") in MSG_ACTION_TYPES)
+                resultado.setdefault(str(ad_id), {})[dia] = {
+                    "gasto": _to_float(row.get("spend")), "conv": conv}
+        return resultado
+    return _descargar_por_cuenta(leer)
+
+
 def descargar_gasto_lifetime(date_preset: str = "maximum") -> dict:
     """Gasto ACUMULADO (lifetime) por anuncio, separado por cuenta: {ad_id: spend_nativo}.
     Una llamada de insights por cuenta (sin time_increment -> total del rango 'maximum').
@@ -1554,32 +1574,39 @@ def sincronizar_ventas_async() -> bool:
     return True
 
 
+def fuentes_ventas_configuradas() -> dict:
+    """{fuente: módulo} de las fuentes que se leen solas. `fuente` = su nombre en `ventas`."""
+    import gsheets
+    import supabase_source
+    fuentes = {}
+    if gsheets.get_url():
+        fuentes[gsheets.HOJA] = gsheets
+    if config.supabase_configurado():
+        fuentes[supabase_source.HOJA] = supabase_source
+    return fuentes
+
+
 def _sincronizar_fuentes_ventas_impl() -> int:
-    total = 0
-    try:
-        import gsheets
-        if gsheets.get_url():
-            r = gsheets.sincronizar()
-            n = r.get("insertadas") or 0
+    total, bien = 0, []
+    for fuente, modulo in fuentes_ventas_configuradas().items():
+        try:
+            n = modulo.sincronizar().get("insertadas") or 0
             total += n
             if n:
-                _log(f"Google Sheets: {n} venta(s) nueva(s).")
-    except Exception as e:
-        _log(f"Auto-sync Google Sheets: {e}")
+                _log(f"{fuente}: {n} venta(s) nueva(s).")
+        except Exception as e:
+            _log(f"{fuente}: falló la lectura de ventas ({type(e).__name__}).")
+        # Estas funciones no lanzan error si falla la descarga: se mira lo que anotaron.
+        motivo = db.lectura_ventas(fuente)["motivo"]
+        bien.append(not motivo)
+        if motivo:
+            _log(f"{fuente}: ventas SIN actualizar: {motivo}.")
+    # "Ventas: hace X" solo avanza si se leyeron bien TODAS las fuentes (antes avanzaba
+    # aunque fallaran); y "hubo cambio" solo si entraron ventas nuevas (para que la vista
+    # se refresque sola).
     try:
-        import supabase_source
-        if config.supabase_configurado():
-            r = supabase_source.sincronizar()
-            n = r.get("insertadas") or 0
-            total += n
-            if n:
-                _log(f"Supabase: {n} venta(s) nueva(s).")
-    except Exception as e:
-        _log(f"Auto-sync Supabase: {e}")
-    # Marca de "última revisión de ventas" (para el timer); y "hubo cambio" solo
-    # si entraron ventas nuevas (para que la vista se refresque sola).
-    try:
-        db.set_config("ultima_sync_ventas", db.a_texto(db.ahora()))
+        if bien and all(bien):
+            db.set_config("ultima_sync_ventas", db.a_texto(db.ahora()))
         if total:
             db.set_config("ventas_cambio", db.a_texto(db.ahora()))
     except Exception:

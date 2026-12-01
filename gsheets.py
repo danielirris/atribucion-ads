@@ -160,6 +160,33 @@ def probar() -> dict:
 
 
 def sincronizar() -> dict:
+    """Importa las ventas del Sheet y anota si la lectura fue CORRECTA (ver
+    db.marcar_lectura_ventas). Descargar el archivo no basta: si cambian los títulos de ID o
+    valor, la pestaña se salta en silencio y parecería que dejó de haber ventas."""
+    try:
+        r = _sincronizar()
+    except Exception as e:
+        db.marcar_lectura_ventas(HOJA, False, db.motivo_lectura(e))
+        raise
+    if not r.get("ok"):
+        db.marcar_lectura_ventas(HOJA, False, db.motivo_lectura(r.get("error")))
+        return r
+    detalle = r.get("detalle") or []
+    leidas = {d["hoja"] for d in detalle if "columnas" in d}
+    sin_columnas = {d["hoja"] for d in detalle if str(d["motivo"]).startswith("no detecté")}
+    perdidas = sorted(sin_columnas & set(db.lectura_ventas(HOJA)["extra"].get("pestanas") or []))
+    if perdidas:
+        db.marcar_lectura_ventas(
+            HOJA, False, f"la pestaña «{perdidas[0]}» ya no tiene la columna de ID o la de valor")
+    elif not leidas:
+        db.marcar_lectura_ventas(
+            HOJA, False, "ninguna pestaña tiene las columnas de ID y valor")
+    else:
+        db.marcar_lectura_ventas(HOJA, True, pestanas=sorted(leidas))
+    return r
+
+
+def _sincronizar() -> dict:
     """Descarga todas las pestañas y las importa (dedup por hoja+fila). {ok,insertadas,sin_periodo,error}."""
     contenido, err = _descargar_xlsx(get_url())
     if err:

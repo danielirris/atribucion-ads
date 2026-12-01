@@ -33,6 +33,7 @@ import facebook_api as fb
 import excel_watcher as watcher
 import supabase_source as supa
 import gsheets as gs
+import reglas
 import fx
 import ia
 
@@ -51,7 +52,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v169 · 2026-11-29"
+APP_VERSION = "v171 · 2026-12-01"
 
 # --------------------------------------------------------------------------- #
 #  Paleta editorial (tema "papel"). Estos colores se usan en los estilos inline
@@ -93,6 +94,7 @@ def arrancar_servicios():
     db.init_db()
     fb.inicializar_api()
     fb.iniciar_polling()      # hilo de polling de Facebook + sync de ventas (Sheets/Supabase)
+    reglas.iniciar()          # reglas de apagado: SOLO AVISAN, no cambian nada en Facebook
     # El watcher de Excel local queda DESACTIVADO: la fuente es Google Sheets (el Excel
     # era una descarga del mismo Sheet y solo duplicaba). Se puede reactivar con env
     # EXCEL_WATCHER=1 si algún día se necesita un Excel local.
@@ -632,17 +634,19 @@ def sidebar_estado(pagina: str = "dashboard"):
 _PAGINAS = {
     "dashboard": ("Dashboard", ":material/dashboard:"),
     "graficos": ("Gráficos", ":material/insights:"),
+    "reglas": ("Reglas", ":material/rule:"),
     "actividad": ("Bitácora", ":material/history:"),
     "configuracion": ("Configuración", ":material/settings:"),
 }
 
 
 def _top_tabs(active: str):
-    """Pestañas grandes arriba: Dashboard | Gráficos (misma letra de título).
+    """Pestañas grandes arriba: Dashboard | Gráficos | Reglas (misma letra de título).
     La activa se ve en tinta; las otras en gris y clicables para cambiar de vista."""
     st.markdown('<span class="toptabs-anchor"></span>', unsafe_allow_html=True)
-    cols = st.columns([1.35, 1.35, 4], vertical_alignment="bottom")
-    for i, (key, label) in enumerate([("dashboard", "Dashboard"), ("graficos", "Gráficos")]):
+    cols = st.columns([1.35, 1.35, 1.35, 2.65], vertical_alignment="bottom")
+    for i, (key, label) in enumerate([("dashboard", "Dashboard"), ("graficos", "Gráficos"),
+                                      ("reglas", "Reglas")]):
         with cols[i]:
             if key == active:
                 st.markdown(f'<div class="toptab active">{label}</div>', unsafe_allow_html=True)
@@ -880,11 +884,7 @@ def _resumen_pais(todos):
 # --------------------------------------------------------------------------- #
 #  Sección 1 — Vista general de anuncios activos
 # --------------------------------------------------------------------------- #
-def _es_activo(a: dict) -> bool:
-    est = a.get("effective_status")
-    if est:
-        return est == "ACTIVE"
-    return a.get("activo") == 1
+_es_activo = reglas.es_activo
 
 
 _NIVELES = {"Anuncio": "ad", "Conjunto de anuncios": "adset", "Campaña": "campaign"}
@@ -3866,6 +3866,13 @@ def _inject_responsive_css():
         .emb{ grid-template-columns:1fr max-content max-content; gap:4px 12px; }
         .emb .b{ grid-column:1 / -1; margin-bottom:12px; }
     }
+    /* Tres pestañas arriba: en pantallas muy angostas bajan de tamaño para caber en una línea. */
+    @media (max-width:372px){
+        html body .stApp .toptab.active,
+        html body .stApp [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stLayoutWrapper"] button p{
+            font-size:22px !important; }
+        html body .stApp [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stLayoutWrapper"] [data-testid="stHorizontalBlock"]{
+            gap:16px !important; } }
     </style>
     """, unsafe_allow_html=True)
 
@@ -4170,7 +4177,7 @@ def _inject_css():
 
     /* Streamlit les pone margin-bottom:-16px a los bloques de texto: aquí se comía el aire. */
     [data-testid="stMarkdownContainer"]:has(> .caja), [data-testid="stMarkdownContainer"]:has(> .ley),
-    [data-testid="stMarkdownContainer"]:has(> .emb), [data-testid="stMarkdownContainer"]:has(> .estado-linea),
+    [data-testid="stMarkdownContainer"]:has(> .rg-vista), [data-testid="stMarkdownContainer"]:has(> .emb), [data-testid="stMarkdownContainer"]:has(> .estado-linea),
     [data-testid="stMarkdownContainer"]:has(> .perf-block), [data-testid="stMarkdownContainer"]:has(> .pal-row),
     [data-testid="stMarkdownContainer"]:has(> .linea-estado){ margin-bottom:0 !important; }
     .linea-estado{ font-size:14px; line-height:20px; }
@@ -4214,6 +4221,55 @@ def _inject_css():
         margin-left:8px; color:var(--sub) !important; }
     .caja-m{ font-size:12px; line-height:16px; min-height:16px; color:var(--sub); }
     .caja-m:empty{ display:none; }    /* en dólares no hay equivalente: sin hueco */
+
+    /* ---------- Reglas: un aviso por fila, separado con una línea ---------- */
+    .rg{ padding:16px 0; border-top:1px solid var(--card-brd); font-size:14px; line-height:20px;
+        color:var(--txt); font-variant-numeric:tabular-nums lining-nums; }
+    .rg:last-child{ border-bottom:1px solid var(--card-brd); }
+    .rg-t{ display:flex; justify-content:space-between; align-items:baseline; gap:16px; }
+    .rg-n{ font-weight:500; min-width:0; overflow-wrap:anywhere; } .rg-v{ flex:none; font-size:13px; font-weight:500; }
+    .rg-s{ font-size:12px; line-height:16px; color:var(--sub); margin:4px 0 8px; overflow-wrap:anywhere; }
+    .rg-d{ color:var(--sub); margin-top:4px; } .rg-d b{ color:var(--txt); font-weight:500; }
+    .rg-d ul, .rg-vista ul{ margin:0; padding-left:20px; }
+    .rg-d li, .rg-vista li{ margin:0; font-size:14px; line-height:20px; }
+    .rg-fr{ font-size:14px; line-height:20px; color:var(--txt); } .rg-fr + .rg-s{ margin:4px 0 12px; }
+    [class*="st-key-rg_regla_"] [data-testid="stToggle"] p, [class*="st-key-rg_regla_"] label p{ font-weight:500; }
+    .st-key-rg_mas_cond button *{ color:var(--txt) !important; -webkit-text-fill-color:var(--txt) !important; }
+    [class*="st-key-rg_cond_"] button[kind="tertiary"] *{ color:var(--sub) !important; -webkit-text-fill-color:var(--sub) !important; }
+    .rg-vista{ padding:12px 16px; background:var(--surf2); border-radius:8px; font-size:14px; line-height:20px;
+        color:var(--sub); font-variant-numeric:tabular-nums lining-nums; }
+    .rg-vista b{ color:var(--txt); font-weight:500; }
+    .rg-tab{ width:100%; border-collapse:collapse; font-size:14px; line-height:20px;
+        font-variant-numeric:tabular-nums lining-nums; }
+    .rg-tab :is(th,td){ padding:8px 0 !important; border:0 !important; border-bottom:1px solid var(--card-brd) !important;
+        text-align:right; vertical-align:top; color:var(--txt); background:none !important; }
+    .rg-tab th{ font-size:13px; font-weight:400; color:var(--sub) !important; white-space:nowrap; }
+    .rg-tab :is(th,td):first-child{ text-align:left; width:100%; overflow-wrap:anywhere; }
+    .rg-tab :is(th,td) + :is(th,td){ padding-left:16px !important; white-space:nowrap; }
+    .rg-tab .sub{ font-size:12px; line-height:16px; color:var(--sub); white-space:normal; }
+    @media (max-width:640px){
+        .rg-t{ flex-direction:column; gap:0; }
+        /* Con menos de 16 px, el iPhone agranda la pantalla al escribir. */
+        .st-key-rg_dialogo input{ font-size:16px !important; }
+        .st-key-rg_dialogo button[kind]{ min-height:44px; }
+        .st-key-rg_dialogo{ gap:12px !important; }
+        /* Cada condición: el dato y la X arriba; la comparación y el valor abajo. */
+        [class*="st-key-rg_cond_"]{ display:grid !important; grid-template-columns:5fr 4fr 40px; gap:8px !important;
+            padding:8px; border:1px solid var(--card-brd); border-radius:8px; }
+        [class*="st-key-rg_cond_"] > *, [class*="st-key-rg_cond_"] > * > *{ width:100% !important; min-width:0 !important;
+            max-width:none !important; }
+        [class*="st-key-rg_cond_"] > :nth-child(1){ grid-area:1 / 1 / 2 / 3; }
+        [class*="st-key-rg_cond_"] > :nth-child(2){ grid-area:2 / 1 / 3 / 2; }
+        [class*="st-key-rg_cond_"] > :nth-child(3){ grid-area:2 / 2 / 3 / 4; }
+        [class*="st-key-rg_cond_"] > :nth-child(4){ grid-area:1 / 3 / 2 / 4; }
+        [data-testid="stDialog"]:has(.st-key-rg_dialogo) > div{ padding:8px 0 0 !important; }
+        [data-testid="stDialog"]:has(.st-key-rg_dialogo) div[role="dialog"]{ width:calc(100% - 16px) !important; margin:0 8px 8px !important; }
+        [data-testid="stDialog"]:has(.st-key-rg_dialogo) div[role="dialog"] > div:first-child{ padding:12px 56px 4px 16px !important; }
+        [data-testid="stDialog"]:has(.st-key-rg_dialogo) div[role="dialog"] > div:first-child p{ font-size:20px !important; line-height:28px !important; }
+        [data-testid="stDialog"]:has(.st-key-rg_dialogo) div[role="dialog"] > div:nth-child(2){ padding:8px 16px 16px !important; }
+        [data-testid="stDialog"]:has(.st-key-rg_dialogo) div[role="dialog"] > button[aria-label="Close"]{ top:4px !important; right:4px !important;
+            width:44px !important; height:44px !important; }
+    }
 
     /* ---------- Leyenda con totales (Gráficos) y embudo ---------- */
     .ley{ display:flex; flex-wrap:wrap; gap:8px 40px; font-variant-numeric:tabular-nums lining-nums; }
@@ -4914,7 +4970,7 @@ def _panel_apariencia():
 def pagina_configuracion():
     st.title("Configuración")
     st.caption("De dónde entran tus ventas, tus Business de Facebook, la IA y los colores de la app")
-    grupos = st.tabs(["Fuentes de ventas", "Conectar Business",
+    grupos = st.tabs(["Fuentes de ventas", "Conectar Business", "Reglas de apagado",
                       "Inteligencia artificial", "Apariencia", "Herramientas"])
 
     # --- Grupo 1: de dónde entran las ventas ---
@@ -4942,18 +4998,22 @@ def pagina_configuracion():
         with t[1]:
             _panel_cuentas()
 
-    # --- Grupo 3: IA ---
+    # --- Grupo 3: reglas de apagado (la misma vista de la página Reglas) ---
     with grupos[2]:
+        _mis_reglas()
+
+    # --- Grupo 4: IA ---
+    with grupos[3]:
         st.caption("Conecta el asistente de IA (OpenAI o Anthropic) que responde preguntas "
                    "sobre tus anuncios.")
         _panel_ia()
 
-    # --- Grupo 4: apariencia (paleta y modo) ---
-    with grupos[3]:
+    # --- Grupo 5: apariencia (paleta y modo) ---
+    with grupos[4]:
         _panel_apariencia()
 
-    # --- Grupo 5: herramientas / diagnóstico ---
-    with grupos[4]:
+    # --- Grupo 6: herramientas / diagnóstico ---
+    with grupos[5]:
         t = st.tabs(["Auditoría de ventas", "Limpieza de ventas", "Diagnóstico API"])
         with t[0]:
             _panel_auditoria_ventas()
@@ -5370,6 +5430,442 @@ def pagina_ventas():
                         "ventas_3dias.csv", "text/csv", use_container_width=True)
 
 
+# --------------------------------------------------------------------------- #
+#  Página Reglas (fase 1: solo avisan; ver reglas.py)
+# --------------------------------------------------------------------------- #
+_VEREDICTOS = {
+    "acierto": ("Habría acertado", "gana-t"), "error": ("Se habría equivocado", "pierde-t"),
+    "siguiendo": ("En seguimiento", ""), "sin_gasto": ("Sin gasto ni ventas después", ""),
+    "apagado": ("Se apagó antes de poder medir", ""),
+    "sin_ids": ("No se puede medir: faltan ventas con ID", ""),
+    "incompleto": ("Seguimiento incompleto", ""),
+}
+
+
+def pagina_reglas():
+    _top_tabs("reglas")
+    linea = st.empty()       # se llena después de los botones, con lo que ellos cambien
+    # Sin st.rerun(): al cortar la página antes de dibujar los filtros, Streamlit olvida la
+    # opción elegida pero la pantalla la sigue marcando, y la lista no coincide.
+    with st.container(key="rg_acciones", horizontal=True, vertical_alignment="center"):
+        if st.button("Revisar ahora", icon=":material/refresh:", key="rg_revisar"):
+            with st.spinner("Leyendo el gasto y las ventas. No se cambia nada en Facebook…"):
+                r = reglas.revisar()
+            st.toast("Ya había una revisión en curso." if r.get("en_curso")
+                     else "La revisión no se completó. Mira el aviso." if r["error"]
+                     else "Revisión terminada.")
+        st.toggle("Revisar automáticamente", value=bool(reglas.ajustes()["activa"]), key="rg_activa",
+                  on_change=lambda: reglas.guardar_ajustes(activa=st.session_state["rg_activa"]))
+
+    ahora, est, aj = db.ahora(), reglas.ultima_revision(), reglas.ajustes()
+    cuando = db.a_fecha(est.get("cuando"))
+    cada = f'Revisa cada {aj["cada"]} min con la app encendida'
+    linea.markdown(
+        '<div class="estado-linea"><span><b>Solo avisa: no apaga ni cambia nada en Facebook</b></span>'
+        f'<span>Última revisión: {_fmt_hace(cuando, ahora) if cuando else "todavía ninguna"}</span>'
+        f'<span>{cada if aj["activa"] else "Revisiones automáticas detenidas"}</span>'
+        '</div>', unsafe_allow_html=True)
+    _reglas_estado(est)
+    avisos = db.avisos_reglas(desde=ahora - timedelta(days=30))
+    vista = st.segmented_control(
+        "Vista", ["Mis reglas", "Avisos", "Mis datos"],
+        default="Mis reglas", key="rg_vista", label_visibility="collapsed") or "Mis reglas"
+    if vista == "Mis reglas":
+        _mis_reglas(avisos)
+    elif vista == "Avisos":
+        _reglas_resumen([a for a in avisos if a["tipo"] == "apagaria"])
+        _reglas_avisos(avisos, est)
+    else:
+        _reglas_datos(est, ahora)
+
+
+def _reglas_estado(est):
+    """Por qué la última revisión no pudo evaluar todo. Va antes de cualquier cifra."""
+    if not est:
+        st.info("La primera revisión empieza unos 3 minutos después de abrir la app. También "
+                "puedes pulsar **Revisar ahora**.")
+        return
+    if est.get("error"):
+        # Lo demás (datos, conteos) es de la última revisión completa: sus avisos ya no aplican.
+        st.warning(f"{est['error']} Puede que falten avisos nuevos.")
+        return
+    activas = [r for r in reglas.lista() if r["activa"]]
+    bloqueos = (est.get("salud") or {}).get("bloqueos", [])
+    if bloqueos and any(reglas.usa(r, reglas.CON_VENTAS) for r in activas):
+        st.warning(f"**No se revisaron las reglas que usan ventas.** {' '.join(bloqueos)}")
+    if any(reglas.usa(r, reglas.CON_CONVERSACIONES) for r in activas):
+        for x in est.get("dudas_conv") or []:
+            st.warning(f"**{_nombres([x])}:** {x['motivo']}. Sus avisos por conversaciones "
+                       "quedan con dudas.")
+    sin = est.get("cuentas_sin_dato") or []
+    if sin:
+        motivos = "; ".join(dict.fromkeys(x["motivo"] for x in sin))
+        st.warning(f"**No se revisó {_nombres(sin)}**, porque Facebook no entregó su gasto. "
+                   f"Motivo: {motivos}.")
+
+
+# ---- Mis reglas (también en Configuración) ----
+def _mis_reglas(avisos=None):
+    """Crear, editar, activar y borrar las reglas. La misma vista sale en Reglas y en
+    Configuración."""
+    avisos = avisos if avisos is not None else db.avisos_reglas(desde=db.ahora() - timedelta(days=30))
+    prom = reglas.ultima_revision().get("promedios") or {}
+    ref = [f"{_num(prom['conversacion'])} US$ por conversación" if prom.get("conversacion") else "",
+           f"{_num(prom['venta'])} US$ de ingreso por venta" if prom.get("venta") else ""]
+    ref = " y ".join(x for x in ref if x).replace("$", "\\$")     # dos "$" serían una fórmula
+    st.caption("Cada regla revisa los conjuntos encendidos y sus anuncios activos. Deben cumplirse "
+               "**todas** sus condiciones. Por ahora solo te avisa."
+               + (f" Tus promedios: **{ref}**." if ref else ""))
+    lista = reglas.lista()
+    for r in lista:
+        suyos = [a for a in avisos if a["regla"] == r["id"] and a["tipo"] == "apagaria"]
+        v = [reglas.veredicto(a) for a in suyos]
+        medidos = v.count("acierto") + v.count("error")
+        cuenta = (f"Habría apagado {len(suyos)} en 30 días"
+                  + (f" · acertó {v.count('acierto')} de {medidos}" if medidos else "")
+                  if suyos else "Sin avisos todavía" if r["activa"] else "Detenida")
+        with st.container(border=True, key=f"rg_regla_{r['id']}"):
+            st.toggle(_md(r["nombre"]), value=r["activa"], key=f"rg_on_{r['id']}",
+                      on_change=lambda i=r["id"]: reglas.activar(i, st.session_state[f"rg_on_{i}"]))
+            st.markdown(f'<div class="rg-fr">{_html.escape(reglas.frase(r))}</div>'
+                        f'<div class="rg-s">{cuenta}</div>', unsafe_allow_html=True)
+            with st.container(horizontal=True, gap="small"):
+                if st.button("Editar", icon=":material/edit:", key=f"rg_ed_{r['id']}"):
+                    _abrir_regla(r)
+                if st.button("Borrar", icon=":material/delete:", key=f"rg_bo_{r['id']}"):
+                    st.session_state["rg_borrar"] = r
+                    _dialog_borrar_regla()
+    if not lista:
+        st.info("No tienes reglas. Crea la primera con **Nueva regla**.")
+    if st.button("Nueva regla", icon=":material/add:", type="primary", key="rg_nueva"):
+        _abrir_regla(reglas.nueva())
+    _reglas_limites()
+
+
+def _md(txt) -> str:
+    """Texto del usuario, sin que Streamlit lo interprete como formato."""
+    return re.sub(r"([\\`*_\[\]$~<>:#])", r"\\\1", str(txt))
+
+
+def _abrir_regla(r):
+    # `n` cambia en cada apertura: los campos empiezan con los valores de ESTA regla.
+    n = st.session_state["rg_n"] = st.session_state.get("rg_n", 0) + 1
+    st.session_state["rg_edit"] = {**r, "condiciones": [
+        {**c, "k": f"{n}_{i}"} for i, c in enumerate(r["condiciones"])]}
+    _dialog_regla()
+
+
+def _usar_ejemplo(n):
+    nombre = st.session_state.get(f"rg_ej_{n}")
+    ej = next((e for e in reglas.EJEMPLOS if e["nombre"] == nombre), None)
+    if ej:
+        m = st.session_state["rg_n"] = st.session_state["rg_n"] + 1
+        st.session_state["rg_edit"] = {**reglas.nueva(ej), "condiciones": [
+            {**c, "k": f"{m}_{i}"} for i, c in enumerate(reglas.nueva(ej)["condiciones"])]}
+
+
+def _agregar_condicion():
+    d = st.session_state["rg_edit"]
+    k = st.session_state["rg_k"] = st.session_state.get("rg_k", 0) + 1
+    libres = [c for c in reglas.CAMPOS if c not in {x["campo"] for x in d["condiciones"]}]
+    d["condiciones"].append({"campo": (libres or ["gasto"])[0], "op": ">=", "valor": 1, "k": f"mas{k}"})
+
+
+def _quitar_condicion(k):
+    d = st.session_state["rg_edit"]
+    d["condiciones"] = [c for c in d["condiciones"] if c["k"] != k]
+
+
+@st.dialog("Regla", width="medium")
+def _dialog_regla():
+    d, n = st.session_state.get("rg_edit"), st.session_state.get("rg_n")
+    if not d:
+        return
+    with st.container(key="rg_dialogo"):
+        if not d["id"]:
+            st.selectbox("Empezar con un ejemplo", [e["nombre"] for e in reglas.EJEMPLOS], index=None,
+                         placeholder="Opcional", key=f"rg_ej_{n}", on_change=_usar_ejemplo, args=(n,))
+        r = {"id": d["id"], "activa": d["activa"], "condiciones": []}
+        r["nombre"] = st.text_input("Nombre", value=d["nombre"], key=f"rg_nom_{n}", max_chars=60,
+                                    placeholder="Ej.: Gasta y no trae conversaciones").strip()
+
+        st.markdown("**Avisar cuando se cumpla todo esto:**")
+        campos, ops = list(reglas.CAMPOS), list(reglas.OPERADORES)
+        for c in list(d["condiciones"]):
+            k = c["k"]
+            with st.container(key=f"rg_cond_{k}", horizontal=True, gap="small",
+                              vertical_alignment="center"):
+                campo = st.selectbox("Dato", campos, index=campos.index(c["campo"]), key=f"rg_c_{k}",
+                                     format_func=lambda x: reglas.CAMPOS[x][0],
+                                     label_visibility="collapsed", width=210)
+                op = st.selectbox("Comparación", ops, index=ops.index(c["op"]), key=f"rg_o_{k}",
+                                  format_func=lambda x: reglas.OPERADORES[x],
+                                  label_visibility="collapsed", width=150)
+                entero = campo in reglas.ENTEROS
+                minimo = None if campo == "ganancia" else 0 if entero else 0.0
+                valor = st.number_input(
+                    "Valor", min_value=minimo, step=1 if entero else 0.10,
+                    value=int(float(c["valor"])) if entero else float(c["valor"]),
+                    format="%d" if entero else "%.2f", key=f"rg_v_{k}_{entero}_{minimo is None}",
+                    label_visibility="collapsed", width=140)
+                st.button("", icon=":material/close:", key=f"rg_x_{k}", help="Quitar esta condición",
+                          on_click=_quitar_condicion, args=(k,), type="tertiary",
+                          disabled=len(d["condiciones"]) == 1)
+            r["condiciones"].append({"campo": campo, "op": op, "valor": valor or 0})
+        if len(d["condiciones"]) < reglas.MAX_CONDICIONES:
+            st.button("Agregar condición", icon=":material/add:", key="rg_mas_cond", type="tertiary",
+                      on_click=_agregar_condicion)
+
+        periodos = list(reglas.PERIODOS)
+        c1, c2 = st.columns(2)
+        r["periodo"] = c1.selectbox(
+            "Con los datos de", periodos, index=periodos.index(d["periodo"]), key=f"rg_p_{n}",
+            format_func=lambda x: reglas.PERIODOS[x][0],
+            help="Si encendiste el conjunto hace menos, solo cuenta desde el día en que lo encendiste.")
+        r["espera_h"] = int(c2.number_input(
+            "Esperar antes de revisar (horas)", 0, 720, int(d["espera_h"]), 1, key=f"rg_e_{n}",
+            help="Después de crear o encender el conjunto, o de cambiarle el presupuesto. "
+                 "Con 0 lo revisa de inmediato."))
+        cuentas = {str(a["cuenta_id"]): a.get("cuenta_nombre") or str(a["cuenta_id"])
+                   for a in db.obtener_anuncios() if a.get("cuenta_id")}
+        for c in d["cuentas"]:
+            cuentas.setdefault(c, c)
+        with st.expander("Aplicar solo a algunos conjuntos",
+                         expanded=bool(d["cuentas"] or d["contiene"])):
+            r["cuentas"] = st.multiselect("Cuentas", sorted(cuentas, key=lambda c: cuentas[c].lower()),
+                                          default=d["cuentas"], key=f"rg_cu_{n}",
+                                          format_func=lambda c: cuentas[c], placeholder="Todas")
+            r["contiene"] = st.text_input(
+                "El nombre del conjunto o de la campaña contiene", value=d["contiene"],
+                key=f"rg_co_{n}", max_chars=60, placeholder="Vacío: todos. Ej.: tricotín").strip()
+
+        malos = reglas.problemas(r)
+        if any(c["campo"] in ("costo_conv", "costo_venta", "roas") for c in r["condiciones"]):
+            st.caption("Si no hay conversaciones, ventas o gasto, ese costo o el ROAS no se puede "
+                       "calcular y la regla no se cumple. Para ese caso, usa «Conversaciones "
+                       "igual a 0» o «Ventas igual a 0».")
+        if malos == ["Ponle un nombre."] or not malos:
+            st.markdown(f'<div class="rg-vista"><b>{_html.escape(reglas.frase(r))}</b>'
+                        f'{_probar_html(r)}</div>', unsafe_allow_html=True)
+        for m in malos:
+            st.caption(m)
+        if st.button("Guardar regla", type="primary", key=f"rg_g_{n}", disabled=bool(malos),
+                     width="stretch"):
+            reglas.guardar(r)
+            st.session_state.pop("rg_edit", None)
+            st.rerun()
+
+
+def _probar_html(r) -> str:
+    """Qué conjuntos señalaría la regla con los datos de la última revisión."""
+    p = reglas.probar(r)
+    if not p:
+        return ("<br>Para ver a cuáles señalaría, cierra esta ventana, pulsa «Revisar ahora» en "
+                "Reglas y vuelve a abrirla.")
+    motivos = {"no_tocar": "está en «No tocar»", "espera": "está en espera",
+               "reencendidos": "lo encendiste hace poco después de un aviso"}
+    ya = [x for x in p["cumplen"] if not x["motivo"]]
+    filas = "".join(
+        f'<li>{_html.escape(str(x["nombre"]))}: {_html.escape(x["valores"])}'
+        + (f' No lo revisa: {motivos[x["motivo"]]}.' if x["motivo"] else "") + "</li>"
+        for x in p["cumplen"][:8])
+    if len(p["cumplen"]) > 8:
+        filas += f'<li>y {len(p["cumplen"]) - 8} más.</li>'
+    de = f'{p["total"]} conjunto{"s" if p["total"] != 1 else ""} encendido{"s" if p["total"] != 1 else ""}'
+    cuando = _fmt_hace(p["cuando"], db.ahora())
+    nota = ("<br>Al revisarla de verdad, también se comprueban los datos y los límites de seguridad."
+            if ya else "")
+    return (f'<br>Con los datos de {cuando}, cumplirían <b>{len(ya)} de {de}</b>.'
+            f'{f"<ul>{filas}</ul>" if filas else ""}{nota}')
+
+
+@st.dialog("Borrar regla")
+def _dialog_borrar_regla():
+    r = st.session_state.get("rg_borrar")
+    if not r:
+        return
+    st.markdown(f"¿Borrar **{_md(r['nombre'])}**? Sus avisos anteriores se conservan.")
+    if st.button("Sí, borrar", type="primary", key="rg_borrar_si", width="stretch"):
+        reglas.borrar(r["id"])
+        st.session_state.pop("rg_borrar", None)
+        st.rerun()
+
+
+def _reglas_limites():
+    aj = reglas.ajustes()
+    st.subheader("Límites de seguridad")
+    st.caption("Se aplican a todas las reglas. Si se pasa un límite, el aviso queda con dudas y "
+               "no se apagaría.")
+
+    def guardar(clave):
+        reglas.guardar_ajustes(**{clave: int(st.session_state[f"rg_aj_{clave}"])})
+    g = st.columns(4, vertical_alignment="bottom")
+    opciones = sorted({15, 30, 60, int(aj["cada"])})
+    g[0].selectbox("Revisar cada", opciones, index=opciones.index(int(aj["cada"])), key="rg_aj_cada",
+                   format_func=lambda m: f"{m} min", on_change=guardar, args=("cada",),
+                   help="El cambio empieza después de la próxima revisión. Entre revisiones, un "
+                        "conjunto puede gastar más que el límite de tu regla.")
+    for col, clave, texto, lo, hi, paso, ayuda in (
+            (g[1], "max_revision", "Máximo por revisión", 1, 50, 1,
+             "Cuántos conjuntos apagaría como máximo cada vez. Los demás esperan a la siguiente."),
+            (g[2], "max_porcentaje", "% máximo en 24 horas", 5, 100, 5,
+             "De tus conjuntos encendidos. Desde 3 señalados, si se pasa puede ser un error en los datos."),
+            (g[3], "cobertura_min", "% mínimo de ventas con ID", 50, 100, 5,
+             "Solo para reglas que usan ventas.")):
+        col.number_input(texto, lo, hi, int(aj[clave]), paso, key=f"rg_aj_{clave}",
+                         on_change=guardar, args=(clave,), help=ayuda)
+
+    st.subheader("No tocar")
+    nombres, protegidos = {}, reglas.no_tocar()
+    for a in db.obtener_anuncios():
+        c = str(a.get("adset_id") or "")
+        if c and (_es_activo(a) or c in protegidos):
+            nombres[c] = f'{a.get("adset_nombre") or a.get("nombre") or c} · {a.get("cuenta_nombre") or ""} · …{c[-4:]}'
+    opciones = sorted(set(nombres) | protegidos, key=lambda c: nombres.get(c, c).lower())
+    st.multiselect("Conjuntos que ninguna regla revisa", opciones, default=sorted(protegidos),
+                   key="rg_no_tocar", format_func=lambda c: nombres.get(c, c), placeholder="Ninguno",
+                   on_change=lambda: reglas.guardar_no_tocar(st.session_state["rg_no_tocar"]))
+
+
+# ---- Avisos ----
+def _reglas_resumen(avisos):
+    """Qué habría pasado si las reglas apagaran de verdad (30 días)."""
+    v = {a["id"]: reglas.veredicto(a) for a in avisos}
+    medidos = [a for a in avisos if v[a["id"]] in ("acierto", "error")]
+    aciertos = sum(v[a["id"]] == "acierto" for a in medidos)
+    neto = sum(a["gasto_despues"] - a["ingresos_despues"] for a in medidos)
+    if not medidos:
+        valor, cls, nota = "—", "", "Aún no hay resultados para medir"
+    else:
+        valor = f'{"+" if round(neto, 2) > 0 else ""}{_num(neto)}<small>US$</small>'
+        cls = "gana-t" if round(neto, 2) > 0 else "pierde-t" if round(neto, 2) < 0 else ""
+        nota = ("Habrías ahorrado esto" if neto > 0 else "Habrías dejado de ganar esto" if neto < 0
+                else "Ni ganabas ni perdías")
+
+    def celda(titulo, v_, meta="", c="", clave=False):
+        return (f'<div class="caja-c{" clave" if clave else ""}"><div class="caja-l">{titulo}</div>'
+                f'<div class="caja-v {c}">{v_}</div><div class="caja-m">{meta}</div></div>')
+    st.markdown(
+        '<div class="caja"><div class="caja-f uno">'
+        + celda("Si hubieran apagado", valor, nota, cls, True)
+        + celda("Habría apagado", len(avisos), "Conjuntos, últimos 30 días")
+        + celda("Habría acertado", f"{aciertos} de {len(medidos)}" if medidos else "—",
+                f"Se mide {reglas.HORAS_VEREDICTO // 24} días después")
+        + '</div></div>', unsafe_allow_html=True)
+
+
+def _aviso_html(a) -> str:
+    d, esc = json.loads(a["datos"]), _html.escape
+    v = reglas.veredicto(a)
+    txt, cls = _VEREDICTOS[v]
+    if a["tipo"] == "dudoso":
+        cls = ""                               # no cuenta en el resumen: sin color
+    if a["seguido_hasta"]:
+        hasta = db.a_fecha(a["seguido_hasta"])
+        horas = int((hasta - db.a_fecha(a["creado"])).total_seconds() // 3600)
+        lapso = f"{horas} h" if horas < 48 else f"{horas // 24} días"
+        n = round(a["conv_despues"])
+        despues = (f'<b>Después del aviso ({lapso}):</b> gastó {_num(a["gasto_despues"])} y trajo '
+                   f'{n} conversaci{"ón" if n == 1 else "ones"}')
+        if a["ventas_fiables"]:
+            gan = a["ingresos_despues"] - a["gasto_despues"]
+            despues += (f'. Ventas: {a["ventas_despues"]} por {_num(a["ingresos_despues"])} → '
+                        f'<b>{"+" if round(gan, 2) > 0 else ""}{_num(gan)} US$</b>')
+        else:
+            despues += ". Sus ventas no se pueden confirmar"
+        despues = f'<div class="rg-d">{despues}</div>'
+    else:
+        despues = '<div class="rg-d">El seguimiento empieza en la próxima revisión.</div>'
+    dudas = "".join(f"<li>{esc(x)}.</li>" for x in (a["dudas"] or "").split("\n") if x)
+    dudas = f'<div class="rg-d">No lo apagaría todavía:<ul>{dudas}</ul></div>' if dudas else ""
+    return (f'<div class="rg"><div class="rg-t"><span class="rg-n">{esc(str(a["nombre"]))}</span>'
+            f'<span class="rg-v {cls}">{txt}</span></div>'
+            f'<div class="rg-s">{esc(d["regla"])} · {db.a_fecha(a["creado"]):%d/%m %H:%M} · '
+            f'{esc(a["cuenta"] or "")} · ID {esc(a["adset_id"])}</div>'
+            f'<div class="rg-x" title="{esc(d["frase"])}">{esc(d["valores"])}</div>{dudas}{despues}</div>')
+
+
+def _reglas_avisos(avisos, est):
+    grupos = {"apagaria": "Apagaría", "dudoso": "Con dudas"}
+    n = {t: sum(a["tipo"] == t for a in avisos) for t in grupos}
+    st.subheader("Avisos de los últimos 30 días")
+    tipo = st.segmented_control("Avisos", list(grupos), default="apagaria", key="rg_tipo",
+                                format_func=lambda t: f"{grupos[t]} ({n[t]})",
+                                label_visibility="collapsed") or "apagaria"
+    sus_avisos = [a for a in avisos if a["tipo"] == tipo]
+    if not sus_avisos:
+        st.caption("Ninguna regla habría apagado un conjunto." if tipo == "apagaria"
+                   else "No hay avisos con dudas.")
+    else:
+        st.caption("Con estas cifras, la regla lo habría apagado. En realidad, sigue como tú lo tengas."
+                   if tipo == "apagaria" else
+                   "Cumplen una regla, pero algún dato no es seguro o se pasó un límite. No se "
+                   "habrían apagado.")
+        ver = st.session_state.get("rg_ver", 20)
+        st.markdown("".join(map(_aviso_html, sus_avisos[:ver])), unsafe_allow_html=True)
+        if len(sus_avisos) > ver:
+            st.button(f"Ver más ({len(sus_avisos) - ver})", key="rg_mas",
+                      on_click=lambda: st.session_state.update(rg_ver=ver + 20))
+        st.caption("Las ventas de después pueden venir de conversaciones anteriores al aviso: "
+                   "habrían llegado aunque se apagara. Por eso, un error puede ser menor de lo que parece.")
+    c, completa = est.get("cuenta") or {}, db.a_fecha(est.get("completa"))
+    if c and completa:
+        partes = [("revisados", "revisados"), ("ya_avisados", "ya avisados"),
+                  ("no_tocar", "en «No tocar»"), ("reencendidos", "encendidos por ti después de un aviso"),
+                  ("sin_gasto", "sin gasto confirmado")]
+        st.caption(f"Última revisión completa ({completa:%d/%m %H:%M}): "
+                   f"{c.get('activos', 0)} conjuntos encendidos. "
+                   + " · ".join(f"{c[k]} {t}" for k, t in partes if c.get(k)))
+
+
+# ---- Mis datos ----
+def _reglas_datos(est, ahora):
+    st.subheader("¿Tus ventas sirven para apagar?")
+    salud = est.get("salud") or {}
+    if not salud:
+        st.caption("Se sabrá después de la primera revisión completa.")
+        return
+    esc, minimo = _html.escape, reglas.ajustes()["cobertura_min"]
+
+    def pct(x):
+        if x["pct"] is None:
+            return "—"
+        return f'<span class="{"" if x["pct"] >= minimo else "pierde-t"}">{x["pct"]} %</span>'
+
+    def filas(datos, lectura):
+        out = ""
+        for x in datos:
+            sub = ""
+            if lectura and x.get("clave"):
+                lec = db.lectura_ventas(x["clave"])      # la de ahora, no la de la revisión
+                ok = db.a_fecha(lec["ultimo_ok"])
+                sub = f'Última lectura correcta: {_fmt_hace(ok, ahora) if ok else "ninguna"}'
+                sub += f' · Falla: {esc(lec["motivo"])}' if lec["motivo"] else ""
+                sub = f'<div class="sub">{sub}</div>'
+            out += (f'<tr><td>{esc(x["nombre"])}{sub}</td><td>{x["ventas"]}</td>'
+                    f'<td>{x["con_id"]}</td><td>{pct(x)}</td></tr>')
+        return out
+    cob = salud.get("cobertura")
+    st.caption("Esto solo afecta a las reglas que usan ventas, ROAS, ganancia o costo por venta. Las de "
+               "gasto y conversaciones no lo necesitan.")
+    st.caption((f"**{cob} %** de las ventas recientes trae el ID de un anuncio conocido. Es el dato más "
+                "bajo entre los últimos 7 días y los últimos 3. " if cob is not None
+                else "No hay ventas en los últimos 7 días. ")
+               + f"El mínimo es {minimo} %. Una venta sin ID no se le suma a ningún anuncio, y entonces "
+               "parece que no vende.")
+    for b in salud.get("bloqueos", []):
+        st.warning(b)
+    for d in salud.get("dudas", []):
+        st.warning(f"{d}. Los avisos que usan ventas quedan con dudas.")
+    cab = "<thead><tr><th>{}</th><th>Ventas</th><th>Con ID</th><th>%</th></tr></thead>"
+    c1, c2 = st.columns(2)
+    for col, titulo, datos, lectura in ((c1, "De dónde vienen", salud.get("fuentes") or [], True),
+                                        (c2, "Producto", salud.get("productos") or [], False)):
+        if datos:
+            col.markdown(f'<table class="rg-tab">{cab.format(titulo)}<tbody>{filas(datos, lectura)}'
+                         "</tbody></table>", unsafe_allow_html=True)
+
+
 def pagina_actividad():
     st.title("Bitácora")
     _panel_actividad()
@@ -5706,6 +6202,8 @@ def main():
         pagina_ventas()
     elif pagina == "graficos":
         pagina_graficos()
+    elif pagina == "reglas":
+        pagina_reglas()
     elif pagina == "productos":
         pagina_productos()
     else:

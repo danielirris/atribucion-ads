@@ -9,6 +9,8 @@ el hilo de Streamlit, el hilo de polling de Facebook y el hilo del watchdog.
 Todos los timestamps se guardan como texto ISO 8601 con fecha + hora completa
 (YYYY-MM-DDTHH:MM:SS) para soportar análisis de varios días.
 """
+import json
+import re
 import sqlite3
 import threading
 from datetime import datetime
@@ -131,6 +133,36 @@ def init_db() -> None:
                 detalle TEXT,                -- texto o JSON con contexto (ROAS, gasto...)
                 usuario TEXT
             );
+
+            -- Avisos de las reglas (ver reglas.py) y qué pasó después con cada conjunto.
+            CREATE TABLE IF NOT EXISTS reglas_avisos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                creado TEXT NOT NULL,
+                adset_id TEXT NOT NULL,
+                nombre TEXT,
+                cuenta TEXT,
+                cuenta_id TEXT,
+                ad_ids TEXT NOT NULL,        -- JSON: sus anuncios activos al avisar
+                regla TEXT NOT NULL,         -- id de la regla (su nombre va en `datos`)
+                tipo TEXT NOT NULL,          -- apagaria | dudoso
+                dudas TEXT,                  -- por qué no es seguro (solo 'dudoso')
+                datos TEXT NOT NULL,         -- JSON: cifras con las que se decidió (USD)
+                tasa REAL NOT NULL,          -- USD por 1 unidad de la moneda de la cuenta
+                gasto_dia REAL NOT NULL,     -- gasto de ESE día hasta el aviso (moneda de la cuenta)
+                conv_dia REAL NOT NULL DEFAULT 0,           -- y sus conversaciones
+                estado TEXT NOT NULL DEFAULT 'siguiendo',   -- siguiendo | cerrado | incompleto
+                gasto_despues REAL, conv_despues REAL,
+                ventas_despues INTEGER, ingresos_despues REAL,
+                ventas_fiables INTEGER NOT NULL DEFAULT 0,  -- 1: se puede saber si ganó o perdió
+                seguido_hasta TEXT, apagado_en TEXT
+            );
+            -- Desde cuándo está encendido cada conjunto (para la espera antes de juzgarlo).
+            CREATE TABLE IF NOT EXISTS reglas_conjuntos (
+                adset_id TEXT PRIMARY KEY,
+                activo INTEGER NOT NULL,
+                activo_desde TEXT            -- NULL: ya estaba encendido la primera vez
+            );
+            CREATE INDEX IF NOT EXISTS idx_avisos_adset ON reglas_avisos(adset_id, estado);
 
             CREATE INDEX IF NOT EXISTS idx_periodos_ad   ON periodos(ad_id);
             CREATE INDEX IF NOT EXISTS idx_ventas_ad     ON ventas(ad_id);
@@ -559,6 +591,122 @@ def set_config(clave: str, valor: str) -> None:
             (clave, valor),
         )
         conn.commit()
+
+
+def ventas_detalle(desde: datetime, hasta: datetime, fuente: Optional[str] = "todas") -> list:
+    """Ventas una por una en [desde, hasta), para las reglas. `fuente` como en
+    ventas_agg_por_ad."""
+    fsql, fargs = _fuente_cond(fuente)
+    with _conn() as conn:
+        rows = conn.execute(
+            f"""SELECT TRIM(COALESCE(ad_id,'')) AS ad_id, valor_venta AS valor, hora_venta AS hora,
+                       COALESCE(NULLIF(TRIM(moneda),''),'?') AS moneda,
+                       TRIM(COALESCE(producto,'')) AS producto, TRIM(COALESCE(pais,'')) AS pais,
+                       COALESCE(hoja_origen,'') AS fuente
+                FROM ventas WHERE hora_venta >= ? AND hora_venta < ?{' AND ' + fsql if fsql else ''}""",
+            [a_texto(desde), a_texto(hasta), *fargs])
+        return [dict(r) for r in rows]
+
+
+def ultimo_cambio_presupuesto(ad_ids: list) -> Optional[str]:
+    """Hora del último cambio de presupuesto (desde el 2.º período de cada anuncio; el 1.º
+    solo dice cuándo lo vio la app)."""
+    with _conn() as conn:
+        rows = conn.execute(
+            f"""SELECT MAX(hora_inicio) AS h FROM periodos
+                WHERE ad_id IN ({','.join('?' * len(ad_ids))})
+                GROUP BY ad_id HAVING COUNT(*) > 1""", list(ad_ids)).fetchall()
+        return max((r["h"] for r in rows if r["h"]), default=None)
+
+
+def ultimo_encendido(obj_ids: list) -> Optional[str]:
+    """Hora en que alguien encendió, desde la app, alguno de estos conjuntos o campañas."""
+    with _conn() as conn:
+        return conn.execute(
+            f"""SELECT MAX(ts) AS h FROM bitacora WHERE accion = 'estado' AND valor_nuevo = 1
+                AND obj_id IN ({','.join('?' * len(obj_ids))})""", list(obj_ids)).fetchone()["h"]
+
+
+# --- Reglas: avisos y estado de los conjuntos -------------------------------- #
+def avisos_reglas(estado: Optional[str] = None, desde: Optional[datetime] = None) -> list:
+    cond, args = ["1=1"], []
+    if estado:
+        cond.append("estado = ?"); args.append(estado)
+    if desde:
+        cond.append("creado >= ?"); args.append(a_texto(desde))
+    with _conn() as conn:
+        return [dict(r) for r in conn.execute(
+            f"SELECT * FROM reglas_avisos WHERE {' AND '.join(cond)} ORDER BY creado DESC, id DESC",
+            args)]
+
+
+def crear_aviso_regla(campos: dict) -> int:
+    with _LOCK, _conn() as conn:
+        cur = conn.execute(
+            f"INSERT INTO reglas_avisos ({', '.join(campos)}) VALUES ({', '.join('?' * len(campos))})",
+            list(campos.values()))
+        conn.commit()
+        return cur.lastrowid
+
+
+def actualizar_aviso_regla(aviso_id: int, campos: dict) -> None:
+    with _LOCK, _conn() as conn:
+        conn.execute(f"UPDATE reglas_avisos SET {', '.join(f'{c} = ?' for c in campos)} WHERE id = ?",
+                     [*campos.values(), aviso_id])
+        conn.commit()
+
+
+def registrar_conjuntos_activos(activos: set, todos: set) -> dict:
+    """Anota qué conjuntos están encendidos y devuelve {adset_id: desde cuándo (o None)}.
+    Detecta los que se encendieron entre dos revisiones, aunque fuera desde Meta."""
+    ahora_txt = a_texto(ahora())
+    with _LOCK, _conn() as conn:
+        previos = {r["adset_id"]: dict(r) for r in conn.execute("SELECT * FROM reglas_conjuntos")}
+        for c in todos:
+            p, activo = previos.get(c), int(c in activos)
+            if p is None:
+                # Primera vez de todas: no se sabe desde cuándo. Después: es uno nuevo.
+                desde = ahora_txt if (previos and activo) else None
+            else:
+                desde = ahora_txt if (activo and not p["activo"]) else p["activo_desde"]
+            conn.execute("INSERT OR REPLACE INTO reglas_conjuntos VALUES (?, ?, ?)", (c, activo, desde))
+        conn.commit()
+        return {r["adset_id"]: r["activo_desde"]
+                for r in conn.execute("SELECT adset_id, activo_desde FROM reglas_conjuntos")}
+
+
+# --- ¿Las ventas están al día? ---------------------------------------------- #
+# Por cada fuente se guarda la última lectura CORRECTA, aparte del último intento. Así un
+# fallo no se confunde con "no hubo ventas": de eso dependen las reglas de apagado.
+def marcar_lectura_ventas(fuente: str, ok: bool, motivo: str = "", **extra) -> None:
+    previo = lectura_ventas(fuente)
+    ahora_txt = a_texto(ahora())
+    datos = {"ultimo_ok": ahora_txt if ok else previo["ultimo_ok"], "ultimo_intento": ahora_txt,
+             "motivo": "" if ok else (motivo or "no se pudo leer"),
+             "extra": extra if ok else previo["extra"]}
+    set_config(f"lectura_ventas_{fuente}", json.dumps(datos, ensure_ascii=False))
+
+
+def lectura_ventas(fuente: str) -> dict:
+    """{"ultimo_ok", "ultimo_intento"} (texto o None), "motivo" del fallo y "extra"."""
+    try:
+        d = json.loads(get_config(f"lectura_ventas_{fuente}") or "{}")
+    except ValueError:
+        d = {}
+    return {"ultimo_ok": d.get("ultimo_ok"), "ultimo_intento": d.get("ultimo_intento"),
+            "motivo": d.get("motivo") or "", "extra": d.get("extra") or {}}
+
+
+def motivo_lectura(error) -> str:
+    """Motivo corto de un fallo al leer ventas. NUNCA copia el texto original: los errores
+    de red traen la dirección completa del Sheet o de la base de datos."""
+    txt = str(error or "")
+    cod = re.search(r"HTTP (\d{3})", txt)
+    if "acceso" in txt.lower():
+        return "la app no tiene acceso a ese archivo"
+    if "extraer el ID" in txt:
+        return "la dirección del Sheet no es válida"
+    return f"respondió con el error HTTP {cod.group(1)}" if cod else "no respondió o no se pudo leer"
 
 
 def resumen_ventas_periodo(periodo_id: int) -> dict:
