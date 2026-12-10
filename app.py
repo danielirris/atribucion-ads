@@ -54,7 +54,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v175 · 2026-12-10"
+APP_VERSION = "v176 · 2026-12-10"
 
 # --------------------------------------------------------------------------- #
 #  Paleta editorial (tema "papel"). Estos colores se usan en los estilos inline
@@ -634,8 +634,9 @@ _BRAND_HTML = """
 
 
 def sidebar_estado(pagina: str = "dashboard"):
-    # Marca arriba a la izquierda (en todas las páginas).
-    st.sidebar.markdown(_BRAND_HTML, unsafe_allow_html=True)
+    # Marca arriba a la izquierda (en todas las páginas); dentro de FlujoChat ya está la suya.
+    if not _embebido_flujochat():
+        st.sidebar.markdown(_BRAND_HTML, unsafe_allow_html=True)
     # Los filtros solo aplican al Dashboard (los botones de datos van arriba a la derecha).
     if pagina == "dashboard":
         sidebar_filtros()
@@ -675,8 +676,9 @@ def _sidebar_nav(pagina: str):
                              key=f"nav_{key}"):
             st.session_state["_pagina"] = key
             st.rerun()
-    # Cerrar sesión (solo si hay contraseña configurada).
-    if config.APP_PASSWORD:
+    # Cerrar sesión (solo si hay contraseña configurada). Dentro de FlujoChat, la sesión es la
+    # de FlujoChat.
+    if config.APP_PASSWORD and not _embebido_flujochat():
         if st.sidebar.button("Cerrar sesión", icon=":material/logout:",
                              use_container_width=True, key="logout_btn"):
             st.session_state["_auth_ok"] = False
@@ -3820,6 +3822,24 @@ PALETAS = {
 }
 PALETA_DEFECTO, MODO_DEFECTO = "selva", "auto"
 
+# Dentro de la página «Anuncios» de FlujoChat (?origen=flujochat; «embed» lo reserva Streamlit y no llega): sus colores (tema «centralita
+# de noche», apps/web/app/globals.css) y su letra, y sin marca ni «Cerrar sesión» propios.
+# No está en PALETAS: no se elige en Apariencia, solo se usa al abrir desde FlujoChat.
+PALETA_FLUJOCHAT = {
+    "nombre": "FlujoChat", "desc": "La de FlujoChat",
+    "dark": _tema("#13121F", "#1B1A2B", "#262439", "#171627", "#EEEDF7", "#BAB7D4", "#9894B4",
+                  "#8F7CFF", "#120F2A", "#8F7CFF", "#5EE69A", "#FF6B78", "#FFB547"),
+    "light": _tema("#F6F5FB", "#FFFFFF", "#EEEDF6", "#F0EFF8", "#191729", "#4C4866", "#625E7C",
+                   "#5B46E0", "#FFFFFF", "#5B46E0", "#17834A", "#C22B3C", "#8A5300"),
+}
+
+
+def _embebido_flujochat() -> bool:
+    """¿Se abrió desde FlujoChat? Se recuerda en la sesión: la app cambia la URL al navegar."""
+    if st.query_params.get("origen") == "flujochat":
+        st.session_state["_embed_fc"] = True
+    return bool(st.session_state.get("_embed_fc"))
+
 
 def _preferencias_ui() -> tuple[str, str]:
     """(paleta, modo) guardados en Configuración → Apariencia. modo: auto|dark|light."""
@@ -3841,11 +3861,11 @@ def _inject_theme_vars():
     El modo "auto" sigue el ?theme=light|dark que manda Datibot (oscuro por defecto)."""
     pal, modo = _preferencias_ui()
     qp = (st.query_params.get("theme") or "").strip().lower()
-    if modo == "auto":
+    if modo == "auto" or _embebido_flujochat():
         theme = qp if qp in ("light", "dark") else "dark"
     else:
         theme = modo
-    T = PALETAS[pal][theme]
+    T = PALETA_FLUJOCHAT[theme] if _embebido_flujochat() else PALETAS[pal][theme]
     global TXT_HEX, GRID_HEX, TER_HEX, SUB_HEX, C_OK, C_SIGNAL
     global C_GREEN, C_RED, C_AMBER, C_BLUE, C_PURPLE, C_CYAN, C_WARN, C_BAD, ACC_HEX, NEU_HEX
     TXT_HEX, GRID_HEX, TER_HEX, SUB_HEX = T["txt"], T["brd"], T["ter"], T["sub"]
@@ -3861,6 +3881,28 @@ def _inject_theme_vars():
     st.markdown(f"<style>:root{{{css}}} html{{color-scheme:{theme};}}</style>", unsafe_allow_html=True)
     st.session_state["_ui_theme"] = theme
     st.session_state["_ui_paleta"] = pal
+
+
+def _inject_flujochat_css():
+    """Dentro de FlujoChat: su letra (IBM Plex Sans) en todo menos los íconos, sin el menú de
+    Streamlit y con los bordes que ya pone la página de FlujoChat."""
+    if not _embebido_flujochat():
+        return
+    st.markdown("""
+    <style>
+    @import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap');
+    .stApp :is(p, span, div, label, input, textarea, button, h1, h2, h3, h4, h5, h6, td, th, li, a, small, strong):not([data-testid="stIconMaterial"]):not([class*="material"]){
+        font-family:'IBM Plex Sans', sans-serif !important; font-stretch:normal !important; }
+    .stApp [data-testid="stIconMaterial"]{
+        font-family:'Material Symbols Outlined','Material Symbols Rounded','Material Icons' !important; }
+    [data-testid="stToolbar"], [data-testid="stDecoration"], [data-testid="stStatusWidget"]{ display:none !important; }
+    header[data-testid="stHeader"]{ background:transparent !important; height:0 !important; min-height:0 !important; }
+    /* Sin la franja vacía de arriba: el menú de FlujoChat ya está encima. */
+    .stMainBlockContainer, [data-testid="stMainBlockContainer"], .block-container{ padding-top:24px !important; }
+    [data-testid="stSidebarHeader"]{ height:auto !important; min-height:0 !important; padding:12px 16px 0 !important; }
+    [data-testid="stSidebarUserContent"]{ padding-top:8px !important; }
+    </style>
+    """, unsafe_allow_html=True)
 
 
 def _inject_responsive_css():
@@ -6387,6 +6429,7 @@ def main():
     _gate_password()
     _inject_css()
     _inject_responsive_css()
+    _inject_flujochat_css()
     # Página por query param (?pagina=…) — permite abrir la Configuración desde
     # Datibot aunque ya no esté en el menú. Se aplica una vez; luego manda la navegación.
     _qp = st.query_params.get("pagina")
