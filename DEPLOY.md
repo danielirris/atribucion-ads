@@ -43,6 +43,10 @@ POLLING_INTERVAL_SEG=300
 > `FLUJOCHAT_SSO_SECRET` (opcional, 32 caracteres o más): la misma clave que en la API de
 > FlujoChat. Con ella, los dueños entran desde la página «Anuncios» de FlujoChat sin escribir la
 > contraseña (permiso firmado que vence en 2 minutos y sirve una vez; ver `sso.py`).
+>
+> `FLUJOCHAT_API_URL` (opcional): la dirección pública de la API de FlujoChat
+> (`https://api.tu-dominio.com`). Con ella y la clave de arriba, la app lee sola las ventas de
+> FlujoChat con su ad_id (Configuración → Fuentes de ventas → FlujoChat; ver `flujochat_source.py`).
 
 ## 3. Volumen persistente (¡IMPORTANTE!)
 

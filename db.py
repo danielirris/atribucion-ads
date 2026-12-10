@@ -728,11 +728,13 @@ def _fuente_cond(fuente: Optional[str]):
     """Condición SQL para filtrar ventas por fuente. Devuelve (sql, args)."""
     f = (fuente or "todas").lower()
     if f == "excel":
-        return "hoja_origen NOT IN ('GoogleSheets','Supabase','Manual')", []
+        return "hoja_origen NOT IN ('GoogleSheets','Supabase','FlujoChat','Manual')", []
     if f in ("gsheets", "googlesheets"):
         return "hoja_origen = ?", ["GoogleSheets"]
     if f == "supabase":
         return "hoja_origen = ?", ["Supabase"]
+    if f == "flujochat":
+        return "hoja_origen = ?", ["FlujoChat"]
     return "", []
 
 
@@ -779,7 +781,24 @@ def borrar_ventas(hoja_origen: str) -> int:
         return cur.rowcount
 
 
-_EXCEL_COND = "hoja_origen NOT IN ('GoogleSheets','Supabase','Manual')"
+def borrar_venta_ext(hoja_origen: str, ext_id: str) -> int:
+    """Quita una venta de una fuente por su id (por ejemplo, un comprobante que dejó de valer)."""
+    with _LOCK, _conn() as conn:
+        cur = conn.execute("DELETE FROM ventas WHERE hoja_origen = ? AND ext_id = ?",
+                           (hoja_origen, ext_id))
+        conn.commit()
+        return cur.rowcount
+
+
+def ventas_por_ext(hoja_origen: str) -> dict:
+    """{ext_id: (ad_id, valor_venta, moneda)} de lo ya importado de una fuente."""
+    with _conn() as conn:
+        return {r["ext_id"]: (r["ad_id"], r["valor_venta"], r["moneda"]) for r in conn.execute(
+            "SELECT ext_id, ad_id, valor_venta, moneda FROM ventas "
+            "WHERE hoja_origen = ? AND ext_id IS NOT NULL", (hoja_origen,))}
+
+
+_EXCEL_COND = "hoja_origen NOT IN ('GoogleSheets','Supabase','FlujoChat','Manual')"
 
 
 def deduplicar_ventas_excel() -> int:
@@ -1015,7 +1034,7 @@ def valores_venta_distintos() -> dict:
             "SELECT DISTINCT hoja_origen FROM ventas WHERE hoja_origen IS NOT NULL")]
         prod = [r["producto"] for r in conn.execute(
             "SELECT DISTINCT producto FROM ventas WHERE producto IS NOT NULL AND producto <> ''")]
-    genericos = {"Manual", "GoogleSheets", "Supabase", "Seed"}
+    genericos = {"Manual", "GoogleSheets", "Supabase", "FlujoChat", "Seed"}
     origenes = sorted({o for o in orig if o and o not in genericos})
     productos = sorted({p for p in prod if p})
     return {"origenes": origenes, "productos": productos}

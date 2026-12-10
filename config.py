@@ -63,6 +63,15 @@ SUPABASE_KEY = os.getenv("SUPABASE_KEY", "").strip()
 def supabase_configurado() -> bool:
     return bool(SUPABASE_URL and SUPABASE_KEY)
 
+
+# Ventas de FlujoChat (flujochat_source.py): la dirección pública de su API y la misma clave
+# de la entrada sin contraseña (FLUJOCHAT_SSO_SECRET).
+FLUJOCHAT_API_URL = os.getenv("FLUJOCHAT_API_URL", "").strip().rstrip("/")
+
+
+def flujochat_configurado() -> bool:
+    return bool(FLUJOCHAT_API_URL and len(os.getenv("FLUJOCHAT_SSO_SECRET", "").strip()) >= 32)
+
 # Minutos en un día (para el cálculo de gasto estimado)
 MINUTOS_POR_DIA = 1440
 

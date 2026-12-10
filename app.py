@@ -54,7 +54,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v176 · 2026-12-10"
+APP_VERSION = "v177 · 2026-12-10"
 
 # --------------------------------------------------------------------------- #
 #  Paleta editorial (tema "papel"). Estos colores se usan en los estilos inline
@@ -4659,6 +4659,38 @@ def _panel_limpieza_ventas():
             st.error("Esto borra TODO el historial de ventas. Pulsa otra vez para confirmar.")
 
 
+def _panel_flujochat():
+    """Ventas de FlujoChat: cada comprobante válido con el anuncio por el que llegó la persona."""
+    import flujochat_source as fc
+    st.caption("Los comprobantes que FlujoChat da por válidos entran aquí con el **anuncio** por el "
+               "que llegó cada persona. Se leen solos cada pocos minutos, junto con las otras "
+               "fuentes. Si FlujoChat rechaza después un comprobante, la venta se quita.")
+    if not config.flujochat_configurado():
+        st.info("Falta configurar. En Easypanel, en este servicio, agrega "
+                "**FLUJOCHAT_API_URL** (la dirección de la API de FlujoChat, por ejemplo "
+                "`https://api.tu-dominio.com`) y usa la misma **FLUJOCHAT_SSO_SECRET** que ya "
+                "tiene FlujoChat. Luego vuelve a implementar.")
+        return
+    lec = db.lectura_ventas(fc.HOJA)
+    if lec["ultimo_ok"]:
+        st.success(f"Conectado. Última lectura correcta: {lec['ultimo_ok']}.")
+    if lec["motivo"]:
+        st.warning(f"La última lectura falló: {lec['motivo']}.")
+    st.caption("Si una venta entra también por Supabase o el Sheet (un bot que sigue en "
+               "Scalechat), se contaría dos veces: cada bot debe registrar sus ventas en una sola "
+               "fuente.")
+    if st.button("Leer ventas de FlujoChat ahora", type="primary", key="fc_sync"):
+        r = fc.sincronizar()
+        if r["ok"]:
+            st.success(f"Nuevas: {r['insertadas']} · Actualizadas: {r.get('actualizadas', 0)} · "
+                       f"Quitadas: {r.get('quitadas', 0)} (de {r.get('leidas', 0)} comprobantes "
+                       f"de los últimos {fc.DIAS} días).")
+            if r["insertadas"]:
+                db.set_config("ventas_cambio", db.a_texto(db.ahora()))
+        else:
+            st.error(r["error"])
+
+
 def _panel_supabase():
     st.subheader("Supabase (tus ventas)")
     st.caption("Fuente alternativa: una tabla de Supabase con tus ventas. Se une con "
@@ -4772,7 +4804,7 @@ def _panel_business_fuente():
     opciones = [_SIN_BIZ] + business
     # Fuentes conocidas: las que ya existen en la base + las genéricas.
     fuentes = list(dict.fromkeys(
-        (db.fuentes_ventas_distintas() or []) + ["GoogleSheets", "Supabase"]))
+        (db.fuentes_ventas_distintas() or []) + ["GoogleSheets", "Supabase", "FlujoChat"]))
     fuentes = [f for f in fuentes if f and f != "—"]
     if not fuentes:
         st.info("Aún no hay fuentes de ventas. Sube un Excel o sincroniza un Sheet/Supabase "
@@ -5211,15 +5243,17 @@ def pagina_configuracion():
     with grupos[0]:
         st.caption("Tus ventas pueden venir de varias fuentes a la vez. Aquí las conectas y "
                    "eliges en qué moneda vienen.")
-        t = st.tabs(["Google Sheets", "Supabase", "Business por fuente",
+        t = st.tabs(["Google Sheets", "Supabase", "FlujoChat", "Business por fuente",
                      "Moneda de las ventas"])
         with t[0]:
             _panel_gsheets()
         with t[1]:
             _panel_supabase()
         with t[2]:
-            _panel_business_fuente()
+            _panel_flujochat()
         with t[3]:
+            _panel_business_fuente()
+        with t[4]:
             _panel_moneda()
 
     # --- Grupo 2: conectar Facebook / Business ---

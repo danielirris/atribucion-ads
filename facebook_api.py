@@ -1718,6 +1718,9 @@ def fuentes_ventas_configuradas() -> dict:
         fuentes[gsheets.HOJA] = gsheets
     if config.supabase_configurado():
         fuentes[supabase_source.HOJA] = supabase_source
+    if config.flujochat_configurado():
+        import flujochat_source
+        fuentes[flujochat_source.HOJA] = flujochat_source
     return fuentes
 
 
