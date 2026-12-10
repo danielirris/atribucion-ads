@@ -690,6 +690,13 @@ def revisar() -> dict:
         pass
     finally:
         _REVISANDO.release()
+    # El resumen para FlujoChat (reglas, avisos y cifras) sale aparte: no frena la revisión.
+    try:
+        import flujochat_source
+        threading.Thread(target=flujochat_source.enviar_resumen, args=(dict(estado),),
+                         name="resumen-flujochat", daemon=True).start()
+    except Exception:
+        pass
     return estado
 
 

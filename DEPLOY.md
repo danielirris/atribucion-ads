@@ -47,6 +47,8 @@ POLLING_INTERVAL_SEG=300
 > `FLUJOCHAT_API_URL` (opcional): la dirección pública de la API de FlujoChat
 > (`https://api.tu-dominio.com`). Con ella y la clave de arriba, la app lee sola las ventas de
 > FlujoChat con su ad_id (Configuración → Fuentes de ventas → FlujoChat; ver `flujochat_source.py`).
+> Además, al terminar cada revisión de reglas le manda a FlujoChat un resumen firmado (reglas,
+> avisos y cifras de los conjuntos encendidos), que se ve en FlujoChat → Anuncios → Resumen y reglas.
 
 ## 3. Volumen persistente (¡IMPORTANTE!)
 

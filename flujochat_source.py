@@ -16,6 +16,7 @@ Se leen los últimos 45 días cada vez: así una venta que FlujoChat deja de dar
 """
 import hashlib
 import hmac
+import json
 import os
 import time
 from datetime import datetime, timedelta, timezone
@@ -146,3 +147,121 @@ def _sincronizar() -> dict:
     return {"ok": True, "insertadas": insertadas, "actualizadas": actualizadas,
             "quitadas": quitadas, "sin_valor": sin_valor, "sin_periodo": sin_periodo,
             "leidas": len(ventas), "completo": completo, "error": None}
+
+
+# --------------------------------------------------------------------------- #
+#  Resumen para FlujoChat: reglas, avisos y cifras de los conjuntos encendidos
+# --------------------------------------------------------------------------- #
+# Se manda al terminar cada revisión de reglas (reglas.revisar) a POST /ads/resumen. Va firmado
+# con otra clave derivada ("flujochat-resumen-v1") y la firma cubre el cuerpo. Montos en USD.
+
+def _iso(texto) -> Optional[str]:
+    """Texto local de la app ("2026-12-10T14:30:00") → ISO con la zona de la operación."""
+    dt = db.a_fecha(texto) if isinstance(texto, str) else texto
+    if not dt:
+        return None
+    try:
+        from zoneinfo import ZoneInfo
+        return dt.replace(tzinfo=ZoneInfo(config.APP_TZ)).isoformat()
+    except Exception:
+        return dt.isoformat()
+
+
+def _corto(txt, n) -> str:
+    txt = str(txt or "")
+    return txt if len(txt) <= n else txt[: n - 1] + "…"
+
+
+def armar_resumen(estado: dict) -> dict:
+    import reglas
+    ahora, aj = db.ahora(), reglas.ajustes()
+    avisos_txt = []
+    sin = estado.get("cuentas_sin_dato") or []
+    if sin:
+        avisos_txt.append("No se revisaron estas cuentas, porque Facebook no entregó su gasto: "
+                          + "; ".join(f"{x['nombre']} ({x['motivo']})" for x in sin[:5])
+                          + (f" y {len(sin) - 5} más" if len(sin) > 5 else "") + ".")
+    activas = [r for r in reglas.lista() if r["activa"]]
+    bloqueos = (estado.get("salud") or {}).get("bloqueos") or []
+    if bloqueos and any(reglas.usa(r, reglas.CON_VENTAS) for r in activas):
+        avisos_txt.append("No se revisaron las reglas que usan ventas. " + " ".join(bloqueos))
+    if any(reglas.usa(r, reglas.CON_CONVERSACIONES) for r in activas):
+        for x in estado.get("dudas_conv") or []:
+            avisos_txt.append(f"{x['nombre']}: {x['motivo']}. Sus avisos por conversaciones "
+                              "quedan con dudas.")
+
+    conjuntos = reglas._ULTIMOS.get("conjuntos") or []
+    hoy = (reglas._ULTIMOS.get("ahora") or ahora).date()
+    por_dia = {}
+    for c in conjuntos:
+        for d, f in c["dias"].items():
+            t = por_dia.setdefault(d, {"gasto": 0.0, "conv": 0.0, "ventas": 0.0, "ingresos": 0.0})
+            for k in t:
+                t[k] += float(f.get(k) or 0)
+    filas = []
+    for c in conjuntos:
+        m = reglas.medir(c, "7h", hoy)
+        dia = c["dias"].get(hoy.isoformat(), {})
+        filas.append({"nombre": _corto(c["nombre"], 200), "campana": _corto(c["campana_nombre"], 200),
+                      "cuenta": _corto(c["cuenta"], 200), "gasto": round(m["gasto"], 2),
+                      "conv": m["conv"], "ventas": m["ventas"], "ingresos": round(m["ingresos"], 2),
+                      "gastoHoy": round(float(dia.get("gasto") or 0), 2),
+                      "ventasHoy": float(dia.get("ventas") or 0)})
+    filas.sort(key=lambda f: -f["gasto"])
+
+    avisos = []
+    for a in db.avisos_reglas(desde=ahora - timedelta(days=30))[:300]:
+        try:
+            datos = json.loads(a["datos"] or "{}")
+        except ValueError:
+            datos = {}
+        avisos.append({
+            "creado": _iso(a["creado"]) or "", "conjunto": _corto(a["nombre"] or a["adset_id"], 200),
+            "cuenta": _corto(a["cuenta"], 200), "regla": _corto(datos.get("regla") or a["regla"], 120),
+            "tipo": a["tipo"] if a["tipo"] in ("apagaria", "dudoso") else "dudoso",
+            "dudas": _corto(a["dudas"], 1000) if a["dudas"] else None,
+            "valores": _corto(datos.get("valores"), 400), "veredicto": reglas.veredicto(a),
+            "gastoDespues": a["gasto_despues"], "ingresosDespues": a["ingresos_despues"]})
+
+    return {
+        "version": 1, "generado": _iso(ahora),
+        "revision": {"cuando": _iso(estado.get("cuando")), "completa": _iso(estado.get("completa")),
+                     "error": _corto(estado.get("error"), 300), "activa": bool(aj["activa"]),
+                     "cada": max(1, min(1440, int(aj["cada"]))),
+                     "avisos": [_corto(t, 400) for t in avisos_txt[:20]]},
+        "dias": [{"dia": d, **{k: round(v, 2) for k, v in t.items()}}
+                 for d, t in sorted(por_dia.items())][-31:],
+        "conjuntos": filas[:100],
+        "reglas": [{"id": _corto(r["id"], 60), "nombre": _corto(r["nombre"], 120),
+                    "activa": bool(r["activa"]), "frase": _corto(reglas.frase(r), 500)}
+                   for r in reglas.lista()[:50]],
+        "avisos": avisos,
+    }
+
+
+def firmar_resumen(cuerpo: bytes, secreto: Optional[str] = None,
+                   ahora: Optional[float] = None) -> str:
+    secreto = secreto if secreto is not None else _clave()
+    llave = hmac.new(secreto.encode(), b"flujochat-resumen-v1", hashlib.sha256).digest()
+    ts = int(ahora if ahora is not None else time.time())
+    mac = hmac.new(llave, f"{ts}.{hashlib.sha256(cuerpo).hexdigest()}".encode(),
+                   hashlib.sha256).hexdigest()
+    return f"{ts}.{mac}"
+
+
+def enviar_resumen(estado: dict) -> bool:
+    """Manda el resumen a FlujoChat. Nunca lanza errores: si falla, lo intenta en la próxima
+    revisión. Solo anota el código de respuesta (nunca la dirección ni la clave)."""
+    if not config.flujochat_configurado():
+        return False
+    try:
+        cuerpo = json.dumps(armar_resumen(estado), ensure_ascii=False).encode("utf-8")
+        r = requests.post(f"{config.FLUJOCHAT_API_URL}/ads/resumen", data=cuerpo, timeout=20,
+                          headers={"content-type": "application/json",
+                                   "x-flujochat-firma": firmar_resumen(cuerpo)})
+        if r.status_code >= 400:
+            print(f"[flujochat] resumen rechazado: HTTP {r.status_code}", flush=True)
+        return r.status_code < 400
+    except Exception as e:
+        print(f"[flujochat] no se pudo mandar el resumen ({type(e).__name__})", flush=True)
+        return False
