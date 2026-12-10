@@ -40,6 +40,9 @@ POLLING_INTERVAL_SEG=300
 >
 > Los tokens necesitan permisos **`ads_management`, `ads_read`, `business_management`**.
 > `APP_PASSWORD` pone un candado de acceso (recomendado en dominio público).
+> `FLUJOCHAT_SSO_SECRET` (opcional, 32 caracteres o más): la misma clave que en la API de
+> FlujoChat. Con ella, los dueños entran desde la página «Anuncios» de FlujoChat sin escribir la
+> contraseña (permiso firmado que vence en 2 minutos y sirve una vez; ver `sso.py`).
 
 ## 3. Volumen persistente (¡IMPORTANTE!)
 

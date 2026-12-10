@@ -37,6 +37,7 @@ import reglas
 import productos as catalogo
 import fx
 import ia
+import sso
 
 # Favicon: hexágono lima con la línea de crecimiento (static/favicon_gen.py lo regenera).
 # Va incrustado como data: URI porque Streamlit 1.57 responde 500 al servir archivos binarios
@@ -53,7 +54,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v174 · 2026-12-01"
+APP_VERSION = "v175 · 2026-12-10"
 
 # --------------------------------------------------------------------------- #
 #  Paleta editorial (tema "papel"). Estos colores se usan en los estilos inline
@@ -3610,6 +3611,14 @@ def _gate_password():
         return
     if st.session_state.get("_auth_ok"):
         return
+    # Entrada desde FlujoChat: permiso firmado que vence en minutos y sirve una vez (sso.py).
+    # No se guarda en la URL: si se recarga, FlujoChat pide un permiso nuevo.
+    permiso = st.query_params.get("sso")
+    if permiso:
+        del st.query_params["sso"]
+        if sso.verificar(permiso):
+            st.session_state["_auth_ok"] = True
+            return
     # Sesión recordada en la URL (sobrevive el F5/recarga del navegador).
     if st.query_params.get("s") == _auth_token():
         st.session_state["_auth_ok"] = True
