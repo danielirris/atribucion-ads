@@ -1,9 +1,11 @@
 """
 reglas.py
-Reglas de apagado de conjuntos de anuncios, escritas por el usuario. FASE 1: SOLO AVISAN.
+Reglas de apagado de conjuntos de anuncios, escritas por el usuario.
 
-Este archivo NO puede apagar, encender ni cambiar nada en Facebook: de facebook_api solo
-usa funciones de lectura (hay una prueba que lo comprueba). Cada revisión:
+Por defecto SOLO AVISA: no cambia nada en Facebook. Si el usuario enciende "Apagar
+automáticamente" (ajuste apagar_auto), además pausa los conjuntos que marca como SEGUROS
+(los 'apagaria'); los 'dudoso' nunca se apagan, y se respetan los topes (máx. por revisión,
+máx. porcentaje, "no tocar", espera y bloqueos por ventas). Cada revisión:
   1. Lee el gasto y las conversaciones de 8 días y comprueba qué datos sirven.
   2. Mira si cada conjunto encendido cumple alguna regla, con sus anuncios activos.
   3. Guarda qué HABRÍA apagado, y sigue 7 días el gasto, las conversaciones y las ventas de
@@ -68,6 +70,7 @@ EJEMPLOS = [
 ]
 AJUSTES = {
     "activa": True,              # revisiones automáticas
+    "apagar_auto": False,        # FASE 2: apagar en Facebook los 'apagaria' seguros (no solo avisar)
     "cada": 30,                  # minutos entre revisiones
     "max_revision": 3,           # conjuntos que apagaría como máximo en cada revisión
     "max_porcentaje": 30,        # si señala más en 24 h, pueden estar mal los datos
@@ -403,6 +406,7 @@ def _armar_conjuntos(ctx) -> list:
             "adset_id": c, "nombre": a0.get("adset_nombre") or a0.get("nombre") or c,
             "campana_nombre": a0.get("campaign_nombre") or "",
             "cuenta": a0.get("cuenta_nombre") or "", "cuenta_id": str(a0.get("cuenta_id") or ""),
+            "conexion_id": a0.get("conexion_id"),
             "ad_ids": ids, "tasa": tasa, "dias": dias, "encendido": encendido, "cambio": cambio,
             "vende_con_id": ctx.campana(a0) in ctx.campanas_con_venta,
             "gasto_dia": dias[hoy]["gasto"] / tasa if tasa else 0.0, "conv_dia": dias[hoy]["conv"],
@@ -562,11 +566,13 @@ def evaluar(ctx, reglas, aj, salud, abiertos, anteriores=()) -> dict:
             "dudas_conv": dudas_conv}
 
 
-def _guardar_avisos(senalados, abiertos, ahora) -> Counter:
+def _guardar_avisos(senalados, abiertos, ahora, apagar=False) -> tuple:
     """Guarda los avisos nuevos. Un conjunto no se repite mientras se le hace seguimiento;
-    un "dudoso" que después resulta seguro se convierte en "habría apagado"."""
+    un "dudoso" que después resulta seguro se convierte en "habría apagado". Si `apagar`
+    (FASE 2), además pausa en Facebook los 'apagaria' seguros. Los 'dudoso' NUNCA se apagan.
+    Devuelve (Counter por tipo, nº apagados en Facebook)."""
     previos = {a["adset_id"]: a for a in abiertos}
-    nuevos = Counter()
+    nuevos, apagados = Counter(), 0
     for x in senalados:
         c, r, previo = x["c"], x["r"], previos.get(x["c"]["adset_id"])
         campos = {
@@ -579,6 +585,13 @@ def _guardar_avisos(senalados, abiertos, ahora) -> Counter:
             if previo["regla"] == r["id"]:
                 db.actualizar_aviso_regla(previo["id"], {"dudas": campos["dudas"]})
             continue
+        # FASE 2: apagar de verdad, solo los seguros y solo con el interruptor encendido.
+        if apagar and x["tipo"] == "apagaria":
+            res = fb.cambiar_estado(c["adset_id"], "adset", False, c.get("conexion_id"))
+            if res["ok"]:
+                db.set_estado_ads(c["ad_ids"], False)
+                campos["apagado_en"] = db.a_texto(ahora)
+                apagados += 1
         if previo:
             db.actualizar_aviso_regla(previo["id"], {
                 **campos, "gasto_despues": None, "conv_despues": None, "ventas_despues": None,
@@ -587,7 +600,7 @@ def _guardar_avisos(senalados, abiertos, ahora) -> Counter:
             db.crear_aviso_regla({**campos, **{k: c[k] for k in (
                 "adset_id", "nombre", "cuenta", "cuenta_id")}})
         nuevos[x["tipo"]] += 1
-    return nuevos
+    return nuevos, apagados
 
 
 def _seguir(ctx, abiertos, ventas_al_dia) -> None:
@@ -721,7 +734,7 @@ def _revisar(estado) -> None:
     abiertos = db.avisos_reglas("siguiendo")
     ev = evaluar(ctx, lista(), aj, salud, abiertos,
                  db.avisos_reglas(desde=ahora - timedelta(days=30)))
-    nuevos = _guardar_avisos(ev["senalados"], abiertos, ahora)
+    nuevos, apagados = _guardar_avisos(ev["senalados"], abiertos, ahora, aj.get("apagar_auto"))
     _ULTIMOS.update(ahora=ahora, conjuntos=ev["conjuntos"])
 
     montos = [m for m in (ctx.usd(v, (ctx.por_id.get(v["ad_id"]) or {}).get("cuenta_moneda"))
@@ -731,6 +744,7 @@ def _revisar(estado) -> None:
     cuentas = {c["cuenta_id"]: c["cuenta"] for c in ev["conjuntos"]}
     estado.update(
         completa=db.a_texto(ahora), salud=salud, cuenta=ev["cuenta"], nuevos=dict(nuevos),
+        apagados=apagados,
         promedios={"venta": sum(montos) / len(montos) if len(montos) >= MIN_VENTAS else None,
                    "conversacion": gasto / conv if conv else None},
         dudas_conv=[{"nombre": cuentas.get(k) or k, "motivo": v} for k, v in ev["dudas_conv"].items()])

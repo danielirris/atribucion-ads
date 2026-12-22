@@ -5733,22 +5733,35 @@ def pagina_reglas():
     # opción elegida pero la pantalla la sigue marcando, y la lista no coincide.
     with st.container(key="rg_acciones", horizontal=True, vertical_alignment="center"):
         if st.button("Revisar ahora", icon=":material/refresh:", key="rg_revisar"):
-            with st.spinner("Leyendo el gasto y las ventas. No se cambia nada en Facebook…"):
+            with st.spinner("Leyendo el gasto y las ventas…"):
                 r = reglas.revisar()
             st.toast("Ya había una revisión en curso." if r.get("en_curso")
                      else "La revisión no se completó. Mira el aviso." if r["error"]
                      else "Revisión terminada.")
         st.toggle("Revisar automáticamente", value=bool(reglas.ajustes()["activa"]), key="rg_activa",
                   on_change=lambda: reglas.guardar_ajustes(activa=st.session_state["rg_activa"]))
+        st.toggle("Apagar automáticamente", value=bool(reglas.ajustes()["apagar_auto"]),
+                  key="rg_apagar_auto",
+                  on_change=lambda: reglas.guardar_ajustes(apagar_auto=st.session_state["rg_apagar_auto"]),
+                  help="Encendido: la app pausa sola en Facebook los conjuntos que una regla marca "
+                       "como seguros (máx. 3 por revisión; nunca los dudosos). Apagado: solo avisa y "
+                       "tú los apagas desde Avisos.")
 
     ahora, est, aj = db.ahora(), reglas.ultima_revision(), reglas.ajustes()
     cuando = db.a_fecha(est.get("cuando"))
     cada = f'Revisa cada {aj["cada"]} min con la app encendida'
+    modo = ("<b>Apaga sola en Facebook los conjuntos que marca como seguros (máx. 3 por revisión)</b>"
+            if aj["apagar_auto"] else
+            "<b>No apaga sola: marca los conjuntos y tú los apagas desde Avisos</b>")
     linea.markdown(
-        '<div class="estado-linea"><span><b>No apaga sola: marca los conjuntos y tú los apagas desde Avisos</b></span>'
+        f'<div class="estado-linea"><span>{modo}</span>'
         f'<span>Última revisión: {_fmt_hace(cuando, ahora) if cuando else "todavía ninguna"}</span>'
         f'<span>{cada if aj["activa"] else "Revisiones automáticas detenidas"}</span>'
         '</div>', unsafe_allow_html=True)
+    if aj["apagar_auto"]:
+        st.warning("**El apagado automático está encendido.** La app pausa sola en Facebook los "
+                   "conjuntos que una regla marca como seguros. Para solo avisar, apaga el interruptor "
+                   "**Apagar automáticamente**.")
     _reglas_estado(est)
     avisos = db.avisos_reglas(desde=ahora - timedelta(days=30))
     vista = st.segmented_control(
@@ -6121,11 +6134,15 @@ def _reglas_avisos(avisos, est):
         st.caption("Ninguna regla habría apagado un conjunto." if tipo == "apagaria"
                    else "No hay avisos con dudas.")
     else:
-        st.caption("Con estas cifras, la regla lo apagaría. El apagado automático está desactivado: "
-                   "aquí lo apagas tú, con el botón de cada uno."
-                   if tipo == "apagaria" else
-                   "Cumplen una regla, pero algún dato no es seguro o se pasó un límite. No se "
-                   "habrían apagado.")
+        if tipo == "apagaria":
+            auto = reglas.ajustes()["apagar_auto"]
+            st.caption("Con estas cifras, la regla lo apagaría. " + (
+                "El apagado automático está encendido: los seguros se pausan solos; también "
+                "puedes apagar cualquiera aquí." if auto else
+                "El apagado automático está apagado: aquí lo apagas tú, con el botón de cada uno."))
+        else:
+            st.caption("Cumplen una regla, pero algún dato no es seguro o se pasó un límite. No se "
+                       "habrían apagado.")
         ver = st.session_state.get("rg_ver", 20)
         if tipo == "apagaria":
             for a in sus_avisos[:ver]:
