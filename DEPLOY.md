@@ -49,6 +49,8 @@ POLLING_INTERVAL_SEG=300
 > FlujoChat con su ad_id (Configuración → Fuentes de ventas → FlujoChat; ver `flujochat_source.py`).
 > Además, al terminar cada revisión de reglas le manda a FlujoChat un resumen firmado (reglas,
 > avisos y cifras de los conjuntos encendidos), que se ve en FlujoChat → Anuncios → Resumen y reglas.
+> También manda el gasto por día de cada anuncio (encendido o apagado, 8 días), y FlujoChat se lo
+> suma al producto al que llegó la gente de ese anuncio.
 
 ## 3. Volumen persistente (¡IMPORTANTE!)
 

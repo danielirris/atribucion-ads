@@ -334,6 +334,12 @@ class _Contexto:
         self.gasto = fb.unir_partes(descarga["partes"], dict)
         # Solo sirven las cuentas que RESPONDIERON. Que una no salga en la lista no es "gastó 0".
         self.cuentas_ok = {str(act) for _con, act in descarga["partes"]}
+        # La cuenta y la moneda de cada anuncio con gasto, aunque ya no esté en la lista.
+        moneda_cuenta = {str(a.get("cuenta_id")): a.get("cuenta_moneda") for a in self.anuncios
+                         if a.get("cuenta_id") and a.get("cuenta_moneda")}
+        self.cuenta_gasto = {str(i): str(act) for (_con, act), p in descarga["partes"].items()
+                             for i in p["datos"]}
+        self.monedas_gasto = {i: moneda_cuenta.get(act) for i, act in self.cuenta_gasto.items()}
         self.fuente = db.get_config("fuente_ventas", "todas")
         manana = _inicio_dia(ahora) + timedelta(days=1)
         self.ventas = db.ventas_detalle(manana - timedelta(days=31), manana, self.fuente)
@@ -736,6 +742,12 @@ def _revisar(estado) -> None:
                  db.avisos_reglas(desde=ahora - timedelta(days=30)))
     nuevos, apagados = _guardar_avisos(ev["senalados"], abiertos, ahora, aj.get("apagar_auto"))
     _ULTIMOS.update(ahora=ahora, conjuntos=ev["conjuntos"])
+    try:                                  # solo para FlujoChat: si falla, la revisión sigue
+        import flujochat_source
+        _ULTIMOS["gasto"] = flujochat_source._gasto_anuncios(ctx)
+    except Exception as e:
+        _ULTIMOS.pop("gasto", None)
+        print(f"[flujochat] no se pudo armar el gasto ({type(e).__name__})", flush=True)
 
     montos = [m for m in (ctx.usd(v, (ctx.por_id.get(v["ad_id"]) or {}).get("cuenta_moneda"))
                           for v in ctx.ventas) if m > 0]

@@ -172,6 +172,34 @@ def _corto(txt, n) -> str:
     return txt if len(txt) <= n else txt[: n - 1] + "…"
 
 
+MAX_ANUNCIOS = 1200
+
+
+def _gasto_anuncios(ctx) -> list:
+    """El gasto por día de CADA anuncio que gastó, encendido o apagado: con el ad_id FlujoChat
+    sabe a qué producto llegó la gente y le suma su gasto."""
+    filas = []
+    for ad_id, por_dia in ctx.gasto.items():
+        dias = {d: float(f.get("gasto") or 0) for d, f in por_dia.items() if f.get("gasto")}
+        if not dias:
+            continue
+        a = ctx.por_id.get(str(ad_id)) or {}
+        moneda = (a.get("cuenta_moneda") or ctx.monedas_gasto.get(str(ad_id)) or "").upper()
+        if not moneda:
+            continue        # sin moneda no se puede pasar a dólares: mejor no inventar
+        tasa = ctx.tasa(moneda)
+        filas.append({
+            "adId": str(ad_id), "nombre": _corto(a.get("nombre"), 200),
+            "campanaId": str(a.get("campaign_id") or ""),
+            "campana": _corto(a.get("campaign_nombre"), 200),
+            "cuentaId": str(a.get("cuenta_id") or ctx.cuenta_gasto.get(str(ad_id)) or ""),
+            "cuenta": _corto(a.get("cuenta_nombre"), 200), "moneda": moneda,
+            "dias": [{"dia": d, "gasto": round(g, 2), "usd": round(g * tasa, 4)}
+                     for d, g in sorted(dias.items())]})
+    filas.sort(key=lambda f: -sum(d["usd"] for d in f["dias"]))
+    return filas[:MAX_ANUNCIOS]
+
+
 def armar_resumen(estado: dict) -> dict:
     import reglas
     ahora, aj = db.ahora(), reglas.ajustes()
@@ -223,8 +251,13 @@ def armar_resumen(estado: dict) -> dict:
             "valores": _corto(datos.get("valores"), 400), "veredicto": reglas.veredicto(a),
             "gastoDespues": a["gasto_despues"], "ingresosDespues": a["ingresos_despues"]})
 
+    # Solo lo que se descargó completo: si la última revisión falló, va el de la anterior.
+    gasto = reglas._ULTIMOS.get("gasto")
+    extra = {"gasto": {"cuando": _iso(reglas._ULTIMOS["ahora"]), "hoy": hoy.isoformat(),
+                       "anuncios": gasto}} if gasto is not None else {}
+
     return {
-        "version": 1, "generado": _iso(ahora),
+        "version": 1, "generado": _iso(ahora), **extra,
         "revision": {"cuando": _iso(estado.get("cuando")), "completa": _iso(estado.get("completa")),
                      "error": _corto(estado.get("error"), 300), "activa": bool(aj["activa"]),
                      "cada": max(1, min(1440, int(aj["cada"]))),
