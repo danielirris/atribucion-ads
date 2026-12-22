@@ -742,12 +742,16 @@ def _revisar(estado) -> None:
                  db.avisos_reglas(desde=ahora - timedelta(days=30)))
     nuevos, apagados = _guardar_avisos(ev["senalados"], abiertos, ahora, aj.get("apagar_auto"))
     _ULTIMOS.update(ahora=ahora, conjuntos=ev["conjuntos"])
+    import flujochat_source
     try:                                  # solo para FlujoChat: si falla, la revisión sigue
-        import flujochat_source
         _ULTIMOS["gasto"] = flujochat_source._gasto_anuncios(ctx)
     except Exception as e:
         _ULTIMOS.pop("gasto", None)
         print(f"[flujochat] no se pudo armar el gasto ({type(e).__name__})", flush=True)
+    try:
+        flujochat_source.actualizar_interaccion(ctx)
+    except Exception as e:
+        print(f"[flujochat] no se pudo leer la interacción ({type(e).__name__})", flush=True)
 
     montos = [m for m in (ctx.usd(v, (ctx.por_id.get(v["ad_id"]) or {}).get("cuenta_moneda"))
                           for v in ctx.ventas) if m > 0]

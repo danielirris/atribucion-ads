@@ -200,6 +200,57 @@ def _gasto_anuncios(ctx) -> list:
     return filas[:MAX_ANUNCIOS]
 
 
+# Interacción de cada anuncio (7 días). Se lee cada 3 horas para no gastar el cupo de Facebook;
+# si una cuenta falla, se deja lo último que entregó, hasta un día.
+INTERACCION_HORAS = 3
+MAX_INTERACCION = 300
+_INTERACCION = {"intento": None, "cuando": None, "partes": {}, "textos": {}, "gasto": {}}
+
+
+def actualizar_interaccion(ctx) -> None:
+    import facebook_api as fb
+    m, ahora = _INTERACCION, ctx.ahora
+    if not config.flujochat_configurado():
+        return
+    if m["intento"] and ahora - m["intento"] < timedelta(hours=INTERACCION_HORAS):
+        return
+    m["intento"] = ahora
+    desde = (ctx.hoy - timedelta(days=6)).isoformat()
+    for clave, p in fb.descargar_interaccion(desde, ctx.hoy.isoformat())["partes"].items():
+        m["partes"][clave] = {"cuando": ahora, "datos": p["datos"]}
+        m["cuando"] = ahora
+    m["partes"] = {k: p for k, p in m["partes"].items()
+                   if ahora - p["cuando"] < timedelta(hours=24)}
+    m["gasto"] = {str(i): ctx.tasa((ctx.por_id.get(str(i)) or {}).get("cuenta_moneda")
+                                   or ctx.monedas_gasto.get(str(i)) or "USD")
+                  * sum(float(f.get("gasto") or 0) for d, f in dias.items() if d >= desde)
+                  for i, dias in ctx.gasto.items()}
+    faltan = {i for i, _ in _con_interaccion() if i not in m["textos"]}
+    if faltan and not fb._freno_general_reciente():
+        m["textos"].update(fb.unir_partes(fb.descargar_textos(faltan)["partes"], dict))
+
+
+def _con_interaccion() -> list:
+    """[(ad_id, datos)] de los anuncios que más gastaron en los 7 días."""
+    m = _INTERACCION
+    todos = [(i, d) for p in m["partes"].values() for i, d in p["datos"].items()
+             if d["impresiones"] > 0]
+    todos.sort(key=lambda x: -m["gasto"].get(x[0], 0))
+    return todos[:MAX_INTERACCION]
+
+
+def _interaccion() -> dict:
+    m = _INTERACCION
+    if not m["cuando"]:
+        return {}
+    filas = []
+    for ad_id, d in _con_interaccion():
+        t = m["textos"].get(ad_id) or {}
+        filas.append({"adId": ad_id, **d, "titulo": _corto(t.get("titulo"), 300),
+                      "texto": _corto(t.get("texto"), 1200)})
+    return {"interaccion": {"cuando": _iso(m["cuando"]), "anuncios": filas}}
+
+
 def armar_resumen(estado: dict) -> dict:
     import reglas
     ahora, aj = db.ahora(), reglas.ajustes()
@@ -255,6 +306,7 @@ def armar_resumen(estado: dict) -> dict:
     gasto = reglas._ULTIMOS.get("gasto")
     extra = {"gasto": {"cuando": _iso(reglas._ULTIMOS["ahora"]), "hoy": hoy.isoformat(),
                        "anuncios": gasto}} if gasto is not None else {}
+    extra.update(_interaccion())
 
     return {
         "version": 1, "generado": _iso(ahora), **extra,

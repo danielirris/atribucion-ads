@@ -959,6 +959,63 @@ def descargar_dias(desde: str, hasta: str) -> dict:
     return _descargar_por_cuenta(leer, "reglas")
 
 
+def descargar_interaccion(desde: str, hasta: str) -> dict:
+    """Cómo reacciona la gente a cada anuncio entre dos fechas (incluidas), separado por cuenta:
+    cuántos lo vieron, se quedaron 3 segundos, llegaron a la mitad, tocaron el botón, etc.
+    SOLO LECTURA: una consulta de insights por cuenta. Datos: {ad_id: {...}}."""
+    def leer(cuenta, _cta):
+        resultado: dict = {}
+        for row in cuenta.get_insights(
+                params={"level": "ad", "limit": 500,
+                        "time_range": {"since": desde, "until": hasta}},
+                fields=["ad_id", "impressions", "reach", "inline_link_clicks", "actions",
+                        "video_p50_watched_actions"]):
+            ad_id = row.get("ad_id")
+            if not ad_id:
+                continue
+            acc = {a.get("action_type"): _to_float(a.get("value"))
+                   for a in (row.get("actions") or [])}
+            resultado[str(ad_id)] = {
+                "impresiones": _to_float(row.get("impressions")),
+                "alcance": _to_float(row.get("reach")),
+                "clics": _to_float(row.get("inline_link_clicks")),
+                "vistas3s": acc.get("video_view", 0.0),
+                "mitad": sum(_to_float(a.get("value"))
+                             for a in (row.get("video_p50_watched_actions") or [])),
+                "reacciones": acc.get("post_reaction", 0.0),
+                "comentarios": acc.get("comment", 0.0),
+                "compartidos": acc.get("post", 0.0),
+                "guardados": acc.get("onsite_conversion.post_save", 0.0),
+                # Los tipos de conversación cuentan a la misma gente: el mayor, no la suma.
+                "conv": max((acc.get(t, 0.0) for t in MSG_ACTION_TYPES), default=0.0),
+            }
+        return resultado
+    return _descargar_por_cuenta(leer, "interacción")
+
+
+def descargar_textos(ids: set) -> dict:
+    """Título y texto de estos anuncios, separado por cuenta: {ad_id: {"titulo", "texto"}}.
+    SOLO LECTURA. Como mucho 100 por cuenta en cada llamado."""
+    cuenta_de = {str(a["ad_id"]): str(a.get("cuenta_id") or "").replace("act_", "")
+                 for a in db.obtener_anuncios()}
+
+    def leer(cuenta, cta):
+        act = str(cta["act_id"]).replace("act_", "")
+        propios = [i for i in ids if cuenta_de.get(i) == act][:100]
+        if not propios:
+            return {}
+        resultado = {}
+        for ad in cuenta.get_ads(
+                fields=["id", "creative{title,body}"],
+                params={"limit": 100, "filtering": [
+                    {"field": "id", "operator": "IN", "value": propios}]}):
+            creativo = _a_dict(ad.get("creative") or {})
+            resultado[str(ad["id"])] = {"titulo": str(creativo.get("title") or ""),
+                                        "texto": str(creativo.get("body") or "")}
+        return resultado
+    return _descargar_por_cuenta(leer, "textos")
+
+
 def descargar_gasto_lifetime(date_preset: str = "maximum") -> dict:
     """Gasto ACUMULADO (lifetime) por anuncio, separado por cuenta: {ad_id: spend_nativo}.
     Una llamada de insights por cuenta (sin time_increment -> total del rango 'maximum').
