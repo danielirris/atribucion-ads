@@ -54,7 +54,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v178 · 2026-12-10"
+APP_VERSION = "v179 · 2026-12-22"
 
 # --------------------------------------------------------------------------- #
 #  Paleta editorial (tema "papel"). Estos colores se usan en los estilos inline
@@ -3895,12 +3895,24 @@ def _inject_flujochat_css():
         font-family:'IBM Plex Sans', sans-serif !important; font-stretch:normal !important; }
     .stApp [data-testid="stIconMaterial"]{
         font-family:'Material Symbols Outlined','Material Symbols Rounded','Material Icons' !important; }
-    [data-testid="stToolbar"], [data-testid="stDecoration"], [data-testid="stStatusWidget"]{ display:none !important; }
+    /* Con la columna cerrada, el botón que la vuelve a abrir vive en esta barra: ahí se deja. */
+    .stApp:not(:has([data-testid="stExpandSidebarButton"])) [data-testid="stToolbar"],
+    [data-testid="stToolbarActions"], [data-testid="stAppDeployButton"], [data-testid="stMainMenu"],
+    [data-testid="stDecoration"], [data-testid="stStatusWidget"]{ display:none !important; }
     header[data-testid="stHeader"]{ background:transparent !important; height:0 !important; min-height:0 !important; }
     /* Sin la franja vacía de arriba: el menú de FlujoChat ya está encima. */
     .stMainBlockContainer, [data-testid="stMainBlockContainer"], .block-container{ padding-top:24px !important; }
     [data-testid="stSidebarHeader"]{ height:auto !important; min-height:0 !important; padding:12px 16px 0 !important; }
     [data-testid="stSidebarUserContent"]{ padding-top:8px !important; }
+    [data-testid="stExpandSidebarButton"]{ position:fixed !important; top:8px; left:12px; z-index:1000;
+        width:40px; height:40px; min-height:40px !important; border-radius:8px !important;
+        background:var(--card) !important; border:1px solid var(--card-brd) !important; }
+    [data-testid="stExpandSidebarButton"]:hover{ background:var(--surf2) !important; }
+    /* Sitio para el botón, sin la franja vacía de arriba. */
+    .stApp:has([data-testid="stExpandSidebarButton"]) [data-testid="stMainBlockContainer"]{ padding-left:68px !important; }
+    @media (max-width:940px){
+        .stApp:has([data-testid="stExpandSidebarButton"]) [data-testid="stMainBlockContainer"]{
+            padding-left:16px !important; padding-top:60px !important; } }
     </style>
     """, unsafe_allow_html=True)
 
