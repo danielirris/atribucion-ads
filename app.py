@@ -5745,7 +5745,7 @@ def pagina_reglas():
     cuando = db.a_fecha(est.get("cuando"))
     cada = f'Revisa cada {aj["cada"]} min con la app encendida'
     linea.markdown(
-        '<div class="estado-linea"><span><b>Solo avisa: no apaga ni cambia nada en Facebook</b></span>'
+        '<div class="estado-linea"><span><b>No apaga sola: marca los conjuntos y tú los apagas desde Avisos</b></span>'
         f'<span>Última revisión: {_fmt_hace(cuando, ahora) if cuando else "todavía ninguna"}</span>'
         f'<span>{cada if aj["activa"] else "Revisiones automáticas detenidas"}</span>'
         '</div>', unsafe_allow_html=True)
@@ -5798,7 +5798,7 @@ def _mis_reglas(avisos=None):
            f"{_num(prom['venta'])} US$ de ingreso por venta" if prom.get("venta") else ""]
     ref = " y ".join(x for x in ref if x).replace("$", "\\$")     # dos "$" serían una fórmula
     st.caption("Cada regla revisa los conjuntos encendidos y sus anuncios activos. Deben cumplirse "
-               "**todas** sus condiciones. Por ahora solo te avisa."
+               "**todas** sus condiciones. Te avisa, y desde la pestaña **Avisos** apagas cada uno con un toque."
                + (f" Tus promedios: **{ref}**." if ref else ""))
     lista = reglas.lista()
     for r in lista:
@@ -6069,10 +6069,50 @@ def _aviso_html(a) -> str:
             f'<div class="rg-x" title="{esc(d["frase"])}">{esc(d["valores"])}</div>{dudas}{despues}</div>')
 
 
+def _aplicar_aviso(a):
+    """Apaga en Facebook el conjunto de un aviso. Acción MANUAL (botón + confirmación): el
+    motor de reglas sigue siendo de solo lectura; lo único que toca Facebook es esto."""
+    ids = json.loads(a["ad_ids"])
+    ans = [x for x in (db.obtener_anuncio(i) for i in ids) if x]
+    conexion_id = ans[0].get("conexion_id") if ans else None
+    r = fb.cambiar_estado(a["adset_id"], "adset", False, conexion_id)
+    if r["ok"]:
+        db.set_estado_ads(ids, False)
+        db.actualizar_aviso_regla(a["id"], {"apagado_en": db.a_texto(db.ahora())})
+        _bitacora_estado({"nombre": a["nombre"], "status_obj_id": a["adset_id"],
+                          "status_nivel": "adset", "cuenta": a["cuenta"]}, False)
+        st.session_state["rg_apagar_msg"] = (
+            "ok", f"«{a['nombre']}»: apagado en Facebook. Deja de gastar.")
+    else:
+        st.session_state["rg_apagar_msg"] = ("err", f"No se pudo apagar: {r['error']}")
+
+
+@st.dialog("Apagar conjunto")
+def _dialog_apagar_aviso():
+    a = st.session_state.get("rg_apagar")
+    if not a:
+        return
+    d = json.loads(a["datos"])
+    st.markdown(f"**{_md(a['nombre'])}**")
+    st.caption(f"{a['cuenta'] or ''} · ID {a['adset_id']}")
+    st.markdown(f"Regla: **{_md(d['regla'])}** — {_md(d['valores'])}")
+    st.warning("Se pausa el conjunto en Facebook y deja de gastar. Puedes volver a "
+               "encenderlo cuando quieras.")
+    if st.button("Sí, apagar en Facebook", type="primary", key="rg_apagar_ok", width="stretch"):
+        with st.spinner("Apagando en Facebook…"):
+            _aplicar_aviso(a)
+        st.session_state.pop("rg_apagar", None)
+        st.rerun()
+
+
 def _reglas_avisos(avisos, est):
     grupos = {"apagaria": "Apagaría", "dudoso": "Con dudas"}
     n = {t: sum(a["tipo"] == t for a in avisos) for t in grupos}
     st.subheader("Avisos de los últimos 30 días")
+    msg = st.session_state.pop("rg_apagar_msg", None)
+    if msg:
+        (st.success if msg[0] == "ok" else st.error)(msg[1])
+        st.toast(msg[1])
     tipo = st.segmented_control("Avisos", list(grupos), default="apagaria", key="rg_tipo",
                                 format_func=lambda t: f"{grupos[t]} ({n[t]})",
                                 label_visibility="collapsed") or "apagaria"
@@ -6081,12 +6121,26 @@ def _reglas_avisos(avisos, est):
         st.caption("Ninguna regla habría apagado un conjunto." if tipo == "apagaria"
                    else "No hay avisos con dudas.")
     else:
-        st.caption("Con estas cifras, la regla lo habría apagado. En realidad, sigue como tú lo tengas."
+        st.caption("Con estas cifras, la regla lo apagaría. El apagado automático está desactivado: "
+                   "aquí lo apagas tú, con el botón de cada uno."
                    if tipo == "apagaria" else
                    "Cumplen una regla, pero algún dato no es seguro o se pasó un límite. No se "
                    "habrían apagado.")
         ver = st.session_state.get("rg_ver", 20)
-        st.markdown("".join(map(_aviso_html, sus_avisos[:ver])), unsafe_allow_html=True)
+        if tipo == "apagaria":
+            for a in sus_avisos[:ver]:
+                st.markdown(_aviso_html(a), unsafe_allow_html=True)
+                ids = json.loads(a["ad_ids"])
+                encendido = any(reglas.es_activo(x)
+                                for x in (db.obtener_anuncio(i) for i in ids) if x)
+                if a["apagado_en"] or not encendido:
+                    st.caption("Ya está apagado.")
+                elif st.button("Apagar en Facebook", icon=":material/power_settings_new:",
+                               key=f"rg_ap_{a['id']}"):
+                    st.session_state["rg_apagar"] = a
+                    _dialog_apagar_aviso()
+        else:
+            st.markdown("".join(map(_aviso_html, sus_avisos[:ver])), unsafe_allow_html=True)
         if len(sus_avisos) > ver:
             st.button(f"Ver más ({len(sus_avisos) - ver})", key="rg_mas",
                       on_click=lambda: st.session_state.update(rg_ver=ver + 20))
