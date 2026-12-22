@@ -1,8 +1,8 @@
 // registrar-venta — recibe una venta desde Scalechat (nodo "API externa") y la guarda en
 // public.ventas. Sustituye a n8n: limpia los datos y hace upsert por venta_ref.
 //
-// Seguridad: exige la clave VENTAS_TOKEN (secreto de la función) en ?token=… o en la
-// cabecera x-token. Sin ella responde 401. Escribe con la service role (solo existe aquí).
+// Seguridad: exige la clave VENTAS_TOKEN (secreto de la función) en ?token=…, en la
+// cabecera x-token o en el campo "token" del cuerpo. Sin ella responde 401. Escribe con la service role (solo existe aquí).
 //
 // Acepta POST con JSON (plano o anidado), POST de formulario, o GET con parámetros.
 // Los nombres de campo son flexibles (nombre / nombre_cliente / name…, valor / monto…).
@@ -18,7 +18,7 @@ const json = (status: number, body: Json) =>
 
 // "Fecha de compra" -> "fecha_de_compra"; quita tildes, espacios, guiones y llaves {{ }}
 const norm = (k: string) =>
-  k.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase()
+  k.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase()
     .replace(/[{}]/g, "").trim().replace(/[\s\-.]+/g, "_");
 
 // Aplana objetos anidados: {contact:{name:"x"}} -> {contact_name:"x", name:"x"}
@@ -82,7 +82,7 @@ const NOMBRES: Json = {
 };
 const MONEDA: Json = {
   CO: "COP", MX: "MXN", PE: "PEN", CL: "CLP", EC: "USD", AR: "ARS", BO: "BOB", PY: "PYG",
-  UY: "UYU", VE: "USD", GT: "GTQ", SV: "USD", HN: "HNL", NI: "NIO", CR: "CRC", PA: "USD",
+  UY: "UYU", VE: "VES", GT: "GTQ", SV: "USD", HN: "HNL", NI: "NIO", CR: "CRC", PA: "USD",
   ES: "EUR", US: "USD",
 };
 
@@ -116,9 +116,7 @@ const slug = (s: string | null) => (s ? norm(s).replace(/[^a-z0-9_]/g, "").slice
 
 Deno.serve(async (req) => {
   const url = new URL(req.url);
-  const recibido = url.searchParams.get("token") ?? req.headers.get("x-token") ?? "";
   if (!TOKEN) return json(500, { ok: false, error: "Falta configurar el secreto VENTAS_TOKEN en la función." });
-  if (recibido !== TOKEN) return json(401, { ok: false, error: "Token inválido." });
 
   // Cuerpo: JSON, formulario o parámetros de la URL (todo se mezcla; el cuerpo gana).
   let cuerpo: unknown = {};
@@ -136,7 +134,15 @@ Deno.serve(async (req) => {
     return json(400, { ok: false, error: "El cuerpo no es JSON válido." });
   }
   const params = Object.fromEntries([...url.searchParams.entries()].filter(([k]) => k !== "token"));
-  const crudo = { ...params, ...(cuerpo as Json) };
+  const crudo: Json = { ...params, ...(cuerpo as Json) };
+
+  // La clave puede venir en ?token=, en la cabecera x-token o en el cuerpo ("token"), que es
+  // donde Scalechat reemplaza con seguridad la variable de bot {{token-ventas}}.
+  const recibido = url.searchParams.get("token") ?? req.headers.get("x-token")
+    ?? (typeof crudo.token === "string" ? crudo.token.trim() : "");
+  delete crudo.token; // nunca se guarda en payload
+  if (recibido !== TOKEN) return json(401, { ok: false, error: "Token inválido." });
+
   const d = aplanar(crudo);
 
   const celular = soloDigitos(tomar(d, "celular", "telefono", "phone", "phone_number", "whatsapp", "wa_id", "numero", "contact_phone", "contacto_telefono"));
@@ -156,8 +162,12 @@ Deno.serve(async (req) => {
     });
   }
 
+  // Misma persona + mismo producto + mismo día = la misma venta (reintentos no duplican).
+  // Sin contacto ni celular no hay forma de saberlo: se usa un id único para no pisar
+  // la venta de otra persona.
+  const quien = contacto ?? celular;
   const ventaRef = tomar(d, "venta_ref", "id_venta", "transaction_id")
-    ?? `${contacto ?? celular ?? "anonimo"}-${slug(producto)}-${fc.slice(0, 10)}`;
+    ?? (quien ? `${quien}-${slug(producto)}-${fc.slice(0, 10)}` : `sin-contacto-${crypto.randomUUID()}`);
 
   const fila = {
     venta_ref: ventaRef,
