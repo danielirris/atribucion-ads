@@ -55,7 +55,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v185 · 2026-12-23"
+APP_VERSION = "v186 · 2026-12-23"
 
 # --------------------------------------------------------------------------- #
 #  Paleta editorial (tema "papel"). Estos colores se usan en los estilos inline
@@ -1297,14 +1297,14 @@ def _rango_actual(ahora):
         # (hasta=None) y cualquier venta con fecha futura mal leída caía en "Hoy".
         return "today", "", "", medianoche, manana
     if rango_lbl == "Ayer":
-        # cutoff = ayer 00:00, hasta = hoy 00:00; date_preset 'yesterday' usa la zona
-        # horaria de la cuenta en Facebook (gasto más exacto).
+        # cutoff = ayer 00:00, hasta = hoy 00:00. facebook_api lo pide con el calendario de la
+        # operación, no con el de cada cuenta: gasto y ventas cubren las mismas horas.
         return "yesterday", "", "", medianoche - timedelta(days=1), medianoche
     if rango_lbl == "Este mes":
         return "this_month", "", "", medianoche.replace(day=1), manana
     RANGO = {
-        "Últimos 7 días": ("last_7d", ahora - timedelta(days=7)),
-        "Últimos 30 días": ("last_30d", ahora - timedelta(days=30)),
+        "Últimos 7 días": ("last_7d", medianoche - timedelta(days=6)),
+        "Últimos 30 días": ("last_30d", medianoche - timedelta(days=29)),
         "Máximo": ("maximum", None),
     }
     dp, cut = RANGO.get(rango_lbl, ("today", medianoche))
@@ -1622,6 +1622,11 @@ def seccion_vista_general():
                       "Sus filas muestran «—», y la ganancia y el ROAS totales **no están completos**.") if _hay_conexion_fb() else ""
     if aviso:
         st.warning(aviso)
+    if fb.ZONAS_SIN_HORA:
+        st.warning("Facebook no entregó el gasto por hora de "
+                   + ", ".join(sorted(set(fb.ZONAS_SIN_HORA.values()))[:5])
+                   + ". Su día empieza a otra hora que el tuyo, así que su gasto de hoy **puede "
+                   "no coincidir** con tus ventas de hoy.")
     fechas = rango_lbl
     if since:       # calendario: las fechas elegidas (hasta_dt es el día siguiente al último)
         fechas = " a ".join(dict.fromkeys(

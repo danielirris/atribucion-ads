@@ -23,8 +23,10 @@ import os
 import re
 import threading
 import traceback
-from datetime import timedelta
+import time
+from datetime import date, datetime, timedelta
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 import config
 import db
@@ -374,7 +376,7 @@ def _descubrir_cuentas(api, env_account: Optional[str] = None) -> list:
     Devuelve [{"act_id","account_id","name"}] accesibles por el token.
     Si env_account está dado (conexión .env), usa solo esa cuenta.
     """
-    campos = ["account_id", "name", "business_country_code", "currency"]
+    campos = ["account_id", "name", "business_country_code", "currency", "timezone_name"]
     if env_account:
         try:
             acc = AdAccount(env_account, api=api).api_get(fields=campos)
@@ -382,7 +384,7 @@ def _descubrir_cuentas(api, env_account: Optional[str] = None) -> list:
                      "account_id": acc.get("account_id"),
                      "name": acc.get("name") or env_account,
                      "pais": acc.get("business_country_code"),
-                     "moneda": acc.get("currency")}]
+                     "moneda": acc.get("currency"), "zona": acc.get("timezone_name")}]
         except Exception:
             return [{"act_id": env_account, "account_id": env_account.replace("act_", ""),
                      "name": env_account, "pais": None, "moneda": None}]
@@ -396,7 +398,7 @@ def _descubrir_cuentas(api, env_account: Optional[str] = None) -> list:
         cuentas.append({"act_id": act_id, "account_id": acc_id,
                         "name": a.get("name") or act_id,
                         "pais": a.get("business_country_code"),
-                        "moneda": a.get("currency")})
+                        "moneda": a.get("currency"), "zona": a.get("timezone_name")})
     return cuentas
 
 
@@ -796,6 +798,7 @@ def _descargar_por_cuenta(leer, consulta: str) -> dict:
         if not cuentas and any(str(a.get("conexion_id")) == str(con["id"])
                                for a in db.obtener_anuncios()):
             _fallo(con, None, "Facebook no devolvió sus cuentas")
+        _ZONAS.update({str(c.get("account_id")): c.get("zona") for c in cuentas})
         for idx, cta in enumerate(cuentas):
             en_espera = _pausa(con, cta, consulta)
             if en_espera:
@@ -830,10 +833,178 @@ def unir_partes(partes: dict, vacio):
     return total
 
 
-def _params_rango(date_preset: str, time_range: Optional[dict]) -> dict:
+def _fechas(date_preset: str, time_range: Optional[dict] = None):
+    """(desde, hasta) con el calendario de la OPERACIÓN (Bogotá), incluidas las dos; None si es
+    "todo". Los nombres de Facebook ("today", "last_7d") usan el calendario de cada cuenta: en
+    una cuenta 10 horas adelante, su "hoy" empieza a las 2 p. m. y borraba el gasto de la
+    mañana, mientras las ventas sí eran de todo el día. Los "últimos N días" incluyen hoy."""
     if time_range and time_range.get("since") and time_range.get("until"):
-        return {"time_range": {"since": time_range["since"], "until": time_range["until"]}}
-    return {"date_preset": date_preset}
+        return time_range["since"], time_range["until"]
+    hoy = db.ahora().date()
+    if date_preset == "today":
+        d = h = hoy
+    elif date_preset == "yesterday":
+        d = h = hoy - timedelta(days=1)
+    elif date_preset == "this_month":
+        d, h = hoy.replace(day=1), hoy
+    else:
+        m = re.fullmatch(r"last_(\d+)d", date_preset or "")
+        if not m:
+            return None
+        d, h = hoy - timedelta(days=int(m.group(1)) - 1), hoy
+    return d.isoformat(), h.isoformat()
+
+
+def _params_rango(date_preset: str, time_range: Optional[dict]) -> dict:
+    f = _fechas(date_preset, time_range)
+    return {"time_range": {"since": f[0], "until": f[1]}} if f else {"date_preset": date_preset}
+
+
+# --------------------------------------------------------------------------- #
+#  Cuentas con otra zona horaria: el gasto se lee por HORA y se pasa a la hora local
+# --------------------------------------------------------------------------- #
+_HORA = "hourly_stats_aggregated_by_advertiser_time_zone"
+_CAMPOS_HORA = ["ad_id", "adset_id", "campaign_id", "spend", "impressions", "clicks",
+                "actions", "action_values"]
+_HORAS = {}                    # act_id → {día de la cuenta: {"ts", "filas"}}
+_HORAS_LOCKS = {}
+_HORAS_LOCK = threading.Lock()
+HORAS_RECIENTE_SEG = 60        # ayer y hoy cambian: solo se comparten entre descargas seguidas
+HORAS_VIEJO_SEG = 12 * 3600
+HORAS_TROZO_DIAS = 7
+ZONAS_SIN_HORA = {}            # {act_id: nombre}: Facebook no quiso dar sus horas
+_ZONAS = {}                    # {account_id sin "act_": zona}, para la gráfica de un anuncio
+
+
+def _zona_distinta(zona, desde: str, hasta: str) -> bool:
+    """¿El día de la cuenta empieza a otra hora que el de la operación en esas fechas?"""
+    if not zona or zona == config.APP_TZ:
+        return False
+    try:
+        a, b = ZoneInfo(zona), ZoneInfo(config.APP_TZ)
+        return any(datetime.fromisoformat(f"{d}T{h}:30:00").replace(tzinfo=a).utcoffset()
+                   != datetime.fromisoformat(f"{d}T{h}:30:00").replace(tzinfo=b).utcoffset()
+                   for d in (desde, hasta) for h in ("00", "23"))
+    except Exception:
+        return False
+
+
+def _acciones(row, campo="actions") -> dict:
+    return {a.get("action_type"): _to_float(a.get("value")) for a in (row.get(campo) or [])}
+
+
+def _conversaciones(row) -> float:
+    """Los tipos de conversación cuentan a la MISMA gente: vale el mayor. Sumarlos la duplicaba."""
+    acc = _acciones(row)
+    return max((acc.get(t, 0.0) for t in MSG_ACTION_TYPES), default=0.0)
+
+
+def _medidas(row) -> dict:
+    acc, val = _acciones(row), _acciones(row, "action_values")
+    return {"spend": _to_float(row.get("spend")),
+            "impressions": _to_float(row.get("impressions")),
+            "clicks": _to_float(row.get("clicks")), "conv": _conversaciones(row),
+            "compras": sum(v for t, v in acc.items() if t in PURCHASE_ACTION_TYPES),
+            "compras_valor": sum(v for t, v in val.items() if t in PURCHASE_ACTION_TYPES)}
+
+
+def _repartir(horas: list, campo: str, total: float, entero: bool) -> None:
+    """Deja `campo` de esas horas sumando `total` (el del día completo). Facebook puede no dar
+    algunas acciones por hora: se reparten según los clics o, si no hubo, según el gasto."""
+    peso = next((k for k in (campo, "clicks", "spend") if sum(h[k] for h in horas) > 0), None)
+    if not horas:
+        return
+    suma = sum(h[peso] for h in horas) if peso else len(horas)
+    pesos = [h[peso] if peso else 1.0 for h in horas]
+    va, puesto = 0.0, 0.0
+    for h, p in zip(horas, pesos):
+        va += total * p / suma
+        hasta = float(int(va + 0.5 + 1e-9)) if entero else va
+        h[campo], puesto = hasta - puesto, hasta
+
+
+def _leer_horas(cuenta, desde: str, hasta: str, zona: str) -> dict:
+    """{día de la cuenta: [filas por hora]} con su día en hora local. Dos consultas: la del día
+    completo (la cifra exacta) y la de sus horas (cómo se reparte)."""
+    base = {"level": "ad", "limit": 500, "time_increment": 1,
+            "time_range": {"since": desde, "until": hasta}}
+    dias = {}
+    for row in cuenta.get_insights(params=base, fields=_CAMPOS_HORA):
+        if row.get("ad_id") and row.get("date_start"):
+            dias[(str(row["ad_id"]), row["date_start"])] = (row, _medidas(row))
+    grupos = {}
+    tz, local = ZoneInfo(zona), ZoneInfo(config.APP_TZ)
+    if dias:
+        _contar_llamado()
+        for row in cuenta.get_insights(params={**base, "breakdowns": [_HORA]},
+                                       fields=_CAMPOS_HORA):
+            ad_id, dia, hora = row.get("ad_id"), row.get("date_start"), str(row.get(_HORA) or "")
+            if not (ad_id and dia and hora[:2].isdigit()):
+                continue
+            # La mitad de la hora: sirve también para zonas de media hora.
+            momento = datetime.fromisoformat(f"{dia}T{hora[:2]}:30:00").replace(tzinfo=tz)
+            grupos.setdefault((str(ad_id), dia), []).append(
+                {**_medidas(row), "hora": hora[:2],
+                 "dia": momento.astimezone(local).date().isoformat()})
+    salida = {}
+    for (ad_id, dia), (row, total) in dias.items():
+        horas = sorted(grupos.get((ad_id, dia), []), key=lambda h: h["hora"])
+        if not horas:
+            if total["spend"] > 0 and not grupos:
+                raise ValueError("Facebook no entregó el gasto por hora")
+            # Un anuncio suelto sin horas (acaba de empezar): si es de hoy, cuenta en este momento.
+            es_hoy = dia == datetime.now(tz).date().isoformat()
+            horas = [{**total, "hora": "12",
+                      "dia": db.ahora().date().isoformat() if es_hoy else dia}]
+        for campo in ("spend", "impressions", "clicks", "conv", "compras", "compras_valor"):
+            _repartir(horas, campo, total[campo], campo in ("conv", "compras"))
+        for h in horas:
+            h.update(ad_id=ad_id, adset_id=str(row.get("adset_id") or ""),
+                     campaign_id=str(row.get("campaign_id") or ""))
+        salida.setdefault(dia, []).extend(horas)
+    return salida
+
+
+def _filas_locales(cuenta, cta, desde: str, hasta: str) -> Optional[list]:
+    """Las filas por hora de una cuenta con OTRA zona, entre dos días LOCALES (incluidos). None
+    si la cuenta va a la misma hora, o si Facebook no da sus horas (queda en ZONAS_SIN_HORA)."""
+    act, zona = cta["act_id"], cta.get("zona")
+    if not _zona_distinta(zona, desde, hasta):
+        return None
+    tz, local = ZoneInfo(zona), ZoneInfo(config.APP_TZ)
+    ini = datetime.fromisoformat(f"{desde}T00:00:00").replace(tzinfo=local).astimezone(tz).date()
+    fin = datetime.fromisoformat(f"{hasta}T23:59:59").replace(tzinfo=local).astimezone(tz).date()
+    hoy = datetime.now(tz).date()
+    fin = min(fin, hoy)            # Facebook no acepta fechas futuras
+    with _HORAS_LOCK:
+        lock = _HORAS_LOCKS.setdefault(act, threading.Lock())
+    with lock:
+        guardado, ahora = _HORAS.setdefault(act, {}), time.time()
+
+        def vence(d):
+            e = guardado.get(d.isoformat())
+            limite = HORAS_RECIENTE_SEG if (hoy - d).days <= 2 else HORAS_VIEJO_SEG
+            return e is None or ahora - e["ts"] >= limite
+        todos = [ini + timedelta(days=i) for i in range((fin - ini).days + 1)]
+        faltan = [d for d in todos if vence(d)]
+        try:
+            while faltan:
+                d0 = faltan[0]
+                d1 = [d for d in faltan if (d - d0).days < HORAS_TROZO_DIAS][-1]
+                nuevas = _leer_horas(cuenta, d0.isoformat(), d1.isoformat(), zona)
+                for i in range((d1 - d0).days + 1):
+                    d = (d0 + timedelta(days=i)).isoformat()
+                    guardado[d] = {"ts": ahora, "filas": nuevas.get(d, [])}
+                faltan = [d for d in faltan if d > d1]
+        except Exception as e:
+            if _es_rate_limit(e):
+                raise
+            ZONAS_SIN_HORA[act] = cta.get("name") or act
+            _log(f"Facebook no entregó las horas de {cta.get('name')}: {motivo_seguro(e)}")
+            return None
+        ZONAS_SIN_HORA.pop(act, None)
+        return [f for d in todos for f in guardado[d.isoformat()]["filas"]
+                if desde <= f["dia"] <= hasta]
 
 
 def descargar_insights(date_preset: str = "today", nivel: str = "ad",
@@ -848,7 +1019,26 @@ def descargar_insights(date_preset: str = "today", nivel: str = "ad",
     nivel = nivel if nivel in ("ad", "adset", "campaign") else "ad"
     id_field = {"ad": "ad_id", "adset": "adset_id", "campaign": "campaign_id"}[nivel]
 
-    def leer(cuenta, _cta):
+    def _fila(m):
+        return {
+            "spend": m["spend"],
+            "cpm": m["spend"] / m["impressions"] * 1000 if m["impressions"] else 0.0,
+            "ctr": m["clicks"] / m["impressions"] * 100 if m["impressions"] else 0.0,
+            "impressions": m["impressions"], "clicks": m["clicks"], "conversaciones": m["conv"],
+            "costo_conversacion": (m["spend"] / m["conv"]) if m["conv"] > 0 else None,
+            "compras": m["compras"], "compras_valor": m["compras_valor"]}
+
+    def leer(cuenta, cta):
+        fechas = _fechas(date_preset, time_range)
+        horas = _filas_locales(cuenta, cta, *fechas) if fechas else None
+        if horas is not None:
+            sumas = {}
+            for f in horas:
+                m = sumas.setdefault(f[id_field], dict.fromkeys(
+                    ("spend", "impressions", "clicks", "conv", "compras", "compras_valor"), 0.0))
+                for k in m:
+                    m[k] += f[k]
+            return {i: _fila(m) for i, m in sumas.items() if i}
         resultado = {}
         for row in cuenta.get_insights(
                 params={"level": nivel, "limit": 500, **_params_rango(date_preset, time_range)},
@@ -857,28 +1047,7 @@ def descargar_insights(date_preset: str = "today", nivel: str = "ad",
             ad_id = row.get(id_field)
             if not ad_id:
                 continue
-            spend = _to_float(row.get("spend"))
-            conv = 0.0
-            compras = 0.0
-            for a in (row.get("actions") or []):
-                at = a.get("action_type")
-                if at in MSG_ACTION_TYPES:
-                    conv += _to_float(a.get("value"))
-                if at in PURCHASE_ACTION_TYPES:
-                    compras += _to_float(a.get("value"))
-            compras_valor = 0.0
-            for a in (row.get("action_values") or []):
-                if a.get("action_type") in PURCHASE_ACTION_TYPES:
-                    compras_valor += _to_float(a.get("value"))
-            resultado[str(ad_id)] = {
-                "spend": spend, "cpm": _to_float(row.get("cpm")),
-                "ctr": _to_float(row.get("ctr")),
-                "impressions": _to_float(row.get("impressions")),
-                "clicks": _to_float(row.get("clicks")),
-                "conversaciones": conv,
-                "costo_conversacion": (spend / conv) if conv > 0 else None,
-                "compras": compras, "compras_valor": compras_valor,
-            }
+            resultado[str(ad_id)] = _fila(_medidas(row))
         return resultado
     return _descargar_por_cuenta(leer, "cifras")
 
@@ -909,14 +1078,38 @@ def serie_diaria(obj_id: str, nivel: str, conexion_id: Optional[int] = None,
             obj = AdSet(obj_id, api=api)
         else:
             obj = Ad(obj_id, api=api)
-        rows = obj.get_insights(
-            params={"date_preset": date_preset, "time_increment": 1},
-            fields=["spend"])
+        params = {"time_increment": 1, "limit": 500, **_params_rango(date_preset, None)}
+        rows = list(obj.get_insights(params=params, fields=["spend", "account_id"]))
+        fechas = _fechas(date_preset)
+        act = next((str(r.get("account_id")) for r in rows if r.get("account_id")), None)
+        zona = _ZONAS.get(act)
+        if fechas and _zona_distinta(zona, *fechas):
+            return _serie_por_hora(obj, zona, *fechas)
         return [{"date": r.get("date_start"), "spend": _to_float(r.get("spend"))}
                 for r in rows]
     except Exception as e:
         _log(f"Facebook no entregó la gráfica de {obj_id}: {motivo_seguro(e)}")
         return None
+
+
+def _serie_por_hora(obj, zona: str, desde: str, hasta: str) -> list:
+    """serie_diaria de una cuenta con otra zona: suma sus horas en el día local."""
+    tz, local = ZoneInfo(zona), ZoneInfo(config.APP_TZ)
+    ini = date.fromisoformat(desde) - timedelta(days=1)
+    fin = min(date.fromisoformat(hasta) + timedelta(days=1), datetime.now(tz).date())
+    dias = {}
+    for r in obj.get_insights(
+            params={"time_increment": 1, "limit": 500, "breakdowns": [_HORA],
+                    "time_range": {"since": ini.isoformat(), "until": fin.isoformat()}},
+            fields=["spend"]):
+        hora = str(r.get(_HORA) or "")
+        if not (r.get("date_start") and hora[:2].isdigit()):
+            continue
+        dia = datetime.fromisoformat(f"{r['date_start']}T{hora[:2]}:30:00").replace(
+            tzinfo=tz).astimezone(local).date().isoformat()
+        if desde <= dia <= hasta:
+            dias[dia] = dias.get(dia, 0.0) + _to_float(r.get("spend"))
+    return [{"date": d, "spend": g} for d, g in sorted(dias.items())]
 
 
 def descargar_gasto_diario(date_preset: str = "last_7d") -> dict:
@@ -925,11 +1118,18 @@ def descargar_gasto_diario(date_preset: str = "last_7d") -> dict:
     cada cuenta son {ad_id: {"YYYY-MM-DD": spend_nativo}}.
 
     El gasto viene en la moneda de la cuenta; el llamador lo pasa a USD."""
-    def leer(cuenta, _cta):
+    def leer(cuenta, cta):
         resultado: dict = {}
+        fechas = _fechas(date_preset)
+        horas = _filas_locales(cuenta, cta, *fechas) if fechas else None
+        if horas is not None:
+            for f in horas:
+                d = resultado.setdefault(f["ad_id"], {})
+                d[f["dia"]] = d.get(f["dia"], 0.0) + f["spend"]
+            return resultado
         for row in cuenta.get_insights(
-                params={"level": "ad", "limit": 500,
-                        "date_preset": date_preset, "time_increment": 1},
+                params={"level": "ad", "limit": 500, "time_increment": 1,
+                        **_params_rango(date_preset, None)},
                 fields=["ad_id", "spend"]):
             ad_id = row.get("ad_id")
             dia = row.get("date_start")
@@ -943,18 +1143,24 @@ def descargar_dias(desde: str, hasta: str) -> dict:
     """Gasto y conversaciones por DÍA y por anuncio entre dos fechas (incluidas), separado
     por cuenta. Lo usan las reglas. SOLO LECTURA: una consulta de insights por cuenta.
     Los datos de cada cuenta son {ad_id: {"YYYY-MM-DD": {"gasto": nativo, "conv": n}}}."""
-    def leer(cuenta, _cta):
+    def leer(cuenta, cta):
         resultado: dict = {}
+        horas = _filas_locales(cuenta, cta, desde, hasta)
+        if horas is not None:
+            for f in horas:
+                d = resultado.setdefault(f["ad_id"], {}).setdefault(
+                    f["dia"], {"gasto": 0.0, "conv": 0.0})
+                d["gasto"] += f["spend"]
+                d["conv"] += f["conv"]
+            return resultado
         for row in cuenta.get_insights(
                 params={"level": "ad", "limit": 500, "time_increment": 1,
                         "time_range": {"since": desde, "until": hasta}},
                 fields=["ad_id", "spend", "actions"]):
             ad_id, dia = row.get("ad_id"), row.get("date_start")
             if ad_id and dia:
-                conv = sum(_to_float(a.get("value")) for a in (row.get("actions") or [])
-                           if a.get("action_type") in MSG_ACTION_TYPES)
                 resultado.setdefault(str(ad_id), {})[dia] = {
-                    "gasto": _to_float(row.get("spend")), "conv": conv}
+                    "gasto": _to_float(row.get("spend")), "conv": _conversaciones(row)}
         return resultado
     return _descargar_por_cuenta(leer, "reglas")
 
@@ -1037,13 +1243,28 @@ def descargar_gasto_por_pais(date_preset: str = "today", time_range: Optional[di
     """
     def leer(cuenta, cta):
         moneda = cta.get("moneda") or "USD"
-        return [{"country": str(r["country"]).upper(),
-                 "spend": _to_float(r.get("spend")), "moneda": moneda}
-                for r in cuenta.get_insights(
-                    params={"level": "account", "breakdowns": ["country"], "limit": 500,
-                            **_params_rango(date_preset, time_range)},
-                    fields=["spend"])
-                if r.get("country")]
+        fechas = _fechas(date_preset, time_range)
+        horas = _filas_locales(cuenta, cta, *fechas) if fechas else None
+        rango = _params_rango(date_preset, time_range)
+        if horas is not None:
+            # Facebook no da país y hora a la vez: el total es el exacto en hora local y se
+            # reparte según los países de los días de la cuenta que cubren ese rango.
+            tz, local = ZoneInfo(cta["zona"]), ZoneInfo(config.APP_TZ)
+            ini, fin = (datetime.fromisoformat(f"{d}T{h}").replace(tzinfo=local).astimezone(tz)
+                        .date() for d, h in ((fechas[0], "00:00:00"), (fechas[1], "23:59:59")))
+            rango = {"time_range": {"since": ini.isoformat(),
+                                    "until": min(fin, datetime.now(tz).date()).isoformat()}}
+        filas = [{"country": str(r["country"]).upper(),
+                  "spend": _to_float(r.get("spend")), "moneda": moneda}
+                 for r in cuenta.get_insights(
+                     params={"level": "account", "breakdowns": ["country"], "limit": 500, **rango},
+                     fields=["spend"])
+                 if r.get("country")]
+        if horas is not None:
+            suma, total = sum(f["spend"] for f in filas), sum(f["spend"] for f in horas)
+            for f in filas:
+                f["spend"] *= total / suma if suma else 0.0
+        return filas
     return _descargar_por_cuenta(leer, "gasto por país")
 
 
