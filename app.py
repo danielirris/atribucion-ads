@@ -33,6 +33,7 @@ import facebook_api as fb
 import excel_watcher as watcher
 import supabase_source as supa
 import gsheets as gs
+import ordenes
 import reglas
 import productos as catalogo
 import fx
@@ -54,7 +55,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v183 · 2026-12-23"
+APP_VERSION = "v184 · 2026-12-23"
 
 # --------------------------------------------------------------------------- #
 #  Paleta editorial (tema "papel"). Estos colores se usan en los estilos inline
@@ -97,6 +98,7 @@ def arrancar_servicios():
     fb.inicializar_api()
     fb.iniciar_polling()      # hilo de polling de Facebook + sync de ventas (Sheets/Supabase)
     reglas.iniciar()          # reglas de apagado: SOLO AVISAN, no cambian nada en Facebook
+    ordenes.iniciar()         # encender y apagar lo que una persona pidió desde FlujoChat
     # El watcher de Excel local queda DESACTIVADO: la fuente es Google Sheets (el Excel
     # era una descarga del mismo Sheet y solo duplicaba). Se puede reactivar con env
     # EXCEL_WATCHER=1 si algún día se necesita un Excel local.

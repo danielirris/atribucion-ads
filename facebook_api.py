@@ -1205,6 +1205,43 @@ def cambiar_estado(obj_id: str, nivel: str, activar: bool,
         return {"ok": False, "error": str(e)}
 
 
+# Facebook no lo muestra aunque esté encendido.
+_NO_SALE = {"DISAPPROVED", "PENDING_REVIEW", "PENDING_BILLING_INFO", "WITH_ISSUES",
+            "ARCHIVED", "DELETED"}
+
+
+def leer_estados(obj_id: str, nivel: str, conexion_id: Optional[int] = None) -> dict:
+    """{ad_id: estado} del anuncio, o de todos los del conjunto o la campaña. Se calcula con lo
+    que está apagado en cada nivel, porque el estado final tarda en llegar después de un cambio.
+    {} si no se pudo leer."""
+    campos = ["id", "status", "effective_status", "adset{status}", "campaign{status}"]
+    try:
+        api = _api_para_conexion(conexion_id)
+        if nivel == "ad":
+            ads = [Ad(obj_id, api=api).api_get(fields=campos)]
+        else:
+            clase = Campaign if nivel == "campaign" else AdSet
+            ads = list(clase(obj_id, api=api).get_ads(fields=campos, params={"limit": 500}))
+        estados = {}
+        for ad in ads:
+            if ad.get("status") == "PAUSED":
+                estado = "PAUSED"
+            elif ad.get("effective_status") in _NO_SALE:
+                estado = "OTRO"
+            elif _a_dict(ad.get("campaign")).get("status") == "PAUSED":
+                estado = "CAMPAIGN_PAUSED"
+            elif _a_dict(ad.get("adset")).get("status") == "PAUSED":
+                estado = "ADSET_PAUSED"
+            else:
+                estado = "ACTIVE"
+            estados[str(ad["id"])] = estado
+        return estados
+    except Exception as e:
+        _log(f"El cambio de {nivel} {obj_id} se hizo, pero no se pudo volver a leer "
+             f"({type(e).__name__})")
+        return {}
+
+
 # --------------------------------------------------------------------------- #
 #  Duplicación de anuncios
 # --------------------------------------------------------------------------- #

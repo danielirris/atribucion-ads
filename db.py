@@ -330,6 +330,16 @@ def set_estado_ads(ad_ids: list, activar: bool) -> None:
         conn.commit()
 
 
+def set_estados(estados: dict) -> None:
+    """Guarda cómo quedó cada anuncio {ad_id: estado}. «OTRO» = archivado o en revisión."""
+    with _LOCK, _conn() as conn:
+        conn.executemany(
+            "UPDATE anuncios SET activo = ?, effective_status = ? WHERE ad_id = ?",
+            [(1 if e == "ACTIVE" else 0, "" if e == "OTRO" else e, str(i))
+             for i, e in estados.items()])
+        conn.commit()
+
+
 def obtener_anuncios(solo_activos: bool = False) -> list:
     with _conn() as conn:
         q = "SELECT * FROM anuncios"

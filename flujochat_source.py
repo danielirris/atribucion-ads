@@ -213,6 +213,7 @@ def _lista_anuncios(ctx) -> list:
             estado = "OTRO"     # ya no sale en la lista de Facebook: archivado o en revisión
         filas.append({
             "adId": str(a["ad_id"]), "nombre": _corto(a.get("nombre"), 200),
+            "conjuntoId": str(a.get("adset_id") or ""),
             "conjunto": _corto(a.get("adset_nombre"), 200),
             "campanaId": str(a.get("campaign_id") or ""),
             "campana": _corto(a.get("campaign_nombre"), 200),
