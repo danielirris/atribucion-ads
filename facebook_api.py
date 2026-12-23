@@ -1250,6 +1250,10 @@ _ADSET_FIELDS = ["name", "campaign_id", "daily_budget", "lifetime_budget", "bill
                  "destination_type"]
 
 
+# Con esto Facebook revisa el pedido y responde si lo aceptaría, pero NO crea nada.
+_SOLO_VALIDAR = ("validate_only",)
+
+
 def _act_id(cuenta_id) -> str:
     s = str(cuenta_id or "")
     return s if s.startswith("act_") else f"act_{s}"
@@ -1288,13 +1292,15 @@ def _leer_ad_src(api, ad_id: str) -> dict:
 
 
 def _crear_ad_manual(api, act: str, name: str, adset_id: str, creative_id: str,
-                     status: str = "PAUSED", dry_run: bool = False):
+                     status: str = "PAUSED", dry_run: bool = False, validar: bool = False):
     """PASO 2 — crea el anuncio duplicado reutilizando el MISMO creative_id
     (conserva la publicación y su prueba social). NO crea un post nuevo."""
     params = {"name": str(name)[:390], "adset_id": adset_id,
               "creative": {"creative_id": creative_id}, "status": status}
     if dry_run:
         return {"dry_run": True, "endpoint": f"{act}/ads", "params": params}
+    if validar:
+        params["execution_options"] = list(_SOLO_VALIDAR)
     return _con_backoff(lambda: AdAccount(act, api=api).create_ad(params=params))
 
 
@@ -1330,7 +1336,8 @@ def _nombre_base_y_siguiente(api, campaign_id, nombre) -> tuple:
 
 def _crear_adset_manual(api, act: str, src: dict, presupuesto_nat=None,
                         status: str = "PAUSED", sufijo: str = "— copia",
-                        dry_run: bool = False, moneda=None, nombre: Optional[str] = None):
+                        dry_run: bool = False, moneda=None, nombre: Optional[str] = None,
+                        validar: bool = False):
     """PASO 3 — reconstruye un conjunto con los mismos ajustes del origen.
     Reglas: nunca daily+lifetime a la vez; si la campaña es CBO no se manda
     presupuesto; start_time en el pasado se omite; targeting/promoted_object
@@ -1357,6 +1364,8 @@ def _crear_adset_manual(api, act: str, src: dict, presupuesto_nat=None,
                 p["daily_budget"] = src.get("daily_budget")
             elif src.get("lifetime_budget"):
                 p["lifetime_budget"] = src.get("lifetime_budget")
+        if validar:
+            p["execution_options"] = list(_SOLO_VALIDAR)
         return p
 
     if dry_run:
@@ -1495,10 +1504,123 @@ def _resolver_adset_de_copia(copia: dict, nuevo_ad_id: Optional[str], api) -> Op
     return None
 
 
+def _params_campana(c: dict, nombre: str, status: str) -> dict:
+    """Lo que se manda para crear la copia de una campaña."""
+    cp = {"name": nombre[:390], "objective": c.get("objective"), "status": status,
+          "special_ad_categories": c.get("special_ad_categories") or []}
+    if c.get("buying_type"):
+        cp["buying_type"] = c["buying_type"]
+    if c.get("daily_budget") or c.get("lifetime_budget"):
+        if c.get("daily_budget"):
+            cp["daily_budget"] = c["daily_budget"]
+        else:
+            cp["lifetime_budget"] = c["lifetime_budget"]
+        if c.get("bid_strategy"):
+            cp["bid_strategy"] = c["bid_strategy"]
+    else:
+        # Desde la versión 24, Facebook rechaza (4834011) toda campaña con el presupuesto en
+        # los conjuntos si no se le dice si lo comparten. Se copia lo que tenga la original.
+        cp["is_adset_budget_sharing_enabled"] = bool(c.get("is_adset_budget_sharing_enabled"))
+    return cp
+
+
+_CAMPAIGN_FIELDS = ["name", "objective", "status", "special_ad_categories", "buying_type",
+                    "daily_budget", "lifetime_budget", "bid_strategy",
+                    "is_adset_budget_sharing_enabled"]
+
+
+def revisar_duplicado(nivel: str, obj_id: str, presupuesto: float,
+                      conexion_id: Optional[int] = None, cuenta_id: Optional[str] = None,
+                      moneda=None) -> list:
+    """Le pregunta a Facebook si aceptaría la copia, SIN crear nada. Devuelve
+    [{"que", "ok", "error"}]. Los conjuntos y anuncios se revisan contra la campaña y el
+    conjunto originales, porque los nuevos todavía no existen."""
+    api = _api_para_conexion(conexion_id) if SDK_DISPONIBLE else None
+    if api is None or not obj_id or not cuenta_id:
+        return []
+    act, salida = _act_id(cuenta_id), []
+
+    def probar(que, fn):
+        try:
+            fn()
+            salida.append({"que": que, "ok": True, "error": None})
+        except FacebookRequestError as e:
+            salida.append({"que": que, "ok": False, "error": _fmt_fb_error(e)})
+        except Exception as e:
+            salida.append({"que": que, "ok": False, "error": str(e)})
+
+    def anuncio(nombre, adset_id, creative_id):
+        probar(f"Anuncio {nombre}", lambda: _crear_ad_manual(
+            api, act, nombre, adset_id, creative_id, validar=True))
+
+    def conjunto(src, adset_id, monto):
+        probar(f"Conjunto {src.get('name') or adset_id}", lambda: _crear_adset_manual(
+            api, act, src, monto, moneda=moneda, nombre=src.get("name"), validar=True))
+        for a in _ads_de_adset(api, adset_id):
+            anuncio(a["name"], adset_id, a["creative_id"])
+
+    try:
+        if nivel == "ad":
+            s = _leer_ad_src(api, obj_id)
+            anuncio(s.get("name") or obj_id, s.get("adset_id"), s.get("creative_id"))
+        elif nivel == "adset":
+            conjunto(_a_dict(AdSet(obj_id, api=api).api_get(fields=_ADSET_FIELDS)), obj_id,
+                     presupuesto)
+        else:
+            c = _a_dict(Campaign(obj_id, api=api).api_get(fields=_CAMPAIGN_FIELDS))
+            cp = _params_campana(c, c.get("name") or "Campaña", "PAUSED")
+            probar("Campaña", lambda: _con_backoff(lambda: AdAccount(act, api=api).create_campaign(
+                params={**cp, "execution_options": list(_SOLO_VALIDAR)})))
+            es_cbo = bool(c.get("daily_budget") or c.get("lifetime_budget"))
+            for x in Campaign(obj_id, api=api).get_ad_sets(fields=_ADSET_FIELDS + ["id"]):
+                src = _a_dict(x)
+                conjunto(src, str(src.get("id") or ""), None if es_cbo else presupuesto)
+    except FacebookRequestError as e:
+        salida.append({"que": "Leer el original", "ok": False, "error": _fmt_fb_error(e)})
+    return salida
+
+
+def _anotar_duplicado(nivel, obj_id, cuenta_nombre, pedidas, res) -> None:
+    """Deja en la bitácora qué pasó y, si algo falló, el motivo que dio Facebook: antes solo se
+    veía en la ventana y al cerrarla ya no había cómo saberlo."""
+    ok = len(res.get("exitosas") or [])
+    motivos = [res["error_global"]] if res.get("error_global") else []
+    motivos += [x.get("error") for x in res.get("fallidas") or []]
+    for x in res.get("exitosas") or []:
+        motivos += [f"anuncio sin copiar: {m}" for m in x.get("anuncios_fallidos") or []]
+    motivos = list(dict.fromkeys(str(m) for m in motivos if m))
+    texto = f"{ok} de {pedidas} copias creadas"
+    if motivos:
+        texto += ". Motivo: " + " | ".join(motivos)
+        _log(f"⚠ Duplicar {nivel} {obj_id}: {texto}")
+    try:
+        campo = {"ad": "ad_id", "adset": "adset_id"}.get(nivel, "campaign_id")
+        nombre_de = {"ad": "nombre", "adset": "adset_nombre"}.get(nivel, "campaign_nombre")
+        orig = next((a for a in db.obtener_anuncios(solo_activos=False)
+                     if str(a.get(campo) or "") == str(obj_id)), {})
+        db.registrar_bitacora("duplicar", nombre=str(orig.get(nombre_de) or obj_id or "")[:120],
+                              obj_id=str(obj_id or ""), nivel=nivel, cuenta=cuenta_nombre,
+                              valor_nuevo=ok, detalle=texto[:1500], usuario=config.APP_USER)
+    except Exception as e:
+        _log(f"No pude anotar el duplicado en la bitácora: {e}")
+
+
 def duplicar_objeto(nivel: str, obj_id: str, num_copias: int, presupuesto: float,
                     activar: bool = False, conexion_id: Optional[int] = None,
                     cuenta_id: Optional[str] = None, cuenta_nombre: Optional[str] = None,
                     reutilizar_post: bool = True, dry_run: bool = False, moneda=None) -> dict:
+    """Duplica (`_duplicar`) y anota el resultado en la bitácora."""
+    res = _duplicar(nivel, obj_id, num_copias, presupuesto, activar, conexion_id, cuenta_id,
+                    cuenta_nombre, reutilizar_post, dry_run, moneda)
+    if not dry_run:
+        _anotar_duplicado(nivel, obj_id, cuenta_nombre, max(1, min(int(num_copias), 10)), res)
+    return res
+
+
+def _duplicar(nivel: str, obj_id: str, num_copias: int, presupuesto: float,
+              activar: bool = False, conexion_id: Optional[int] = None,
+              cuenta_id: Optional[str] = None, cuenta_nombre: Optional[str] = None,
+              reutilizar_post: bool = True, dry_run: bool = False, moneda=None) -> dict:
     """Duplica de forma MANUAL (sin /copies) según el NIVEL de la vista:
       - 'ad'       → duplica el ANUNCIO reutilizando el creative (prueba social).
       - 'adset'    → reconstruye el CONJUNTO + recrea sus anuncios (mismos creativos).
@@ -1590,22 +1712,9 @@ def duplicar_objeto(nivel: str, obj_id: str, num_copias: int, presupuesto: float
                                               "anuncios_fallidos": fallos_ad})
                 _log(f"Conjunto duplicado (manual): {nuevo_adset_id} · {creados} anuncios.")
             else:  # campaign
-                c = _a_dict(Campaign(obj_id, api=api).api_get(fields=[
-                    "name", "objective", "status", "special_ad_categories", "buying_type",
-                    "daily_budget", "lifetime_budget", "bid_strategy"]))
-                cp = {"name": f"{c.get('name') or 'Campaña'} — copia {i}"[:390],
-                      "objective": c.get("objective"), "status": status,
-                      "special_ad_categories": c.get("special_ad_categories") or []}
-                if c.get("buying_type"):
-                    cp["buying_type"] = c["buying_type"]
+                c = _a_dict(Campaign(obj_id, api=api).api_get(fields=_CAMPAIGN_FIELDS))
+                cp = _params_campana(c, f"{c.get('name') or 'Campaña'} — copia {i}", status)
                 es_cbo = bool(c.get("daily_budget") or c.get("lifetime_budget"))
-                if es_cbo:
-                    if c.get("daily_budget"):
-                        cp["daily_budget"] = c["daily_budget"]
-                    elif c.get("lifetime_budget"):
-                        cp["lifetime_budget"] = c["lifetime_budget"]
-                    if c.get("bid_strategy"):
-                        cp["bid_strategy"] = c["bid_strategy"]
                 if dry_run:
                     resultado["exitosas"].append({"nivel": "campaign", "dry_run": cp})
                     continue
@@ -1613,7 +1722,7 @@ def duplicar_objeto(nivel: str, obj_id: str, num_copias: int, presupuesto: float
                 nueva_camp_id = _a_dict(nueva_camp).get("id")
                 if not nueva_camp_id:
                     raise RuntimeError("No se pudo crear la campaña nueva.")
-                conjuntos = 0
+                conjuntos, fallos_ad = 0, []
                 for asrc_obj in Campaign(obj_id, api=api).get_ad_sets(fields=_ADSET_FIELDS + ["id"]):
                     asrc = _a_dict(asrc_obj)
                     src_adset_id = str(asrc.get("id") or "")
@@ -1642,9 +1751,10 @@ def duplicar_objeto(nivel: str, obj_id: str, num_copias: int, presupuesto: float
                                               **extra_orig)
                             db.abrir_periodo(nid, float(presupuesto))
                         except FacebookRequestError as e:
-                            _log(f"Anuncio (copia de campaña) falló: {_fmt_fb_error(e)}")
+                            fallos_ad.append(_fmt_fb_error(e))
                 resultado["exitosas"].append({"id": nueva_camp_id, "nivel": "campaign",
-                                              "conjuntos_creados": conjuntos})
+                                              "conjuntos_creados": conjuntos,
+                                              "anuncios_fallidos": fallos_ad})
                 _log(f"Campaña duplicada (manual): {nueva_camp_id} · {conjuntos} conjuntos.")
         except FacebookRequestError as e:
             resultado["fallidas"].append({"nombre": f"{etiqueta} {i}", "error": _fmt_fb_error(e)})

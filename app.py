@@ -54,7 +54,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v181 · 2026-12-22"
+APP_VERSION = "v182 · 2026-12-23"
 
 # --------------------------------------------------------------------------- #
 #  Paleta editorial (tema "papel"). Estos colores se usan en los estilos inline
@@ -2573,7 +2573,15 @@ def _avisos_duplicado(res, nivel, lbl, donde="arriba a la derecha") -> list:
         else:
             avisos.append(("info", f"Pulsa **Recargar Facebook** ({donde}) para ver "
                                    "las copias con sus anuncios en la tabla."))
-    return avisos + [("error", f"{x['nombre']}: {x['error']}") for x in res.get("fallidas", [])]
+    # El conjunto se creó pero su anuncio no: sin este aviso la copia queda vacía sin que se note.
+    sin_copiar = [m for x in ok for m in x.get("anuncios_fallidos") or []]
+    if sin_copiar:
+        avisos.append(("error", f"{len(sin_copiar)} anuncio(s) no se copiaron y su conjunto quedó "
+                                "vacío. Facebook dijo: " + " | ".join(dict.fromkeys(sin_copiar))))
+    avisos += [("error", f"{x['nombre']}: {x['error']}") for x in res.get("fallidas", [])]
+    if any(t == "error" for t, _ in avisos):
+        avisos.append(("info", "El motivo quedó guardado en la Bitácora."))
+    return avisos
 
 
 def _detalle_info(f):
@@ -2784,25 +2792,33 @@ def _pop_duplicar(f):
                             help="Se aplica al conjunto nuevo (si la campaña no es CBO).")
     activar = st.toggle("Activar copias de inmediato", value=False, key=f"dupa_{f['sub']}")
     reutilizar = True
-    dry = st.toggle("Solo ver qué se enviaría (no crea nada)", value=False,
+    dry = st.toggle("Solo comprobar (no crea nada)", value=False,
                     key=f"dupdry_{f['sub']}",
-                    help="Muestra exactamente lo que se enviaría a Facebook, sin ejecutar.")
-    if st.button("Duplicar ahora" if not dry else "Ver qué se enviaría", type="primary",
+                    help="Facebook revisa la copia y dice si la aceptaría. No se crea nada.")
+    if st.button("Duplicar ahora" if not dry else "Comprobar con Facebook", type="primary",
                  key=f"dupbtn_{f['sub']}", use_container_width=True):
         nativo = presu / (f["rate_c"] or 1)
-        with st.spinner(f"{'Calculando payload' if dry else 'Duplicando'} ({lbl})..."):
+        with st.spinner(f"{'Comprobando con Facebook' if dry else 'Duplicando'} ({lbl})..."):
             res = fb.duplicar_objeto(nivel, obj_id, int(n), float(nativo),
                                      activar=bool(activar), conexion_id=f.get("conexion_id"),
                                      cuenta_id=f.get("cuenta_id"),
                                      cuenta_nombre=f.get("cuenta_nombre"),
                                      reutilizar_post=bool(reutilizar), dry_run=bool(dry),
                                      moneda=f.get("moneda"))
+            revision = fb.revisar_duplicado(
+                nivel, obj_id, float(nativo), conexion_id=f.get("conexion_id"),
+                cuenta_id=f.get("cuenta_id"), moneda=f.get("moneda")) if dry else []
         if dry:
             ok = res.get("exitosas", [])
             if res.get("error_global"):
                 st.error(res["error_global"])
-            st.info("Dry-run: esto es lo que se enviaría a Facebook (no se creó nada).")
-            st.json(ok if ok else res)
+            rechazos = [x for x in revision if not x["ok"]]
+            for x in rechazos:
+                st.error(f"Facebook rechazaría esto. {x['que']}: {x['error']}")
+            if revision and not rechazos:
+                st.success("Facebook aceptaría la copia. No se creó nada.")
+            with st.expander("Ver lo que se enviaría"):
+                st.json(ok if ok else res)
             for x in res.get("fallidas", []):
                 st.error(f"{x['nombre']}: {x['error']}")
             return
@@ -6228,11 +6244,12 @@ def pagina_actividad():
 
 def _panel_actividad():
     st.caption("Cada cambio de presupuesto y cada anuncio pausado o activado, con el ROAS, el "
-               "gasto y las ventas de ese momento.")
+               "gasto y las ventas de ese momento. También cada duplicado y, si falló, por qué.")
     total = db.contar_bitacora()
-    filtro = st.radio("Ver", ["Todo", "Solo presupuesto", "Solo estado"],
+    filtro = st.radio("Ver", ["Todo", "Solo presupuesto", "Solo estado", "Solo duplicados"],
                       horizontal=True, key="bit_filtro")
-    acc = {"Solo presupuesto": "presupuesto", "Solo estado": "estado"}.get(filtro)
+    acc = {"Solo presupuesto": "presupuesto", "Solo estado": "estado",
+           "Solo duplicados": "duplicar"}.get(filtro)
     filas = db.leer_bitacora(limite=1000, accion=acc)
     st.caption(f"{total} evento(s) en total")
     if not filas:
@@ -6256,7 +6273,7 @@ def _panel_actividad():
             if isinstance(d, dict) and "roas" in d:
                 ctx = f"ROAS {_x(d.get('roas'))} · {d.get('ventas', 0)} ventas · gasto {_usd(d.get('gasto_usd') or 0)}"
         except Exception:
-            ctx = r.get("detalle") or ""
+            ctx = "" if r["accion"] == "duplicar" else r.get("detalle") or ""
         return {"Fecha": cuando, "Acción": r["accion"], "Anuncio": r.get("nombre") or "",
                 "Cuenta": r.get("cuenta") or "", "Cambio": cambio, "Contexto": ctx}
 
