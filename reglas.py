@@ -749,6 +749,11 @@ def _revisar(estado) -> None:
         _ULTIMOS.pop("gasto", None)
         print(f"[flujochat] no se pudo armar el gasto ({type(e).__name__})", flush=True)
     try:
+        _ULTIMOS["lista"] = flujochat_source._lista_anuncios(ctx)
+    except Exception as e:
+        _ULTIMOS.pop("lista", None)
+        print(f"[flujochat] no se pudo armar la lista ({type(e).__name__})", flush=True)
+    try:
         flujochat_source.actualizar_interaccion(ctx)
     except Exception as e:
         print(f"[flujochat] no se pudo leer la interacción ({type(e).__name__})", flush=True)

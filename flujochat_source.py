@@ -200,6 +200,31 @@ def _gasto_anuncios(ctx) -> list:
     return filas[:MAX_ANUNCIOS]
 
 
+MAX_LISTA = 3000
+
+
+def _lista_anuncios(ctx) -> list:
+    """Todos los anuncios que se conocen, encendidos y apagados, hayan gastado o no. FlujoChat
+    muestra en cada producto los suyos. Sale de lo ya guardado: no le pide nada a Facebook."""
+    filas = []
+    for a in ctx.anuncios:
+        estado = str(a.get("effective_status") or "").upper()
+        if a.get("activo") != 1 and estado in ("", "ACTIVE"):
+            estado = "OTRO"     # ya no sale en la lista de Facebook: archivado o en revisión
+        filas.append({
+            "adId": str(a["ad_id"]), "nombre": _corto(a.get("nombre"), 200),
+            "conjunto": _corto(a.get("adset_nombre"), 200),
+            "campanaId": str(a.get("campaign_id") or ""),
+            "campana": _corto(a.get("campaign_nombre"), 200),
+            "cuenta": _corto(a.get("cuenta_nombre"), 200),
+            "estado": _corto(estado or "ACTIVE", 40),
+            "creado": str(a.get("fecha_creacion") or "")[:10]})
+    # Si no caben, primero los encendidos y después los más nuevos.
+    filas.sort(key=lambda f: f["creado"], reverse=True)
+    filas.sort(key=lambda f: f["estado"] != "ACTIVE")
+    return filas[:MAX_LISTA]
+
+
 # Interacción de cada anuncio (7 días). Se lee cada 3 horas para no gastar el cupo de Facebook;
 # si una cuenta falla, se deja lo último que entregó, hasta un día.
 INTERACCION_HORAS = 3
@@ -307,6 +332,9 @@ def armar_resumen(estado: dict) -> dict:
     extra = {"gasto": {"cuando": _iso(reglas._ULTIMOS["ahora"]), "hoy": hoy.isoformat(),
                        "anuncios": gasto}} if gasto is not None else {}
     extra.update(_interaccion())
+    lista = reglas._ULTIMOS.get("lista")
+    if lista is not None:
+        extra["anuncios"] = {"cuando": _iso(reglas._ULTIMOS["ahora"]), "lista": lista}
 
     return {
         "version": 1, "generado": _iso(ahora), **extra,
