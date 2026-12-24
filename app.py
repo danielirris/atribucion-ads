@@ -28,6 +28,7 @@ import streamlit as st
 
 import config
 import db
+import desde_cambio
 import calculos
 import crecer
 import facebook_api as fb
@@ -56,7 +57,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v187 · 2026-12-24"
+APP_VERSION = "v188 · 2026-12-24"
 
 # --------------------------------------------------------------------------- #
 #  Paleta editorial (tema "papel"). Estos colores se usan en los estilos inline
@@ -520,20 +521,9 @@ _gasto_lifetime_cache = _CacheFB("gasto_lifetime", lambda: fb.descargar_gasto_li
 
 
 def _cambiar_periodo_snapshot(ad_ids, nativo):
-    """Cambia el período (presupuesto) de cada anuncio Y guarda el SNAPSHOT del gasto
-    acumulado (lifetime) en ese instante. Así el 'gasto desde el cambio' luego es
-    exacto: gasto_lifetime_actual - snapshot. Una sola llamada a FB para el snapshot."""
-    try:
-        d = fb.descargar_gasto_lifetime()   # snapshot fresco del gasto acumulado
-        life, completo = fb.unir_partes(d["partes"], dict), not d["fallos"]
-    except Exception:
-        life, completo = {}, False
-    for aid in ad_ids:
-        pid = db.cambiar_periodo(aid, nativo)
-        # "No aparece" solo significa 0 si respondieron TODAS las cuentas. Si alguna falló,
-        # no se guarda nada: un 0 falso contaría todo su gasto histórico como "desde el cambio".
-        if str(aid) in life or (life and completo):
-            db.set_periodo_snapshot(pid, float(life.get(str(aid), 0.0) or 0.0))
+    """Cambia el período (presupuesto) de cada anuncio y guarda cuánto llevaba gastado en ese
+    instante: así el gasto "desde el cambio" es exacto."""
+    desde_cambio.guardar_acumulado({aid: db.cambiar_periodo(aid, nativo) for aid in ad_ids})
 
 
 def cambio_presupuesto_completo(ad_id: str, nuevo_monto: float) -> dict:
@@ -900,7 +890,7 @@ class _Cifras:
     def __init__(self, insights, ventas_agg, ahora, falta_gasto):
         self.insights, self.ventas_agg = insights, ventas_agg
         self.ahora, self.falta_gasto = ahora, falta_gasto
-        self._tasas = {}
+        self._tasas, self._desde = {}, None
         # Moneda en la que vienen las ventas (Excel/Supabase): 'auto' = la de la cuenta.
         self.moneda_ventas = db.get_config("moneda_ventas", "auto")
         # Fuente de ventas del dashboard: excel / gsheets / supabase / todas / meta.
@@ -927,6 +917,27 @@ class _Cifras:
         for mon, val in (por_moneda or {}).items():
             tot += val * self.tasa(fallback if mon == "?" else mon)
         return tot
+
+    def desde(self, anuncios):
+        """Ventas y gasto de cada anuncio desde su último cambio (ver desde_cambio.py). Se
+        calcula una sola vez, con todos los anuncios de la primera llamada."""
+        if self._desde is None:
+            nadie = {"acumulado": {}, "diario": {}, "fa": lambda a: True, "fd": lambda a: True}
+            if self.hay_conexion:
+                nadie = {"acumulado": _gasto_lifetime_cache(), "diario": _gasto_diario_cache("last_7d"),
+                         "fa": _gasto_lifetime_cache.quienes_faltan(),
+                         "fd": _gasto_diario_cache.quienes_faltan("last_7d")}
+                # Vacío del todo = no hubo respuesta, no que nadie haya gastado.
+                for k, f in (("acumulado", "fa"), ("diario", "fd")):
+                    if not nadie[k]:
+                        nadie[f] = lambda a: True
+            self._desde = desde_cambio.calcular(
+                anuncios, nadie["acumulado"], nadie["diario"],
+                (self.ahora - timedelta(days=6)).strftime("%Y-%m-%d"), nadie["fa"], nadie["fd"],
+                self.tasa, lambda pm, moneda: self.ing_usd(
+                    pm, moneda if self.moneda_ventas == "auto" else self.moneda_ventas),
+                self.ahora, self.fuente if self.fuente != "meta" else "todas")
+        return self._desde
 
     def grupo(self, ads, estimar=lambda a: True):
         """Cifras de `ads`, que deben ser de la misma moneda. `estimar(anuncio)`: si se le
@@ -1007,12 +1018,8 @@ def _construir_filas(anuncios, nivel, cifras):
     # Gasto diario por anuncio (Facebook) para dibujar la LÍNEA de gasto sobre las
     # barras. Vacío si no hay conexión; se cachea aparte (una llamada por cuenta).
     _gastodia7 = _gasto_diario_cache("last_7d") if hay_conexion else {}
-    # Gasto acumulado (lifetime) por anuncio, para el gasto REAL desde el cambio
-    # con el método snapshot (gasto_actual - snapshot guardado al cambiar).
-    _gastolife = _gasto_lifetime_cache() if hay_conexion else {}
-    # Anuncios cuya cuenta falló en esas descargas: ahí "no aparece" no significa 0.
-    _falta7, _falta_life = (_gasto_diario_cache.quienes_faltan("last_7d"),
-                            _gasto_lifetime_cache.quienes_faltan())
+    # Anuncios cuya cuenta falló en esa descarga: ahí "no aparece" no significa 0.
+    _falta7 = _gasto_diario_cache.quienes_faltan("last_7d")
 
     grupos = {}
     for a in anuncios:
@@ -1082,46 +1089,21 @@ def _construir_filas(anuncios, nivel, cifras):
         else:
             status_obj = rep["ad_id"]
 
-        # Datos "desde la última modificación de presupuesto" (período abierto del rep).
-        ab = db.periodo_abierto(rep["ad_id"])
+        # Datos "desde la última modificación de presupuesto".
         ad_ids_grupo = [x["ad_id"] for x in ads]
-        if ab:
-            inicio_mod = db.a_fecha(ab["hora_inicio"])
-            mins = max(0.0, (ahora - inicio_mod).total_seconds() / 60.0) if inicio_mod else 0.0
-            # Gasto REAL desde el cambio. Preferencia:
-            #  1) SNAPSHOT (exacto): gasto_lifetime_actual - snapshot guardado al cambiar.
-            #  2) Suma del gasto diario real desde la fecha del cambio (aprox. por día).
-            #  3) Estimado por presupuesto (solo sin conexión a Facebook).
-            _snaps = db.snapshots_periodo_abierto(ad_ids_grupo)
-            _todos_snap = bool(_gastolife) and all(
-                _snaps.get(aid) is not None for aid in ad_ids_grupo) and not any(
-                map(_falta_life, ads))
-            if _todos_snap:
-                gmod_nat = sum(max(0.0, (_gastolife.get(str(aid), 0.0) or 0.0) - _snaps[aid])
-                               for aid in ad_ids_grupo)
-                gmod_es_real = True
-            elif _gastodia7 and not any(map(_falta7, ads)):
-                _desde_dia = inicio_mod.strftime("%Y-%m-%d") if inicio_mod else "9999"
-                gmod_nat = sum(
-                    sp for aid in ad_ids_grupo
-                    for d, sp in _gastodia7.get(aid, {}).items()
-                    if d >= _desde_dia and sp)
-                gmod_es_real = True
-            else:
-                gmod_nat = (float(ab["presupuesto"]) / config.MINUTOS_POR_DIA) * mins
-                gmod_es_real = False
-            vs_mod = db.ventas_suma(ad_ids_grupo, inicio_mod)
-            imod_nat = vs_mod["ingreso_nat"]
-            imod_usd = _ing_usd(vs_mod.get("por_moneda"), moneda_v)
-            ventas_mod = int(vs_mod.get("num", 0))
-            # ROAS "desde el cambio" en USD (gasto e ingreso convertidos, cada uno con
-            # su moneda) para que sea correcto aunque cuenta y ventas usen monedas distintas.
-            gmod_usd = gmod_nat * rate_c
-            roas_mod = (imod_usd / gmod_usd) if gmod_usd > 0 else 0.0
-        else:
-            inicio_mod, gmod_nat, imod_nat, imod_usd, roas_mod, ventas_mod = \
-                None, 0.0, 0.0, 0.0, 0.0, 0
+        ab = db.periodo_abierto(rep["ad_id"])
+        inicio_mod = db.a_fecha(ab["hora_inicio"]) if ab else None
+        mod = desde_cambio.sumar(cifras.desde(anuncios).get(str(i)) for i in ad_ids_grupo)
+        gasto_mod = mod["gasto"] if mod else None
+        gmod_es_real = not (mod and mod["aprox"])
+        if gasto_mod is None and inicio_mod and not hay_conexion:
+            # Sin conexión a Facebook: estimado con el presupuesto, como el resto de la tabla.
+            mins = max(0.0, (ahora - inicio_mod).total_seconds() / 60.0)
+            gasto_mod = float(ab["presupuesto"]) / config.MINUTOS_POR_DIA * mins * rate_c
             gmod_es_real = False
+        imod_usd = mod["ingresos"] if mod else 0.0
+        ventas_mod = mod["ventas"] if mod else 0
+        roas_mod = (imod_usd / gasto_mod) if gasto_mod else 0.0
         # Presupuesto ANTERIOR (período previo al último cambio), en USD.
         _periodos = db.obtener_periodos(rep["ad_id"])
         presup_anterior = ((float(_periodos[-2]["presupuesto"]) * rate_c)
@@ -1166,7 +1148,8 @@ def _construir_filas(anuncios, nivel, cifras):
             "creado": rep.get("fecha_creacion"), "ult_mod": inicio_mod,
             "num_cambios": _ncambios, "ult_mod_ts": _ultmod_ts,
             "roas_mod": roas_mod, "ingresos_mod": imod_usd,
-            "gasto_mod": gmod_nat * rate_c, "ventas_mod": ventas_mod,
+            "gasto_mod": gasto_mod, "ventas_mod": ventas_mod,
+            "utilidad_mod": None if gasto_mod is None else imod_usd - gasto_mod,
             "gmod_es_real": gmod_es_real,
             "conv": ins.get("conversaciones"),
             "impresiones": ins.get("impressions"), "clics": ins.get("clicks"),
@@ -1571,6 +1554,9 @@ def seccion_vista_general():
     # El cuadro de totales suma encendidos Y apagados: un anuncio que apagaste hoy también
     # gastó y vendió hoy. "Estado" solo elige qué filas se ven en la tabla.
     totales = cifras.por_cuenta(anuncios)
+    # Utilidad desde el último cambio: la suma de los encendidos, cada uno desde el suyo.
+    por_ad = cifras.desde(anuncios) if anuncios else {}
+    desde = [por_ad[str(a["ad_id"])] for a in anuncios if _es_activo(a) and str(a["ad_id"]) in por_ad]
     if filtro != "Todos":
         anuncios = [a for a in anuncios if _es_activo(a) == (filtro == "Activos")]
     filas = _construir_filas(anuncios, nivel, cifras)
@@ -1632,7 +1618,7 @@ def seccion_vista_general():
     if since:       # calendario: las fechas elegidas (hasta_dt es el día siguiente al último)
         fechas = " a ".join(dict.fromkeys(
             d.strftime("%d/%m/%Y") for d in (cutoff, hasta_dt - timedelta(days=1))))
-    _render_totales(totales, sin_adid, fechas, con_filtros=bool(_filtro_acota or business_sel))
+    _render_totales(totales, sin_adid, fechas, desde=desde, con_filtros=bool(_filtro_acota or business_sel))
 
     # Solo mostramos aviso si Facebook frenó (el gasto puede quedar corto). La frescura
     # rutinaria del gasto ya no se muestra (ruido); el botón ↻ Actualizar la refresca.
@@ -1730,7 +1716,7 @@ _COLS_SORT = {
     "ingresos": ("ingresos", False), "ganancia": ("ganancia", False),
     "roas": ("roas", False), "conv": ("conv", False), "costo_conv": ("costo_conv", False),
     "costo_venta": ("costo_venta", False), "cuenta": ("cuenta", True),
-    "ult_mod": ("ult_mod_ts", True),
+    "ult_mod": ("ult_mod_ts", True), "utilidad_mod": ("utilidad_mod", False),
 }
 
 
@@ -1803,7 +1789,7 @@ def _cuadre_ventas(todos, ventas_agg, filas, rango_lbl, cutoff=None, hasta=None)
                    "**Configuración → Fuentes de ventas → Excel → Limpieza de ventas**.")
 
 
-def _render_totales(filas, sin_adid, rango, con_filtros=False):
+def _render_totales(filas, sin_adid, rango, con_filtros=False, desde=()):
     """El cuadro de totales. `filas`: las cifras por cuenta (ver _Cifras.por_cuenta)."""
     gasto = sum(f["gasto"] or 0 for f in filas)
     ingresos = sum(f["ingresos"] or 0 for f in filas)
@@ -1878,6 +1864,13 @@ def _render_totales(filas, sin_adid, rango, con_filtros=False):
             de = f"falta el gasto de {faltan} cuenta{'s' if faltan != 1 else ''}"
             m_gan = m_roas = f"Como máximo: {de}"
             m_gas = m_cv = f"Como mínimo: {de}"
+    con = [x for x in desde if x["gasto"] is not None]
+    ud = sum(x["ingresos"] - x["gasto"] for x in con)
+    v_ud = _us(ud, signo=True) if con else "—"
+    cls_ud = "" if not con or not round(ud, 2) else "gana-t" if ud > 0 else "pierde-t"
+    sin_ud = len(desde) - len(con)
+    m_ud = ("Sin dato" if not con else f"Falta{'n' if sin_ud != 1 else ''} {sin_ud} sin dato"
+            if sin_ud else "Encendidos, cada uno desde el suyo")
     arriba = (
         _celda("Ganancia", v_gan, m_gan, cls_g, clave=True, ayuda="Ingresos menos gasto")
         + _celda("Ingresos", _us(ingresos), nat["Ingresos"])
@@ -1888,7 +1881,10 @@ def _render_totales(filas, sin_adid, rango, con_filtros=False):
         + _celda("ROAS", v_roas, m_roas, cls_r,
                  ayuda="En 1,00x los ingresos igualan al gasto")
         + _celda("Costo por venta", v_cv, m_cv)
-        + _celda("Costo por conversación", v_cc, m_cc))
+        + _celda("Costo por conversación", v_cc, m_cc)
+        + _celda("Utilidad desde el último cambio", v_ud, m_ud, cls_ud,
+                 ayuda="Anuncios encendidos: ingresos menos gasto, cada uno desde su último "
+                       "cambio de presupuesto. No depende de la fecha elegida"))
     st.markdown(f'<div class="caja"><div class="caja-f uno">{arriba}</div>'
                 f'<div class="caja-f dos">{abajo}</div></div>', unsafe_allow_html=True)
     st.markdown(f'<div class="caja-m">{rango} · Encendidos y apagados'
@@ -1965,13 +1961,15 @@ def _perf_help_text(f, ahora) -> str:
         presup_line = f"Presupuesto: **{_d(p_act)}** (sin cambios previos)  \n"
     else:
         presup_line = ""
-    _glbl = "Gasto publicitario" if f.get("gmod_es_real") else "Gasto (estimado)"
+    _glbl = "Gasto publicitario" if f.get("gmod_es_real") else "Gasto (aproximado)"
+    _gtxt = "sin dato" if f.get("gasto_mod") is None else _d(gasto_mod)
     return (
         f"**Rendimiento desde el último cambio** · {_hace_amigable(umod, ahora)}\n\n"
         f"{presup_line}"
         f"Ventas: **{ventas}**  \n"
-        f"{_glbl}: **{_d(gasto_mod)}**  \n"
+        f"{_glbl}: **{_gtxt}**  \n"
         f"Ingreso: **{_d(ingreso)}**  \n"
+        f"Utilidad: **{_utilidad_mod(f)[0]}**  \n"
         f"ROAS: **{roas_txt}**\n\n"
         f"Haz clic para ver el detalle y la gráfica de 7 días.")
 
@@ -1986,13 +1984,38 @@ def _perf_block_html(f, ahora) -> str:
     roas = f.get("roas_mod") or 0.0
     ventas = int(f.get("ventas_mod") or 0)
     cls = "gana-t" if roas >= 2 else "medio-t" if roas >= 1 else "pierde-t"
+    utxt, ucls = _utilidad_mod(f)
     # Pasados 30 min, un ROAS menor que 1,5 se marca para revisar (sin parpadeos).
     alerta = '<span class="pierde-t">Conviene revisarlo</span>' if mins > 30 and roas < 1.5 else ""
     return (
         f'<div class="perf-block"><span>{_hace_amigable(umod, ahora)}</span>'
         f'<span>Ventas <b>{ventas}</b></span>'
         f'<span>Ingresos <b>{_usd(f.get("ingresos_mod") or 0.0)}</b></span>'
+        f'<span>Utilidad <b class="{ucls}">{utxt}</b></span>'
         f'<span>ROAS <b class="{cls}">{_x(roas)}</b></span>{_equilibrio_html(roas)}{alerta}</div>')
+
+
+def _utilidad_mod(f) -> tuple:
+    """(texto, clase de color) de la utilidad desde el último cambio."""
+    u = f.get("utilidad_mod")
+    if u is None:
+        return "—", ""
+    cls = "gana-t" if round(u, 2) > 0 else "pierde-t" if round(u, 2) < 0 else ""
+    return f'{"+" if round(u, 2) > 0 else ""}{_num(u)}', cls
+
+
+def _utilidad_mod_cell(f) -> str:
+    txt, cls = _utilidad_mod(f)
+    if txt == "—":
+        return ('<div class="big" title="Facebook no entregó el gasto desde ese cambio.">—</div>'
+                '<div class="sub">Sin dato</div>')
+    n = int(f.get("ventas_mod") or 0)
+    sub = [f'{n} venta{"s" if n != 1 else ""}']
+    if not f.get("num_cambios"):
+        sub.append("desde que se creó")
+    if not f.get("gmod_es_real"):
+        sub.append("aproximado")
+    return f'<div class="big {cls}">{txt}</div>' + "".join(f'<div class="sub">{x}</div>' for x in sub)
 
 
 def _limpiar_seleccion(filas):
@@ -2044,6 +2067,7 @@ def _barra_acciones_conjunto(filas):
             hay = bool(fb._conexiones_efectivas()) if fb.SDK_DISPONIBLE else False
             saltadas = [f for f in sel if _presupuesto_repartido(f)]
             sel = [f for f in sel if not _presupuesto_repartido(f)]
+            nuevos = {}
             for f in sel:
                 rate = f.get("rate_c") or 1.0
                 # % -> se aplica al presupuesto propio de cada anuncio; fijo -> mismo monto.
@@ -2051,13 +2075,15 @@ def _barra_acciones_conjunto(filas):
                     if factor is not None else nuevo
                 nativo = (monto_usd / rate) if rate else monto_usd
                 for aid in f["ad_ids"]:
-                    db.cambiar_periodo(aid, nativo)
+                    nuevos[aid] = db.cambiar_periodo(aid, nativo)
                 _bitacora_presupuesto(f, f.get("presupuesto"), monto_usd)  # bitácora
                 if fb.SDK_DISPONIBLE and hay and f.get("budget_obj_id"):
                     fb.actualizar_presupuesto_async(
                         f["budget_obj_id"], f.get("budget_nivel", "adset"), nativo,
                         f.get("conexion_id"), etiqueta=str(f.get("nombre", ""))[:40],
                         moneda=f.get("moneda"))
+            if hay:
+                desde_cambio.guardar_acumulado_aparte(nuevos)
             resumen = btn_lbl if factor is not None else f"→ {_usd(nuevo)}"
             omitidas = (f" No se cambiaron {len(saltadas)} campaña(s): {_MSG_REPARTIDO}"
                         if saltadas else "")
@@ -2110,12 +2136,14 @@ def _render_lista_nativa(filas, nivel):
     primera = {"ad": "Anuncio", "adset": "Conjunto", "campaign": "Campaña"}[nivel]
     # Encabezado y datos usan la MISMA rejilla de columnas nativas -> alineación exacta.
     labels = [primera, "Cuenta", "Presupuesto", "Gasto", "Conv.", "Costo/conv.", "CPM",
-              "Ventas", "Costo/venta", "Ingresos", "Ganancia", "ROAS", "Último cambio", "7 días"]
+              "Ventas", "Costo/venta", "Ingresos", "Ganancia", "ROAS", "Último cambio",
+              "Utilidad desde el cambio", "7 días"]
     keys = ["nombre", "cuenta", "presupuesto", "gasto", "conv", "costo_conv",
-            "cpm", "num", "costo_venta", "ingresos", "ganancia", "roas", "ult_mod", "serie7"]
+            "cpm", "num", "costo_venta", "ingresos", "ganancia", "roas", "ult_mod",
+            "utilidad_mod", "serie7"]
     # Ancho de la columna del conjunto/anuncio (ampliable con el toggle).
     name_w = 5.6 if st.session_state.get("f_ancho_nombre") else 3.2
-    GRID_W = [name_w, 1.05, .9, .8, .5, .85, .85, .6, .9, 1.2, .9, .85, 1.45, 1.2]
+    GRID_W = [name_w, 1.05, .9, .8, .5, .85, .85, .6, .9, 1.2, .9, .85, 1.3, 1.1, 1.2]
     ayudas = {"Presupuesto": "Presupuesto diario", "Gasto": "Importe gastado",
               "Costo/conv.": "Costo por conversación", "CPM": "Costo por mil impresiones; debajo, el CTR",
               "Costo/venta": "Costo por venta", "Ganancia": "Ingresos menos gasto",
@@ -2124,6 +2152,9 @@ def _render_lista_nativa(filas, nivel):
                        "a la izquierda pierde, a la derecha gana."),
               "Último cambio": ("Fecha del último cambio de presupuesto y cuántos cambios lleva. "
                                 "Ordena por esta columna para ver los más recientes primero."),
+              "Utilidad desde el cambio": ("Ingresos menos gasto desde el último cambio de presupuesto; "
+                                           "si no tiene cambios, desde que se creó. No depende de la "
+                                           "fecha elegida."),
               "7 días": ("Últimos 7 días: barras = ingresos, línea = gasto. "
                          "Si la línea va por debajo de la barra, ese día hubo ganancia.")}
 
@@ -2235,6 +2266,7 @@ def _render_lista_nativa(filas, nivel):
             None,   # ganancia y ROAS: se llenan abajo (los comparte la fila de celular)
             None,
             ultmod_cell,
+            _utilidad_mod_cell(f),
             spark_cell,
         ]
         ganancia_cell = raya if sin_gasto else (
@@ -2328,6 +2360,7 @@ def _cifras_detalle_html(f) -> str:
         ("Costo/venta", monto(f["costo_venta"] or None), ""),
         ("Conversac.", str(int(f["conv"])) if f["conv"] is not None else "—", ""),
         ("Costo/conv.", monto(f.get("costo_conv")), ""),
+        ("Utilidad desde el último cambio", *_utilidad_mod(f)),
     ]
     celdas = "".join(f'<div><span class="sub">{n}</span><span class="big {c}">{v}</span></div>'
                      for n, v, c in datos)
@@ -3956,6 +3989,7 @@ def _inject_responsive_css():
         .caja-f.dos{ grid-template-columns:1fr 1fr; }
         .caja-f.dos .caja-c:nth-child(odd){ border-left:none; }
         .caja-f.dos .caja-c:nth-child(n+3){ border-top:1px solid var(--card-brd); }
+        .caja-f.dos .caja-c:nth-child(5){ grid-column:1 / -1; }
         .caja-c.clave .caja-v{ font-size:32px; line-height:40px; }
         .caja-v{ font-size:20px; line-height:28px; } .caja-c:not(.clave) .caja-v{ padding-top:0; }
         .stButton button{ min-height:44px; }
@@ -4324,7 +4358,7 @@ def _inject_css():
         font-variant-numeric:tabular-nums lining-nums; }
     .caja-f{ display:grid; }
     .caja-f.uno{ grid-template-columns:2fr 1fr 1fr; }
-    .caja-f.dos{ grid-template-columns:repeat(4,1fr); border-top:1px solid var(--card-brd); }
+    .caja-f.dos{ grid-template-columns:repeat(4,1fr) 1.3fr; border-top:1px solid var(--card-brd); }
     .caja-c{ padding:20px 24px; min-width:0; }
     .caja-c + .caja-c{ border-left:1px solid var(--card-brd); }
     .caja-f.dos .caja-c{ padding:16px 24px; }
@@ -6134,7 +6168,9 @@ def _accion_html(a) -> str:
     cifras = (f'{n} venta{"s" if n != 1 else ""} nueva{"s" if n != 1 else ""} desde su último cambio '
               f'({db.a_fecha(d["desde"]):%d/%m %H:%M}). En 7 días gastó {_num(d["gasto"])} y vendió '
               f'{_num(d["ingresos"])} US$'
-              + (f', ROAS {_x(d["roas"])}.' if d.get("roas") is not None else "."))
+              + (f', ROAS {_x(d["roas"])}.' if d.get("roas") is not None else ".")
+              + (f' Utilidad desde el último cambio de presupuesto: {_num(d["utilidad"])} US$.'
+                 if d.get("utilidad") is not None else ""))
     cuando = db.a_fecha(a["hecho_en"] or a["creado"])
     res = f'<div class="rg-d">{esc(a["resultado"])}</div>' if a["resultado"] else ""
     return (f'<div class="rg"><div class="rg-t"><span class="rg-n">{esc(str(a["nombre"]))}</span>'

@@ -475,6 +475,43 @@ def set_periodo_snapshot(periodo_id: int, gasto_lifetime: float) -> None:
         conn.commit()
 
 
+def completar_snapshot(periodo_id: int, gasto_lifetime: float) -> None:
+    """Como set_periodo_snapshot, pero nunca reemplaza el que ya se guardó."""
+    with _LOCK, _conn() as conn:
+        conn.execute("UPDATE periodos SET gasto_snapshot = ? WHERE id = ? AND gasto_snapshot IS NULL",
+                     (float(gasto_lifetime), int(periodo_id)))
+        conn.commit()
+
+
+def periodos_abiertos() -> dict:
+    """{ad_id: {id, hora_inicio, gasto_snapshot, n}} del período abierto de cada anuncio;
+    `n` = cuántos períodos lleva (1 = nunca se le ha cambiado el presupuesto)."""
+    with _conn() as conn:
+        n = dict(conn.execute("SELECT ad_id, COUNT(*) FROM periodos GROUP BY ad_id").fetchall())
+        return {r["ad_id"]: {**dict(r), "n": n[r["ad_id"]]} for r in conn.execute(
+            """SELECT ad_id, id, hora_inicio, gasto_snapshot FROM periodos
+               WHERE hora_fin IS NULL ORDER BY hora_inicio, id""")}
+
+
+def ventas_desde_cambio(fuente: Optional[str] = "todas") -> dict:
+    """{ad_id: {num, por_moneda}} de las ventas de cada anuncio desde que empezó su período
+    abierto."""
+    fsql, fargs = _fuente_cond(fuente)
+    res = {}
+    with _conn() as conn:
+        for r in conn.execute(
+                f"""SELECT v.ad_id, COALESCE(NULLIF(TRIM(v.moneda),''),'?') AS mon, COUNT(*) AS num,
+                           COALESCE(SUM(v.valor_venta),0) AS total
+                    FROM ventas v JOIN (SELECT ad_id, MAX(hora_inicio) AS h FROM periodos
+                                        WHERE hora_fin IS NULL GROUP BY ad_id) p ON p.ad_id = v.ad_id
+                    WHERE v.hora_venta >= p.h{' AND ' + fsql if fsql else ''}
+                    GROUP BY v.ad_id, mon""", fargs):
+            x = res.setdefault(r["ad_id"], {"num": 0, "por_moneda": {}})
+            x["num"] += r["num"]
+            x["por_moneda"][r["mon"]] = float(r["total"])
+    return res
+
+
 def snapshots_periodo_abierto(ad_ids: list) -> dict:
     """{ad_id: gasto_snapshot} del período ABIERTO de cada anuncio (NULL si no tiene)."""
     if not ad_ids:

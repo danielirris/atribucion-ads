@@ -22,6 +22,7 @@ import uuid
 from datetime import timedelta
 
 import db
+import desde_cambio
 import facebook_api as fb
 
 DEFECTO = {"nombre": "Vende: subir y duplicar", "ventas": 2, "roas": 1.5, "subir": 20, "tope": 20.0,
@@ -192,6 +193,7 @@ def evaluar(ctx, conjuntos, senalados, ahora, anteriores) -> list:
         corte = db.a_texto(desde)
         ventas = sum(v["hora"] > corte for i in c["ad_ids"] for v in ctx.ventas_por_ad.get(i, ()))
         m = reglas.medir(c, "7h", ahora.date())
+        util = desde_cambio.utilidad(c.get("desde_cambio"))
         for r in activas:
             if (not reglas._le_toca(r, c) or ventas < int(r["ventas"])
                     or ahora - desde < timedelta(hours=int(r["espera_h"]))
@@ -211,6 +213,7 @@ def evaluar(ctx, conjuntos, senalados, ahora, anteriores) -> list:
                 "datos": json.dumps({
                     "regla": r["nombre"], "desde": corte, "gasto": round(m["gasto"], 2),
                     "ingresos": round(m["ingresos"], 2),
+                    "utilidad": None if util is None else round(util, 2),
                     "roas": round(m["roas"], 2) if m["roas"] is not None else None},
                     ensure_ascii=False)})
             break
@@ -300,8 +303,8 @@ def hacer(accion_id: int, usuario: str = "") -> dict:
                 subio = True
                 partes.append(f"Presupuesto de {_num(leido)} a {_num(nuevo)} {a['moneda']} al día.")
                 db.actualizar_accion_crecer(accion_id, {"antes": leido, "despues": nuevo})
-                for x in anuncios:
-                    db.cambiar_periodo(x["ad_id"], nuevo)
+                desde_cambio.guardar_acumulado_aparte(
+                    {x["ad_id"]: db.cambiar_periodo(x["ad_id"], nuevo) for x in anuncios})
                 db.registrar_bitacora(
                     "presupuesto", nombre=str(a["nombre"] or "")[:120], obj_id=a["objeto"],
                     nivel=a["nivel"], cuenta=a["cuenta"], valor_anterior=leido, valor_nuevo=nuevo,

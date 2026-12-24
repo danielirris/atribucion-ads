@@ -25,6 +25,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 
 import db
+import desde_cambio
 import facebook_api as fb
 import fx
 
@@ -741,7 +742,14 @@ def _revisar(estado) -> None:
     ev = evaluar(ctx, lista(), aj, salud, abiertos,
                  db.avisos_reglas(desde=ahora - timedelta(days=30)))
     nuevos, apagados = _guardar_avisos(ev["senalados"], abiertos, ahora, aj.get("apagar_auto"))
-    _ULTIMOS.update(ahora=ahora, conjuntos=ev["conjuntos"])
+    try:                                  # solo para mostrarla: si falla, la revisión sigue
+        ctx.desde = _desde_ultimo_cambio(ctx)
+    except Exception as e:
+        ctx.desde = {}
+        print(f"[reglas] no se pudo medir desde el último cambio ({type(e).__name__})", flush=True)
+    for c in ev["conjuntos"]:
+        c["desde_cambio"] = desde_cambio.sumar(ctx.desde.get(i) for i in c["ad_ids"])
+    _ULTIMOS.update(ahora=ahora, conjuntos=ev["conjuntos"], totales=totales_por_dia(ctx))
     try:                                  # subir y duplicar los que venden: aparte del apagado
         import crecer
         estado["crecer"] = crecer.revisar(
@@ -776,6 +784,39 @@ def _revisar(estado) -> None:
         promedios={"venta": sum(montos) / len(montos) if len(montos) >= MIN_VENTAS else None,
                    "conversacion": gasto / conv if conv else None},
         dudas_conv=[{"nombre": cuentas.get(k) or k, "motivo": v} for k, v in ev["dudas_conv"].items()])
+
+
+def _desde_ultimo_cambio(ctx) -> dict:
+    """Ventas y gasto de cada anuncio desde su último cambio de presupuesto (desde_cambio.py)."""
+    acumulado = fb.descargar_gasto_lifetime()
+    cuentas = {str(act) for _con, act in acumulado["partes"]}
+    return desde_cambio.calcular(
+        ctx.anuncios, fb.unir_partes(acumulado["partes"], dict),
+        {i: {d: f.get("gasto") for d, f in dias.items()} for i, dias in ctx.gasto.items()},
+        (ctx.hoy - timedelta(days=DIAS_ATRAS)).isoformat(),
+        lambda a: str(a.get("cuenta_id") or "") not in cuentas,
+        lambda a: str(a.get("cuenta_id") or "") not in ctx.cuentas_ok,
+        ctx.tasa, lambda por_moneda, moneda: sum(
+            ctx.usd({"moneda": m, "valor": v}, moneda) for m, v in por_moneda.items()),
+        ctx.ahora, ctx.fuente, completar=True)
+
+
+def totales_por_dia(ctx) -> dict:
+    """{día: {gasto, conv, ventas, ingresos}} en US$ de TODOS los anuncios, encendidos y
+    apagados, y las ventas sin anuncio: lo mismo que suma el cuadro del Dashboard."""
+    dias = {(ctx.hoy - timedelta(days=n)).isoformat():
+            {"gasto": 0.0, "conv": 0.0, "ventas": 0, "ingresos": 0.0} for n in range(DIAS_ATRAS + 1)}
+    for i, a in ctx.por_id.items():
+        for d, f in ctx.gasto.get(i, {}).items():
+            if d in dias:
+                dias[d]["gasto"] += float(f.get("gasto") or 0) * ctx.tasa(a.get("cuenta_moneda"))
+                dias[d]["conv"] += float(f.get("conv") or 0)
+    for v in ctx.ventas:
+        a = ctx.por_id.get(v["ad_id"])
+        if v["hora"][:10] in dias and (a or not v["ad_id"]):
+            dias[v["hora"][:10]]["ventas"] += 1
+            dias[v["hora"][:10]]["ingresos"] += ctx.usd(v, a and (a.get("cuenta_moneda") or "USD"))
+    return dias
 
 
 def _bucle() -> None:

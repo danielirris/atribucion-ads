@@ -203,6 +203,16 @@ def _gasto_anuncios(ctx) -> list:
 MAX_LISTA = 3000
 
 
+def _cambio(p) -> dict:
+    """Lo que lleva desde su último cambio de presupuesto, en US$. Sin movimiento no se manda."""
+    if not p or not (p["gasto"] or p["ventas"]):
+        return {}
+    return {"cambio": {"desde": _iso(db.a_texto(p["desde"])), "cambios": p["cambios"],
+                       "gasto": None if p["gasto"] is None else round(p["gasto"], 2),
+                       "ventas": p["ventas"], "ingresos": round(p["ingresos"], 2),
+                       "aprox": p["aprox"]}}
+
+
 def _lista_anuncios(ctx) -> list:
     """Todos los anuncios que se conocen, encendidos y apagados, hayan gastado o no. FlujoChat
     muestra en cada producto los suyos. Sale de lo ya guardado: no le pide nada a Facebook."""
@@ -219,7 +229,8 @@ def _lista_anuncios(ctx) -> list:
             "campana": _corto(a.get("campaign_nombre"), 200),
             "cuenta": _corto(a.get("cuenta_nombre"), 200),
             "estado": _corto(estado or "ACTIVE", 40),
-            "creado": str(a.get("fecha_creacion") or "")[:10]})
+            "creado": str(a.get("fecha_creacion") or "")[:10],
+            **_cambio(getattr(ctx, "desde", {}).get(str(a["ad_id"])))})
     # Si no caben, primero los encendidos y después los más nuevos.
     filas.sort(key=lambda f: f["creado"], reverse=True)
     filas.sort(key=lambda f: f["estado"] != "ACTIVE")
@@ -298,12 +309,8 @@ def armar_resumen(estado: dict) -> dict:
 
     conjuntos = reglas._ULTIMOS.get("conjuntos") or []
     hoy = (reglas._ULTIMOS.get("ahora") or ahora).date()
-    por_dia = {}
-    for c in conjuntos:
-        for d, f in c["dias"].items():
-            t = por_dia.setdefault(d, {"gasto": 0.0, "conv": 0.0, "ventas": 0.0, "ingresos": 0.0})
-            for k in t:
-                t[k] += float(f.get(k) or 0)
+    # Encendidos y apagados: un conjunto que se apagó hoy también gastó y vendió.
+    por_dia = reglas._ULTIMOS.get("totales") or {}
     filas = []
     for c in conjuntos:
         m = reglas.medir(c, "7h", hoy)
@@ -312,7 +319,8 @@ def armar_resumen(estado: dict) -> dict:
                       "cuenta": _corto(c["cuenta"], 200), "gasto": round(m["gasto"], 2),
                       "conv": m["conv"], "ventas": m["ventas"], "ingresos": round(m["ingresos"], 2),
                       "gastoHoy": round(float(dia.get("gasto") or 0), 2),
-                      "ventasHoy": float(dia.get("ventas") or 0)})
+                      "ventasHoy": float(dia.get("ventas") or 0),
+                      **_cambio(c.get("desde_cambio"))})
     filas.sort(key=lambda f: -f["gasto"])
 
     avisos = []
@@ -339,7 +347,7 @@ def armar_resumen(estado: dict) -> dict:
         extra["anuncios"] = {"cuando": _iso(reglas._ULTIMOS["ahora"]), "lista": lista}
 
     return {
-        "version": 1, "generado": _iso(ahora), **extra,
+        "version": 1, "alcance": "todos", "generado": _iso(ahora), **extra,
         "revision": {"cuando": _iso(estado.get("cuando")), "completa": _iso(estado.get("completa")),
                      "error": _corto(estado.get("error"), 300), "activa": bool(aj["activa"]),
                      "cada": max(1, min(1440, int(aj["cada"]))),
