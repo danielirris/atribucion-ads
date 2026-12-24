@@ -742,6 +742,13 @@ def _revisar(estado) -> None:
                  db.avisos_reglas(desde=ahora - timedelta(days=30)))
     nuevos, apagados = _guardar_avisos(ev["senalados"], abiertos, ahora, aj.get("apagar_auto"))
     _ULTIMOS.update(ahora=ahora, conjuntos=ev["conjuntos"])
+    try:                                  # subir y duplicar los que venden: aparte del apagado
+        import crecer
+        estado["crecer"] = crecer.revisar(
+            ctx, ev["conjuntos"], [x["c"]["adset_id"] for x in ev["senalados"]], salud, ahora)
+    except Exception as e:
+        estado["crecer"] = {"error": type(e).__name__}
+        print(f"[crecer] la revisión falló ({type(e).__name__})", flush=True)
     import flujochat_source
     try:                                  # solo para FlujoChat: si falla, la revisión sigue
         _ULTIMOS["gasto"] = flujochat_source._gasto_anuncios(ctx)

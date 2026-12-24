@@ -1302,6 +1302,17 @@ def actualizar_presupuesto(obj_id: str, nivel: str, nuevo_monto: float,
         return {"ok": False, "error": str(e)}
 
 
+def leer_presupuesto(obj_id: str, nivel: str, conexion_id: Optional[int] = None,
+                     moneda=None) -> Optional[float]:
+    """El presupuesto diario que tiene AHORA en Facebook. None si no se pudo leer o no usa uno
+    diario (presupuesto total)."""
+    api = _api_para_conexion(conexion_id) if SDK_DISPONIBLE and obj_id else None
+    if api is None:
+        return None
+    leer = _leer_campaign_budget if nivel == "campaign" else _leer_daily_budget_adset
+    return leer(obj_id, api, moneda) or None
+
+
 def actualizar_presupuesto_facebook(adset_id: str, nuevo_monto: float,
                                     conexion_id: Optional[int] = None, moneda=None) -> dict:
     """Compat: actualiza el presupuesto del conjunto."""

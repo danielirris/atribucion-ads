@@ -18,5 +18,5 @@ def iniciar() -> None:
         db.init_db()
         fb.inicializar_api()
         fb.iniciar_polling()      # hilo de polling de Facebook + sync de ventas (Sheets/Supabase)
-        reglas.iniciar()          # reglas de apagado: SOLO AVISAN, no cambian nada en Facebook
+        reglas.iniciar()          # revisa las reglas; solo cambia algo en Facebook si se encendió su automático
         ordenes.iniciar()         # encender y apagar lo que una persona pidió desde FlujoChat

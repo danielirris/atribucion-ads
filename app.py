@@ -29,6 +29,7 @@ import streamlit as st
 import config
 import db
 import calculos
+import crecer
 import facebook_api as fb
 import excel_watcher as watcher
 import supabase_source as supa
@@ -55,7 +56,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v186 · 2026-12-23"
+APP_VERSION = "v187 · 2026-12-24"
 
 # --------------------------------------------------------------------------- #
 #  Paleta editorial (tema "papel"). Estos colores se usan en los estilos inline
@@ -2243,8 +2244,10 @@ def _render_lista_nativa(filas, nivel):
         # Fila de celular: nombre, Gasto y ROAS en una línea (en computador está oculta). Si el
         # nombre no cabe se corta, pero nunca su final "[2]" o "- Copia 2": distingue las copias.
         base, fin = _partir_nombre(str(f["nombre"])[:120])
+        # Fila verde: ya vendió y recupera al menos 1,5 veces el gasto (igual que en FlujoChat).
+        va_bien = bool(not sin_gasto and f["num"] and (f["gasto"] or 0) > 0 and (f["roas"] or 0) >= 1.5)
         movil_html = (
-            f'<div class="fm"><div class="fm-n"><span class="pt {est_cls}" title="{est_txt}" '
+            f'<div class="fm{" va-bien" if va_bien else ""}"><div class="fm-n"><span class="pt {est_cls}" title="{est_txt}" '
             f'role="img" aria-label="{est_txt}"></span><span class="fm-t{vig}">{esc(base)}</span>'
             f'<span class="fm-f">{esc(fin)}</span></div>'
             f'<div class="fm-v"><span class="fm-l">Gasto: </span>'
@@ -4312,6 +4315,9 @@ def _inject_css():
     .eq i.gana{ background:var(--c-green); } .eq i.pierde{ background:var(--c-red); }
     .gana-t{ color:var(--c-green) !important; } .pierde-t{ color:var(--c-red) !important; }
     .medio-t{ color:var(--c-amber) !important; }
+    /* Fila verde: el anuncio va bien (ROAS de 1,5 o más). Solo la fila. */
+    .st-key-tabla_ads [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .va-bien){
+        background:color-mix(in srgb, var(--c-green) 13%, transparent) !important; border-radius:8px; }
 
     /* ---------- Resumen de caja (cifras del Dashboard) ---------- */
     .caja{ background:var(--card); border:1px solid var(--card-brd); border-radius:12px; overflow:hidden;
@@ -5784,10 +5790,12 @@ def pagina_reglas():
     _reglas_estado(est)
     avisos = db.avisos_reglas(desde=ahora - timedelta(days=30))
     vista = st.segmented_control(
-        "Vista", ["Mis reglas", "Avisos", "Mis datos"],
+        "Vista", ["Mis reglas", "Crecer", "Avisos", "Mis datos"],
         default="Mis reglas", key="rg_vista", label_visibility="collapsed") or "Mis reglas"
     if vista == "Mis reglas":
         _mis_reglas(avisos)
+    elif vista == "Crecer":
+        _reglas_crecer(est)
     elif vista == "Avisos":
         _reglas_resumen([a for a in avisos if a["tipo"] == "apagaria"])
         _reglas_avisos(avisos, est)
@@ -6041,6 +6049,177 @@ def _reglas_limites():
     st.multiselect("Conjuntos que ninguna regla revisa", opciones, default=sorted(protegidos),
                    key="rg_no_tocar", format_func=lambda c: nombres.get(c, c), placeholder="Ninguno",
                    on_change=lambda: reglas.guardar_no_tocar(st.session_state["rg_no_tocar"]))
+
+
+# ---- Crecer: subir el presupuesto y duplicar los que venden (crecer.py) ----
+_CRECER_ESTADO = {"hecho": ("Hecho", "gana-t"), "error": ("No se pudo", "pierde-t"),
+                  "haciendo": ("Se quedó a la mitad: revísalo en Facebook", "pierde-t"),
+                  "descartado": ("Descartado por ti", ""), "vencido": ("Ya no aplica", "")}
+
+
+def _reglas_crecer(est):
+    st.caption("Cuando un conjunto tiene ventas nuevas desde su último cambio, estas reglas le suben el "
+               "presupuesto, lo duplican o las dos. **Gastan dinero**: por eso primero proponen y tú "
+               "tocas el botón.")
+    auto = st.toggle("Hacerlo automáticamente", value=crecer.automatico(), key="cr_auto",
+                     on_change=lambda: crecer.guardar_automatico(st.session_state["cr_auto"]),
+                     help=f"Encendido: en cada revisión la app sube y duplica sola, máximo "
+                          f"{crecer.MAX_POR_REVISION} conjuntos por revisión y sin pasar los topes de la "
+                          "regla. Apagado: solo propone.")
+    if auto:
+        st.warning("**La app sube presupuestos y duplica sola en Facebook.** Para volver a decidir tú, "
+                   "apaga **Hacerlo automáticamente**.")
+    bloqueos = (est.get("salud") or {}).get("bloqueos", [])
+    if bloqueos:
+        st.warning("**Ahora no propone nada.** " + " ".join(bloqueos))
+    if (est.get("crecer") or {}).get("error"):
+        st.warning("La última revisión de estas reglas falló. Se intenta otra vez en la próxima.")
+    msg = st.session_state.pop("cr_msg", None)
+    if msg:
+        (st.success if msg[0] else st.error)(msg[1])
+
+    todas = db.acciones_crecer()
+    pendientes = [a for a in todas if a["estado"] == "pendiente"]
+    st.subheader(f"Propuestas ({len(pendientes)})")
+    if not pendientes:
+        st.caption("Ningún conjunto cumple ahora una regla para crecer.")
+    for a in pendientes:
+        st.markdown(_accion_html(a), unsafe_allow_html=True)
+        with st.container(horizontal=True, gap="small"):
+            if st.button("Hacerlo", icon=":material/trending_up:", key=f"cr_si_{a['id']}"):
+                st.session_state["cr_hacer"] = a["id"]
+                _dialog_crecer()
+            if st.button("Descartar", key=f"cr_no_{a['id']}", type="tertiary",
+                         help="El conteo de ventas nuevas empieza otra vez desde ahora."):
+                crecer.descartar(a["id"])
+                st.rerun()
+
+    st.subheader("Reglas para crecer")
+    for r in crecer.lista():
+        with st.container(border=True, key=f"rg_regla_cr_{r['id']}"):
+            st.toggle(_md(r["nombre"]), value=r["activa"], key=f"cr_on_{r['id']}",
+                      on_change=lambda i=r["id"]: crecer.activar(i, st.session_state[f"cr_on_{i}"]))
+            st.markdown(f'<div class="rg-fr">{_html.escape(crecer.frase(r))}</div>',
+                        unsafe_allow_html=True)
+            with st.container(horizontal=True, gap="small"):
+                if st.button("Editar", icon=":material/edit:", key=f"cr_ed_{r['id']}"):
+                    _abrir_crecer(r)
+                if st.button("Borrar", icon=":material/delete:", key=f"cr_bo_{r['id']}"):
+                    crecer.borrar(r["id"])
+                    st.rerun()
+    if st.button("Nueva regla para crecer", icon=":material/add:", type="primary", key="cr_nueva"):
+        _abrir_crecer(crecer.nueva())
+
+    hechas = [a for a in todas if a["estado"] in ("hecho", "error", "haciendo", "descartado")][:30]
+    if hechas:
+        st.subheader("Lo que ya se hizo")
+        st.markdown("".join(map(_accion_html, hechas)), unsafe_allow_html=True)
+
+
+def _accion_html(a) -> str:
+    d, esc = json.loads(a["datos"]), _html.escape
+    hacer = []
+    if a["subir"]:
+        hacer.append(f'subir el presupuesto {a["subir"]} % (tope {_num(a["tope"])} US$ al día)')
+    if a["copias"]:
+        n = a["copias"]
+        hacer.append(f'crear {n} copia{"s" if n != 1 else ""} '
+                     f'{"encendida" if a["encender"] else "apagada"}{"s" if n != 1 else ""}')
+    plan = " y ".join(hacer)
+    plan = f'{plan[:1].upper()}{plan[1:]}.'
+    if a["nivel"] == "campaign" and a["subir"]:
+        plan += " El presupuesto está en la campaña: sube para todos sus conjuntos."
+    txt, cls = _CRECER_ESTADO.get(a["estado"], ("", ""))
+    n = a["ventas"]
+    cifras = (f'{n} venta{"s" if n != 1 else ""} nueva{"s" if n != 1 else ""} desde su último cambio '
+              f'({db.a_fecha(d["desde"]):%d/%m %H:%M}). En 7 días gastó {_num(d["gasto"])} y vendió '
+              f'{_num(d["ingresos"])} US$'
+              + (f', ROAS {_x(d["roas"])}.' if d.get("roas") is not None else "."))
+    cuando = db.a_fecha(a["hecho_en"] or a["creado"])
+    res = f'<div class="rg-d">{esc(a["resultado"])}</div>' if a["resultado"] else ""
+    return (f'<div class="rg"><div class="rg-t"><span class="rg-n">{esc(str(a["nombre"]))}</span>'
+            f'<span class="rg-v {cls}">{txt}</span></div>'
+            f'<div class="rg-s">{esc(d["regla"])} · {cuando:%d/%m %H:%M} · {esc(a["cuenta"] or "")} · '
+            f'ID {esc(a["adset_id"])}</div>'
+            f'<div class="rg-x">{cifras}</div><div class="rg-d">{plan}</div>{res}</div>')
+
+
+@st.dialog("Subir y duplicar")
+def _dialog_crecer():
+    a = db.accion_crecer(st.session_state.get("cr_hacer") or 0)
+    if not a or a["estado"] != "pendiente":
+        st.caption("Esa propuesta ya no está pendiente.")
+        return
+    st.markdown(_accion_html(a), unsafe_allow_html=True)
+    st.warning("Esto cambia tu cuenta de Facebook ahora y puede gastar más dinero cada día."
+               + ("" if a["encender"] or not a["copias"] else
+                  " La copia queda apagada: no gasta hasta que la enciendas."))
+    if st.button("Sí, hacerlo en Facebook", type="primary", key="cr_ok", width="stretch"):
+        with st.spinner("Cambiando en Facebook…"):
+            r = crecer.hacer(a["id"], usuario=config.APP_USER)
+        st.session_state["cr_msg"] = (r["ok"], f"«{_md(a['nombre'])}»: {_md(r['texto'])}")
+        st.rerun()
+
+
+def _abrir_crecer(r):
+    st.session_state["cr_n"] = st.session_state.get("cr_n", 0) + 1
+    st.session_state["cr_edit"] = dict(r)
+    _dialog_regla_crecer()
+
+
+@st.dialog("Regla para crecer", width="medium")
+def _dialog_regla_crecer():
+    d, n = st.session_state.get("cr_edit"), st.session_state.get("cr_n")
+    if not d:
+        return
+    r = {"id": d["id"], "activa": d["activa"]}
+    r["nombre"] = st.text_input("Nombre", value=d["nombre"], key=f"cr_nom_{n}", max_chars=60).strip()
+    st.markdown("**Cuando un conjunto tenga:**")
+    c1, c2, c3 = st.columns(3, vertical_alignment="bottom")
+    r["ventas"] = int(c1.number_input("Ventas nuevas", 1, 100, int(d["ventas"]), 1, key=f"cr_v_{n}",
+                                      help="Desde su último cambio: cuando lo creaste, lo encendiste, le "
+                                           "cambiaste el presupuesto o actuó una de estas reglas."))
+    r["roas"] = float(c2.number_input("ROAS mínimo (7 días)", 0.0, 100.0, float(d["roas"]), 0.1,
+                                      key=f"cr_r_{n}", help="Para no subirle a uno que vende pero pierde "
+                                                            "dinero. Con 0 no se mira."))
+    r["espera_h"] = int(c3.number_input("Horas entre cambios", 0, 720, int(d["espera_h"]), 1,
+                                        key=f"cr_e_{n}", help="Un cambio seguido de otro hace que Facebook "
+                                                              "vuelva a aprender. Con 0 no espera."))
+    st.markdown("**Hacer esto:**")
+    c1, c2 = st.columns(2, vertical_alignment="bottom")
+    r["subir"] = int(c1.number_input("Subir el presupuesto (%)", 0, 100, int(d["subir"]), 5,
+                                     key=f"cr_s_{n}", help="Con 0 no lo sube."))
+    r["tope"] = float(c2.number_input("Sin pasar de (US$ al día)", 0.0, 10000.0, float(d["tope"]), 1.0,
+                                      key=f"cr_t_{n}", help="El presupuesto nunca queda por encima."))
+    c1, c2 = st.columns(2, vertical_alignment="bottom")
+    r["copias"] = int(c1.number_input("Duplicar (copias cada vez)", 0, 3, int(d["copias"]), 1,
+                                      key=f"cr_c_{n}", help="Con 0 no lo duplica. La copia empieza con el "
+                                                            "presupuesto que tenía antes de subirlo."))
+    r["max_copias"] = int(c2.number_input("Máximo de copias por conjunto", 0, 10, int(d["max_copias"]), 1,
+                                          key=f"cr_m_{n}", help="En total. Una copia no se vuelve a copiar."))
+    r["encender"] = st.toggle("Encender la copia de una vez", value=bool(d["encender"]), key=f"cr_en_{n}",
+                              help="Encendida empieza a gastar apenas Facebook la apruebe.")
+    cuentas = {str(a["cuenta_id"]): a.get("cuenta_nombre") or str(a["cuenta_id"])
+               for a in db.obtener_anuncios() if a.get("cuenta_id")}
+    for c in d["cuentas"]:
+        cuentas.setdefault(c, c)
+    with st.expander("Aplicar solo a algunos conjuntos", expanded=bool(d["cuentas"] or d["contiene"])):
+        r["cuentas"] = st.multiselect("Cuentas", sorted(cuentas, key=lambda c: cuentas[c].lower()),
+                                      default=d["cuentas"], key=f"cr_cu_{n}",
+                                      format_func=lambda c: cuentas[c], placeholder="Todas")
+        r["contiene"] = st.text_input("El nombre del conjunto o de la campaña contiene",
+                                      value=d["contiene"], key=f"cr_co_{n}", max_chars=60,
+                                      placeholder="Vacío: todos").strip()
+    malos = crecer.problemas(r)
+    if not malos:
+        st.markdown(f'<div class="rg-vista"><b>{_html.escape(crecer.frase(r))}</b></div>',
+                    unsafe_allow_html=True)
+    for m in malos:
+        st.caption(m)
+    if st.button("Guardar regla", type="primary", key=f"cr_g_{n}", disabled=bool(malos), width="stretch"):
+        crecer.guardar(r)
+        st.session_state.pop("cr_edit", None)
+        st.rerun()
 
 
 # ---- Avisos ----

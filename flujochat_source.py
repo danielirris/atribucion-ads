@@ -278,6 +278,7 @@ def _interaccion() -> dict:
 
 
 def armar_resumen(estado: dict) -> dict:
+    import crecer
     import reglas
     ahora, aj = db.ahora(), reglas.ajustes()
     avisos_txt = []
@@ -348,7 +349,10 @@ def armar_resumen(estado: dict) -> dict:
         "conjuntos": filas[:100],
         "reglas": [{"id": _corto(r["id"], 60), "nombre": _corto(r["nombre"], 120),
                     "activa": bool(r["activa"]), "frase": _corto(reglas.frase(r), 500)}
-                   for r in reglas.lista()[:50]],
+                   for r in reglas.lista()[:40]]
+                  + [{"id": f"crecer-{_corto(r['id'], 50)}", "nombre": _corto(r["nombre"], 120),
+                      "activa": bool(r["activa"]), "frase": _corto(crecer.frase(r), 500)}
+                     for r in crecer.lista()[:10]],
         "avisos": avisos,
     }
 

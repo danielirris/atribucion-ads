@@ -162,6 +162,26 @@ def init_db() -> None:
                 activo INTEGER NOT NULL,
                 activo_desde TEXT            -- NULL: ya estaba encendido la primera vez
             );
+            -- Lo que proponen y hacen las reglas para crecer (ver crecer.py).
+            CREATE TABLE IF NOT EXISTS crecer_acciones (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                creado TEXT NOT NULL,
+                estado TEXT NOT NULL,        -- pendiente | haciendo | hecho | error | descartado | vencido
+                adset_id TEXT NOT NULL,
+                nombre TEXT, cuenta TEXT, cuenta_id TEXT, conexion_id INTEGER,
+                objeto TEXT NOT NULL,        -- donde vive el presupuesto: conjunto o campaña
+                nivel TEXT NOT NULL,         -- adset | campaign
+                moneda TEXT NOT NULL,
+                tasa REAL NOT NULL,          -- USD por 1 unidad de la moneda de la cuenta
+                regla TEXT NOT NULL,
+                ventas INTEGER NOT NULL,     -- nuevas desde el último cambio
+                subir INTEGER NOT NULL,      -- %
+                tope REAL NOT NULL,          -- US$ al día
+                copias INTEGER NOT NULL, encender INTEGER NOT NULL,
+                datos TEXT NOT NULL,         -- JSON: cifras con las que se decidió (USD)
+                antes REAL, despues REAL,    -- presupuesto, en la moneda de la cuenta
+                copias_ids TEXT, resultado TEXT, hecho_en TEXT
+            );
             CREATE INDEX IF NOT EXISTS idx_avisos_adset ON reglas_avisos(adset_id, estado);
 
             CREATE INDEX IF NOT EXISTS idx_periodos_ad   ON periodos(ad_id);
@@ -666,6 +686,45 @@ def actualizar_aviso_regla(aviso_id: int, campos: dict) -> None:
         conn.execute(f"UPDATE reglas_avisos SET {', '.join(f'{c} = ?' for c in campos)} WHERE id = ?",
                      [*campos.values(), aviso_id])
         conn.commit()
+
+
+# --- Reglas para crecer (crecer.py) ------------------------------------------ #
+def acciones_crecer(estado: Optional[str] = None) -> list:
+    with _conn() as conn:
+        return [dict(r) for r in conn.execute(
+            "SELECT * FROM crecer_acciones" + (" WHERE estado = ?" if estado else "")
+            + " ORDER BY id DESC", [estado] if estado else [])]
+
+
+def accion_crecer(accion_id: int) -> Optional[dict]:
+    with _conn() as conn:
+        r = conn.execute("SELECT * FROM crecer_acciones WHERE id = ?", (int(accion_id),)).fetchone()
+        return dict(r) if r else None
+
+
+def crear_accion_crecer(campos: dict) -> int:
+    with _LOCK, _conn() as conn:
+        cur = conn.execute(
+            f"INSERT INTO crecer_acciones ({', '.join(campos)}) VALUES ({', '.join('?' * len(campos))})",
+            list(campos.values()))
+        conn.commit()
+        return cur.lastrowid
+
+
+def actualizar_accion_crecer(accion_id: int, campos: dict) -> None:
+    with _LOCK, _conn() as conn:
+        conn.execute(f"UPDATE crecer_acciones SET {', '.join(f'{c} = ?' for c in campos)} WHERE id = ?",
+                     [*campos.values(), int(accion_id)])
+        conn.commit()
+
+
+def reclamar_accion_crecer(accion_id: int) -> bool:
+    """Pasa de 'pendiente' a 'haciendo'. False si otro ya la tomó: así no se hace dos veces."""
+    with _LOCK, _conn() as conn:
+        cur = conn.execute("UPDATE crecer_acciones SET estado = 'haciendo' "
+                           "WHERE id = ? AND estado = 'pendiente'", (int(accion_id),))
+        conn.commit()
+        return cur.rowcount == 1
 
 
 def registrar_conjuntos_activos(activos: set, todos: set) -> dict:
