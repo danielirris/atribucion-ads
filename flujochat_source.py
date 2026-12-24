@@ -329,7 +329,9 @@ def armar_resumen(estado: dict) -> dict:
     filas.sort(key=lambda f: -f["gasto"])
 
     avisos = []
-    for a in db.avisos_reglas(desde=ahora - timedelta(days=30))[:300]:
+    lista_avisos = db.avisos_reglas(desde=ahora - timedelta(days=30))
+    apagados = {a["id"]: a["quien"] for a in reglas.apagados(lista_avisos)}
+    for a in lista_avisos[:300]:
         try:
             datos = json.loads(a["datos"] or "{}")
         except ValueError:
@@ -340,6 +342,8 @@ def armar_resumen(estado: dict) -> dict:
             "tipo": a["tipo"] if a["tipo"] in ("apagaria", "dudoso") else "dudoso",
             "dudas": _corto(a["dudas"], 1000) if a["dudas"] else None,
             "valores": _corto(datos.get("valores"), 400), "veredicto": reglas.veredicto(a),
+            **({"apagado": {"cuando": _iso(a["apagado_en"]) or "", "quien": apagados[a["id"]]}}
+               if a["id"] in apagados else {}),
             "gastoDespues": a["gasto_despues"], "ingresosDespues": a["ingresos_despues"]})
 
     # Solo lo que se descargó completo: si la última revisión falló, va el de la anterior.

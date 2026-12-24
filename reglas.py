@@ -600,6 +600,7 @@ def _guardar_avisos(senalados, abiertos, ahora, apagar=False) -> tuple:
             if res["ok"]:
                 db.set_estado_ads(c["ad_ids"], False)
                 campos["apagado_en"] = db.a_texto(ahora)
+                datos["apagado_por"] = "regla"
                 apagados += 1
                 db.registrar_bitacora("estado", nombre=str(c["nombre"] or "")[:120],
                                       obj_id=c["adset_id"], nivel="adset", cuenta=c["cuenta"],
@@ -673,6 +674,24 @@ def veredicto(a: dict) -> str:
     if not a["ventas_fiables"]:
         return "sin_ids"
     return "acierto" if a["ingresos_despues"] < a["gasto_despues"] else "error"
+
+
+def apagados(avisos: list) -> list:
+    """Los avisos cuyo conjunto se apagó, del más nuevo al más viejo, con `hora` y `quien`:
+    'regla' | 'tu' | 'sin_dato' (antes de la v190 no siempre se guardaba)."""
+    filas, a_mano = [], None
+    for a in avisos:
+        if a["tipo"] != "apagaria" or not a["apagado_en"]:
+            continue
+        quien = json.loads(a["datos"]).get("apagado_por")
+        if not quien and a["apagado_en"] == a["creado"]:
+            quien = "regla"
+        if not quien:
+            a_mano = db.apagados_a_mano() if a_mano is None else a_mano
+            quien = "tu" if any(a["creado"] <= h <= a["apagado_en"]
+                                for h in a_mano.get(a["adset_id"], ())) else "sin_dato"
+        filas.append({**a, "hora": db.a_fecha(a["apagado_en"]), "quien": quien})
+    return sorted(filas, key=lambda x: x["hora"], reverse=True)
 
 
 def probar(regla: dict) -> dict:

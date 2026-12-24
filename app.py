@@ -57,7 +57,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v189 · 2026-12-24"
+APP_VERSION = "v190 · 2026-12-24"
 
 # Costo por conversación (US$) desde el que la cifra se pinta en rojo.
 TOPE_COSTO_CONV = 0.80
@@ -181,8 +181,10 @@ def _roas_cls(roas, gasto) -> str:
 
 
 def _partir_nombre(nombre: str):
-    """("Tricotín | Video", " [2]"): separa el final que distingue a las copias."""
-    m = re.search(r"\s*(?:\[\d+\]|[-–—]\s*copia(?:\s*\d+)?)\s*$", nombre, re.IGNORECASE)
+    """("24/12 | Tricotín", " | AD 7 [2]"): separa el final que distingue a un anuncio de otro:
+    lo último después de "|" (si es corto) y la marca de las copias."""
+    m = re.search(r"\s*(?:\|\s*[^|\[]{1,9}?)?\s*(?:\[\d+\]|[-–—]\s*copia(?:\s*\d+)?)?\s*$",
+                  nombre, re.IGNORECASE)
     return (nombre[:m.start()], nombre[m.start():]) if m and m.start() else (nombre, "")
 
 
@@ -1890,7 +1892,7 @@ def _render_totales(filas, sin_adid, rango, con_filtros=False, desde=()):
                        "cambio de presupuesto. No depende de la fecha elegida"))
     st.markdown(f'<div class="caja"><div class="caja-f uno">{arriba}</div>'
                 f'<div class="caja-f dos">{abajo}</div></div>', unsafe_allow_html=True)
-    st.markdown(f'<div class="caja-m">{rango} · Encendidos y apagados'
+    st.markdown(f'<div class="caja-m">{rango} · Suma de todos los anuncios'
                 f'{" · Con tus filtros" if con_filtros else ""}</div>', unsafe_allow_html=True)
 
     # Nota chica de ventas sin ad_id (van incluidas en el total de arriba).
@@ -2024,12 +2026,10 @@ def _utilidad_mod_cell(f) -> str:
         return ('<div class="big" title="Facebook no entregó el gasto desde ese cambio.">—</div>'
                 '<div class="sub">Sin dato</div>')
     n = int(f.get("ventas_mod") or 0)
-    sub = [f'{n} venta{"s" if n != 1 else ""}']
-    if not f.get("num_cambios"):
-        sub.append("desde que se creó")
-    if not f.get("gmod_es_real"):
-        sub.append("aproximado")
-    return f'<div class="big {cls}">{txt}</div>' + "".join(f'<div class="sub">{x}</div>' for x in sub)
+    sub = f'{n} venta{"s" if n != 1 else ""}' + ("" if f.get("gmod_es_real") else " · aprox.")
+    desde = "Desde el último cambio de presupuesto" if f.get("num_cambios") else "Desde que se creó"
+    return (f'<div title="{desde}"><div class="big {cls}">{txt}</div>'
+            f'<div class="sub">{sub}</div></div>')
 
 
 def _limpiar_seleccion(filas):
@@ -2149,15 +2149,15 @@ def _render_lista_nativa(filas, nivel):
             st.toast(_msg[1])
     primera = {"ad": "Anuncio", "adset": "Conjunto", "campaign": "Campaña"}[nivel]
     # Encabezado y datos usan la MISMA rejilla de columnas nativas -> alineación exacta.
-    # Dos columnas llevan dos cifras, una debajo de otra: cada una tiene su título y ordena.
-    titulos = [[(primera, "nombre")], [("Presupuesto", "presupuesto"), ("Gasto", "gasto")],
+    # Una columna lleva dos cifras, una debajo de otra: cada una tiene su título y ordena.
+    titulos = [[(primera, "nombre")], [("Presupuesto", "presupuesto")], [("Gasto", "gasto")],
                [("Conv.", "conv"), ("Costo/conv.", "costo_conv")], [("CPM", "cpm")],
                [("Ventas", "num")], [("Costo/venta", "costo_venta")], [("Ingresos", "ingresos")],
                [("Ganancia", "ganancia")], [("ROAS", "roas")], [("Último cambio", "ult_mod")],
                [("Utilidad desde el cambio", "utilidad_mod")], [("7 días", "serie7")]]
     # Ancho de la columna del conjunto/anuncio (ampliable con el toggle).
-    name_w = 5.6 if st.session_state.get("f_ancho_nombre") else 3.2
-    GRID_W = [name_w, 1.1, .95, .85, .65, .95, 1.2, .9, .85, 1.1, 1.1, 1.2]
+    name_w = 5.6 if st.session_state.get("f_ancho_nombre") else 3.6
+    GRID_W = [name_w, .95, .8, .9, .85, .6, .9, .95, .9, .8, 1.0, 1.05, 1.25]
     ayudas = {"Presupuesto": "Presupuesto diario", "Gasto": "Importe gastado",
               "Costo/conv.": f"Costo por conversación. En rojo si pasa de {_usd(TOPE_COSTO_CONV)}",
               "CPM": "Costo por mil impresiones; debajo, el CTR",
@@ -2177,7 +2177,7 @@ def _render_lista_nativa(filas, nivel):
     sort_c = st.query_params.get("sort", "roas")
     dir_c = st.query_params.get("dir", "desc")
 
-    ACC = [0.5, 13.4, 0.5, 0.5, 0.5]
+    ACC = [1.15, 13.4, 0.5, 0.5, 0.5]
     vigilados = _get_vigilados()
     # Marcador para fijar (sticky) la fila de títulos al hacer scroll.
     st.markdown('<span class="tbl-hdr-anchor"></span>', unsafe_allow_html=True)
@@ -2226,21 +2226,23 @@ def _render_lista_nativa(filas, nivel):
         # Aviso en palabras, solo en los extremos: gasta y está bajo el equilibrio, o ROAS > 5.
         muy_mal = bool(f["gasto"] and f["gasto"] > 0 and (f["roas"] or 0) < 1.0)
         roas_alto = bool(f["roas"] and f["roas"] > 5)
-        aviso = ('<div class="sub pierde-t" title="Gasta más de lo que vende. Considera pausar '
-                 'o ajustar.">Bajo el equilibrio</div>' if muy_mal
-                 else '<div class="sub gana-t">ROAS alto</div>' if roas_alto else "")
+        aviso = ('<span class="pierde-t" title="Gasta más de lo que vende. Considera pausar '
+                 'o ajustar.">Bajo el equilibrio</span> · ' if muy_mal
+                 else '<span class="gana-t">ROAS alto</span> · ' if roas_alto else "")
         # ¿Está EN VIGILANCIA? (cualquiera de sus ad_ids marcado) → nombre subrayado.
         es_vig = any(str(a) in vigilados for a in f.get("ad_ids", []))
         vig = ' vig" title="En vigilancia' if es_vig else ""
-        act_txt = f' · {a_n}/{t_n} activos' if nivel != "ad" else ""
+        act_txt = f'{a_n}/{t_n} activos · ' if nivel != "ad" else ""
+        # El nombre va en una línea: si no cabe se corta, menos el final "[2]" de las copias.
+        base, fin = _partir_nombre(str(f["nombre"])[:120])
+        prod = f.get("producto") if f.get("producto") != catalogo.SIN else ""
         nombre_html = (
-            f'<div class="ad-name"><span class="pt {est_cls}" title="{est_txt}" role="img" '
+            f'<div class="ad-name" title="{esc(str(f["nombre"]))}"><span class="pt {est_cls}" title="{est_txt}" role="img" '
             f'aria-label="{est_txt}"></span><div>'
-            f'<div class="nm"><span class="n{vig}">{esc(str(f["nombre"])[:120])}</span></div>'
-            + (f'<div class="sub prod">{esc(f["producto"])}</div>' if f.get("producto") else "")
-            + f'<div class="sub">{esc(str(f["sub"]))}{act_txt}</div>{aviso}</div></div>')
-        gasto_txt = ("Gasto sin dato" if sin_gasto else
-                     f'Gasto <b>{_num(f["gasto"])}</b>{" estimado" if f["estimado"] else ""}')
+            f'<div class="nm"><span class="n{vig}">{esc(base)}</span><span class="nf">{esc(fin)}</span></div>'
+            f'<div class="sub">{aviso}{act_txt}{esc(prod) + " · " if prod else ""}{esc(str(f["sub"]))}</div></div></div>')
+        gasto_cell = raya if sin_gasto else (
+            _money_html(f["gasto"]) + ('<div class="sub">Estimado</div>' if f["estimado"] else ""))
         # Mini gráfica de 7 días: ingresos (barras) y gasto (línea).
         serie7 = f.get("serie7") or []
         gasto7 = f.get("gasto7") or []
@@ -2259,7 +2261,8 @@ def _render_lista_nativa(filas, nivel):
                        else '<div class="sub">Sin cambios</div>')
         cells = [
             nombre_html,
-            _money_html(f["presupuesto"]) + f'<div class="sub">{gasto_txt}</div>',
+            _money_html(f["presupuesto"]),
+            gasto_cell,
             f'<div class="big">{conv}</div><div class="sub{caro}">{costoc}</div>',
             f'<div class="big">{cpm}</div><div class="sub">{ctr} CTR</div>',
             f'<div class="big">{f["num"]}</div>',
@@ -2275,10 +2278,8 @@ def _render_lista_nativa(filas, nivel):
         ganancia_cell = raya if sin_gasto else (
             f'<div class="big {gcls}">{"+" if round(g, 2) > 0 else ""}{_num(g)}</div>')
         roas_cell = raya if sin_gasto else _roas_cell(f["roas"], f["gasto"])
-        cells[7], cells[8] = ganancia_cell, roas_cell
-        # Fila de celular: nombre, Gasto y ROAS en una línea (en computador está oculta). Si el
-        # nombre no cabe se corta, pero nunca su final "[2]" o "- Copia 2": distingue las copias.
-        base, fin = _partir_nombre(str(f["nombre"])[:120])
+        cells[8], cells[9] = ganancia_cell, roas_cell
+        # Fila de celular: nombre, Gasto y ROAS en una línea (en computador está oculta).
         # Fila verde: ya vendió y recupera al menos 1,5 veces el gasto (igual que en FlujoChat).
         va_bien = bool(not sin_gasto and f["num"] and (f["gasto"] or 0) > 0 and (f["roas"] or 0) >= 1.5)
         movil_html = (
@@ -2291,12 +2292,13 @@ def _render_lista_nativa(filas, nivel):
             f'<span class="big {"" if sin_gasto else _roas_cls(f["roas"], f["gasto"])}">'
             f'{"—" if sin_gasto else _x(f["roas"])}</span></div></div>')
         rc = st.columns(ACC, vertical_alignment="center")
-        rc[0].checkbox(" ", key=f"sel_{f['sub']}", label_visibility="collapsed",
+        activo = rc[0].container(horizontal=True, gap="small", vertical_alignment="center")
+        activo.checkbox(" ", key=f"sel_{f['sub']}", label_visibility="collapsed",
                        help="Seleccionar para modificar en conjunto (varios a la vez)")
-        rc[0].toggle(" ", value=(f["activos"] > 0), key=f"tg_{f['sub']}",
-                     on_change=_toggle_estado_cb, args=(f,),
-                     label_visibility="collapsed",
-                     help="Encender o apagar en Facebook")
+        activo.toggle(" ", value=(f["activos"] > 0), key=f"tg_{f['sub']}",
+                      on_change=_toggle_estado_cb, args=(f,),
+                      label_visibility="collapsed",
+                      help="Encender o apagar en Facebook")
         with rc[1]:
             st.markdown(movil_html, unsafe_allow_html=True)
             dcols = st.columns(GRID_W, gap="small", vertical_alignment="top")
@@ -2885,12 +2887,13 @@ _TABLA_CSS = """
     color:var(--sub); white-space:nowrap; }
 .gcell{ text-align:right; } .gcell.izq{ text-align:left; }
 .gcell .eq, .gcell svg{ margin-left:auto; }
-.gcell svg{ display:block; }
+.gcell svg{ display:block; max-width:100%; }
 .ad-name{ display:flex; align-items:flex-start; }
 .ad-name .pt{ margin-top:6px; }
-.ad-name > div{ min-width:0; }
+.ad-name > div{ min-width:0; flex:1; }
 .ad-name .nm{ font-size:14px; line-height:20px; font-weight:500; color:var(--txt);
-    overflow-wrap:anywhere; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
+    display:flex; white-space:pre; }
+.ad-name .n{ min-width:0; overflow:hidden; text-overflow:ellipsis; } .ad-name .nf{ flex:none; }
 .ad-name .sub, .cta{ overflow:hidden; text-overflow:ellipsis; }
 .vig{ text-decoration:underline; text-decoration-color:var(--acc); text-decoration-thickness:2px;
     text-underline-offset:4px; }
@@ -2906,25 +2909,30 @@ _TABLA_CSS = """
     justify-content:flex-end !important; }
 .st-key-sort_nombre button[kind="tertiary"], .st-key-sort_nombre button[kind="tertiary"] div,
 .st-key-sort_nombre button[kind="tertiary"] span{ justify-content:flex-start !important; }
-/* Columnas con dos títulos (Presupuesto y Gasto): uno debajo del otro, igual que sus cifras. */
+/* Casilla e interruptor, uno al lado del otro. */
+.st-key-tabla_ads [data-testid="stHorizontalBlock"]:has(> [class*="st-key-sel_"]){ flex-wrap:nowrap !important; gap:6px !important; }
+.st-key-tabla_ads [data-testid="stHorizontalBlock"] > :is([class*="st-key-sel_"], [class*="st-key-tg_"]){ width:auto !important; flex:none !important; min-width:0 !important; }
+/* Columna con dos títulos (Conv. y Costo/conv.): uno debajo del otro, igual que sus cifras. */
 .st-key-tabla_ads [data-testid="stColumn"] [data-testid="stColumn"] > [data-testid="stVerticalBlock"]:has(> [class*="st-key-sort_"]){ gap:0 !important; }
-.st-key-tabla_ads .st-key-sort_presupuesto button, .st-key-tabla_ads .st-key-sort_gasto button,
 .st-key-tabla_ads .st-key-sort_conv button, .st-key-tabla_ads .st-key-sort_costo_conv button{ min-height:18px !important; height:18px !important; }
-.st-key-tabla_ads .sub b{ font-weight:500; color:var(--txt); }
+.st-key-tabla_ads .st-key-sort_utilidad_mod button{ height:auto !important; }
+.st-key-tabla_ads .st-key-sort_utilidad_mod button p{ white-space:normal !important; text-align:right; }
 .st-key-tabla_ads button[kind="tertiary"]:hover p,
 .st-key-tabla_ads button[kind="tertiary"].orden p{ color:var(--txt) !important; }
-/* Filas: misma altura y mismo aire; una línea fina entre ellas. */
+/* Filas juntas: el aire va dentro de cada una, así el verde la llena de línea a línea. */
 .st-key-tabla_ads{ gap:0 !important; }
 .st-key-tabla_ads > [data-testid="stLayoutWrapper"], .st-key-tabla_ads > div > [data-testid="stLayoutWrapper"]{
-    padding:12px 0; }
+    padding:0; }
 .st-key-tabla_ads [data-testid="stHorizontalBlock"]{ gap:8px !important; }
+.st-key-tabla_ads [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .fm){ padding:6px 8px; }
+.st-key-tabla_ads [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .fm):hover{ background:var(--surf2); }
 .st-key-tabla_ads [data-testid="stColumn"]{ min-width:0 !important; }
 .st-key-tabla_ads [data-testid="stMarkdownContainer"]{ margin-bottom:0 !important; }
 .st-key-tabla_ads [data-testid="stColumn"] [data-testid="stVerticalBlock"]{ gap:8px !important; }
 hr.rowline{ margin:0 !important; border:none; border-top:1px solid var(--card-brd); }
 /* Fila de títulos fija al bajar. El hermano del ancla puede ser stLayoutWrapper o stHorizontalBlock. */
 [data-testid="stElementContainer"]:has(.tbl-hdr-anchor) + *{
-    position:sticky; top:0; z-index:30; background:var(--bg); padding:8px 0 !important; }
+    position:sticky; top:0; z-index:30; background:var(--surf2); padding:6px 8px !important; border-radius:8px 8px 0 0; }
 /* Info / Presupuesto / Duplicar: botones cuadrados de 36 px, discretos */
 html body .stApp .st-key-tabla_ads [data-testid="stElementContainer"]:has(.iconbtn-anchor) + [data-testid="stElementContainer"] button{
     width:36px !important; min-width:36px; min-height:36px !important; height:36px; padding:0 !important;
@@ -2976,7 +2984,7 @@ html body .stApp .st-key-tabla_ads [data-testid="stElementContainer"]:has(.iconb
     .fm-v{ text-align:right; min-width:0; }
     .st-key-tabla_ads .fm-v .big{ font-size:15px; line-height:20px; font-stretch:85%; }
     .fm-l{ position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
-    .st-key-tabla_ads [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .fm){ position:relative; display:flex !important; flex-wrap:nowrap !important; align-items:center; gap:0 !important; }
+    .st-key-tabla_ads [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .fm){ position:relative; display:flex !important; flex-wrap:nowrap !important; align-items:center; gap:0 !important; padding:0; }
     .st-key-tabla_ads [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .fm) > [data-testid="stColumn"]{ display:none !important; }
     .st-key-tabla_ads [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .fm) > [data-testid="stColumn"]:has(.fm){ display:block !important; flex:1 1 0 !important; width:auto !important; }
     /* El botón Info cubre toda la fila, invisible: tocar la fila es tocar ese botón. */
@@ -2996,8 +3004,6 @@ html body .stApp .st-key-tabla_ads [data-testid="stElementContainer"]:has(.iconb
     /* Títulos: nombre, Gasto y ROAS; se tocan para ordenar. */
     [data-testid="stElementContainer"]:has(.tbl-hdr-anchor) + * > [data-testid="stHorizontalBlock"] > [data-testid="stColumn"]:not(:has([class*="st-key-sort_"])),
     [data-testid="stElementContainer"]:has(.tbl-hdr-anchor) + * [data-testid="stColumn"] [data-testid="stColumn"]:not(:has(.st-key-sort_nombre, .st-key-sort_gasto, .st-key-sort_roas)){ display:none !important; }
-    .st-key-tabla_ads .st-key-sort_presupuesto{ display:none !important; }
-    .st-key-tabla_ads [data-testid="stColumn"]:has(.st-key-sort_gasto){ width:auto !important; flex:1 1 0 !important; }
     .st-key-tabla_ads [data-testid="stColumn"] [data-testid="stHorizontalBlock"]:has([class*="st-key-sort_"]){
         display:grid !important; grid-template-columns:var(--fm-cols); gap:8px !important; }
     .st-key-tabla_ads [data-testid="stColumn"] [data-testid="stColumn"]:has([class*="st-key-sort_"]){ width:auto !important; }
@@ -4359,7 +4365,7 @@ def _inject_css():
     .medio-t{ color:var(--c-amber) !important; }
     /* Fila verde: el anuncio va bien (ROAS de 1,5 o más). Solo la fila. */
     .st-key-tabla_ads [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .va-bien){
-        background:color-mix(in srgb, var(--c-green) 13%, transparent) !important; border-radius:8px; }
+        background:color-mix(in srgb, var(--c-green) 13%, transparent) !important; }
 
     /* ---------- Resumen de caja (cifras del Dashboard) ---------- */
     .caja{ background:var(--card); border:1px solid var(--card-brd); border-radius:12px; overflow:hidden;
@@ -4382,6 +4388,16 @@ def _inject_css():
     .caja-m:empty{ display:none; }    /* en dólares no hay equivalente: sin hueco */
 
     /* ---------- Reglas: un aviso por fila, separado con una línea ---------- */
+    .st-key-rg_informe{ margin-bottom:16px; }
+    .inf-l{ border:1px solid var(--card-brd); border-radius:12px; background:var(--card); overflow:hidden; }
+    .inf{ display:grid; grid-template-columns:48px minmax(0,1fr) 220px; gap:16px; padding:10px 16px;
+        font-size:14px; line-height:20px; color:var(--txt); font-variant-numeric:tabular-nums; }
+    .inf + .inf{ border-top:1px solid var(--card-brd); }
+    .inf b{ font-weight:500; color:var(--txt); } .inf-h{ font-size:12px; color:var(--sub); } .inf-h b{ display:block; font-size:14px; }
+    .inf-n{ font-weight:500; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .inf-s{ font-size:12px; line-height:16px; color:var(--sub); } .inf-q{ font-size:13px; text-align:right; }
+    @media (max-width:940px){ .inf{ grid-template-columns:48px minmax(0,1fr); gap:4px 12px; }
+        .inf-q{ grid-column:2; text-align:left; } }
     .rg{ padding:16px 0; border-top:1px solid var(--card-brd); font-size:14px; line-height:20px;
         color:var(--txt); font-variant-numeric:tabular-nums lining-nums; }
     .rg:last-child{ border-bottom:1px solid var(--card-brd); }
@@ -5831,6 +5847,7 @@ def pagina_reglas():
                    "**Apagar automáticamente**.")
     _reglas_estado(est)
     avisos = db.avisos_reglas(desde=ahora - timedelta(days=30))
+    _reglas_apagados(avisos, ahora)
     vista = st.segmented_control(
         "Vista", ["Mis reglas", "Crecer", "Avisos", "Mis datos"],
         default="Mis reglas", key="rg_vista", label_visibility="collapsed") or "Mis reglas"
@@ -5843,6 +5860,50 @@ def pagina_reglas():
         _reglas_avisos(avisos, est)
     else:
         _reglas_datos(est, ahora)
+
+
+_QUIEN_APAGO = {"regla": "Lo apagó la regla", "tu": "Lo apagaste tú",
+                "sin_dato": "Lo apagó la regla o se apagó en Facebook"}
+
+
+def _reglas_apagados(avisos, ahora):
+    """Informe siempre a la vista: qué conjuntos de los señalados se apagaron, cuándo y por qué."""
+    todos = reglas.apagados(avisos)
+    hoy = ahora.date()
+    rangos = {"Hoy": (0, 0), "Ayer": (1, 1), "7 días": (6, 0), "30 días": (29, 0)}
+
+    def del_rango(nombre):
+        ini, fin = (hoy - timedelta(days=x) for x in rangos[nombre])
+        return [a for a in todos if ini <= a["hora"].date() <= fin]
+    with st.container(key="rg_informe"):
+        st.subheader("Lo que apagaron las reglas")
+        rango = st.segmented_control("Periodo del informe", list(rangos), default="Hoy", key="rg_inf_rango",
+                                     format_func=lambda n: f"{n} ({len(del_rango(n))})",
+                                     label_visibility="collapsed") or "Hoy"
+        filas = del_rango(rango)
+        if not filas:
+            st.caption("Las reglas no han apagado nada hoy." if rango == "Hoy" else
+                       "En esos días las reglas no apagaron nada.")
+            return
+        ver = st.session_state.get("rg_inf_ver", 10)
+        esc = _html.escape
+        html = []
+        for a in filas[:ver]:
+            d = json.loads(a["datos"])
+            otra_vez = any(reglas.es_activo(x) for x in
+                           (db.obtener_anuncio(i) for i in json.loads(a["ad_ids"])) if x)
+            html.append(
+                f'<div class="inf"><div class="inf-h">{a["hora"]:%d/%m}<b>{a["hora"]:%H:%M}</b></div>'
+                f'<div class="inf-c"><div class="inf-n" title="{esc(str(a["nombre"]))}">{esc(str(a["nombre"]))}</div>'
+                f'<div><b>Por qué:</b> {esc(d["valores"])}</div>'
+                f'<div class="inf-s">Regla «{esc(d["regla"])}»: {esc(d["frase"])}</div></div>'
+                f'<div class="inf-q">{_QUIEN_APAGO[a["quien"]]}'
+                f'<div class="inf-s">{esc(a["cuenta"] or "")}</div>'
+                + ('<div class="medio-t">Está encendido otra vez</div>' if otra_vez else "") + "</div></div>")
+        st.markdown(f'<div class="inf-l">{"".join(html)}</div>', unsafe_allow_html=True)
+        if len(filas) > ver:
+            st.button(f"Ver más ({len(filas) - ver})", key="rg_inf_mas",
+                      on_click=lambda: st.session_state.update(rg_inf_ver=ver + 20))
 
 
 def _reglas_estado(est):
@@ -6350,7 +6411,9 @@ def _aplicar_aviso(a):
     r = fb.cambiar_estado(a["adset_id"], "adset", False, conexion_id)
     if r["ok"]:
         db.set_estado_ads(ids, False)
-        db.actualizar_aviso_regla(a["id"], {"apagado_en": db.a_texto(db.ahora())})
+        db.actualizar_aviso_regla(a["id"], {
+            "apagado_en": db.a_texto(db.ahora()),
+            "datos": json.dumps({**json.loads(a["datos"]), "apagado_por": "tu"}, ensure_ascii=False)})
         _bitacora_estado({"nombre": a["nombre"], "status_obj_id": a["adset_id"],
                           "status_nivel": "adset", "cuenta": a["cuenta"]}, False)
         st.session_state["rg_apagar_msg"] = (

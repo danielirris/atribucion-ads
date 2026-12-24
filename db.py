@@ -696,6 +696,16 @@ def ultimo_encendido(obj_ids: list) -> Optional[str]:
                 AND obj_id IN ({','.join('?' * len(obj_ids))})""", list(obj_ids)).fetchone()["h"]
 
 
+def apagados_a_mano() -> dict:
+    """{id del objeto: [horas]} de lo que una persona apagó desde la app."""
+    horas = {}
+    with _conn() as conn:
+        for r in conn.execute("""SELECT obj_id, ts FROM bitacora WHERE accion = 'estado'
+                                 AND valor_nuevo = 0 AND COALESCE(usuario, '') <> 'Reglas'"""):
+            horas.setdefault(r["obj_id"], []).append(r["ts"])
+    return horas
+
+
 # --- Reglas: avisos y estado de los conjuntos -------------------------------- #
 def avisos_reglas(estado: Optional[str] = None, desde: Optional[datetime] = None) -> list:
     cond, args = ["1=1"], []
