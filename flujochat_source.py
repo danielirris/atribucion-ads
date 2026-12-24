@@ -298,6 +298,11 @@ def armar_resumen(estado: dict) -> dict:
         avisos_txt.append("No se revisaron estas cuentas, porque Facebook no entregó su gasto: "
                           + "; ".join(f"{x['nombre']} ({x['motivo']})" for x in sin[:5])
                           + (f" y {len(sin) - 5} más" if len(sin) > 5 else "") + ".")
+    fallos = estado.get("no_apagados") or []
+    if fallos:
+        avisos_txt.append("Facebook no dejó apagar, y siguen gastando: "
+                          + "; ".join(f"{x['nombre']} ({x['motivo']})" for x in fallos[:5])
+                          + ". La próxima revisión lo intenta otra vez.")
     activas = [r for r in reglas.lista() if r["activa"]]
     bloqueos = (estado.get("salud") or {}).get("bloqueos") or []
     if bloqueos and any(reglas.usa(r, reglas.CON_VENTAS) for r in activas):

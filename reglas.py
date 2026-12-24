@@ -74,7 +74,7 @@ AJUSTES = {
     "apagar_auto": False,        # FASE 2: apagar en Facebook los 'apagaria' seguros (no solo avisar)
     "cada": 30,                  # minutos entre revisiones
     "max_revision": 3,           # conjuntos que apagaría como máximo en cada revisión
-    "max_porcentaje": 30,        # si señala más en 24 h, pueden estar mal los datos
+    "max_porcentaje": 30,        # si señala más de una vez, pueden estar mal los datos
     "cobertura_min": 90,         # % mínimo de ventas con el ID de un anuncio conocido
 }
 
@@ -494,12 +494,13 @@ def _en_espera(r, c, ahora) -> bool:
 def _excluido(c, ahora, protegidos, ya_apagados, reencendidos):
     if c["adset_id"] in protegidos:
         return "no_tocar"
-    if c["adset_id"] in ya_apagados:
-        return "ya_avisados"                # para la simulación, ya está apagado
+    # Se apagó después de un aviso y está encendido: lo encendiste tú. Si no se vio cuándo (desde
+    # Meta y entre dos revisiones), se cuenta desde que se apagó.
     apagado = reencendidos.get(c["adset_id"])
-    if (apagado and c["encendido"] and c["encendido"] >= apagado
-            and ahora - c["encendido"] < timedelta(hours=HORAS_RESPETO)):
-        return "reencendidos"               # lo encendiste tú después de un aviso
+    if apagado and ahora - max(apagado, c["encendido"] or apagado) < timedelta(hours=HORAS_RESPETO):
+        return "reencendidos"
+    if c["adset_id"] in ya_apagados:
+        return "ya_avisados"                # solo avisa: no repite el aviso
     return None
 
 
@@ -507,7 +508,10 @@ def evaluar(ctx, reglas, aj, salud, abiertos, anteriores=()) -> dict:
     """Decide qué conjuntos señala cada regla. No guarda nada. `abiertos`: avisos que aún se
     siguen. `anteriores`: los de los últimos 30 días."""
     ahora, cuenta = ctx.ahora, Counter()
-    ya_apagados = {a["adset_id"] for a in abiertos if a["tipo"] == "apagaria"}
+    # Con el automático encendido, un conjunto avisado que sigue encendido (se avisó antes de
+    # prenderlo, o Facebook no dejó apagarlo) se vuelve a revisar: si no, nunca se apagaría.
+    ya_apagados = set() if aj.get("apagar_auto") else {
+        a["adset_id"] for a in abiertos if a["tipo"] == "apagaria"}
     reencendidos = {}
     for a in anteriores:
         if a["apagado_en"]:
@@ -553,15 +557,13 @@ def evaluar(ctx, reglas, aj, salud, abiertos, anteriores=()) -> dict:
 
     # Primero lo que más pierde.
     senalados.sort(key=lambda x: x["m"]["ganancia"])
-    ayer = db.a_texto(ahora - timedelta(hours=24))
-    recientes = sum(a["tipo"] == "apagaria" and a["creado"] >= ayer for a in abiertos)
-    total = sum(not x["dudas"] for x in senalados) + recientes
+    total = sum(not x["dudas"] for x in senalados)
     demasiados = (total >= MIN_PARA_PORCENTAJE
                   and total * 100 > aj["max_porcentaje"] * len(medibles))
     seguros = 0
     for x in senalados:
         if demasiados and not x["dudas"]:
-            x["dudas"] = [f"Las reglas señalan {total} de {len(medibles)} conjuntos en 24 horas, más "
+            x["dudas"] = [f"Las reglas señalan {total} de {len(medibles)} conjuntos a la vez, más "
                           f"del {aj['max_porcentaje']} %: puede ser un error en los datos"]
         elif not x["dudas"] and seguros >= aj["max_revision"]:
             x["dudas"] = [f"Ya se llegó al máximo de {aj['max_revision']} por revisión: quedaría "
@@ -577,19 +579,19 @@ def _guardar_avisos(senalados, abiertos, ahora, apagar=False) -> tuple:
     """Guarda los avisos nuevos. Un conjunto no se repite mientras se le hace seguimiento;
     un "dudoso" que después resulta seguro se convierte en "habría apagado". Si `apagar`
     (FASE 2), además pausa en Facebook los 'apagaria' seguros. Los 'dudoso' NUNCA se apagan.
-    Devuelve (Counter por tipo, nº apagados en Facebook)."""
+    Devuelve (Counter por tipo, nº apagados en Facebook, [{nombre, motivo}] los que no se dejaron)."""
     previos = {a["adset_id"]: a for a in abiertos}
-    nuevos, apagados = Counter(), 0
+    nuevos, apagados, fallos = Counter(), 0, []
     for x in senalados:
         c, r, previo = x["c"], x["r"], previos.get(x["c"]["adset_id"])
         campos = {
             "creado": db.a_texto(ahora), "ad_ids": json.dumps(c["ad_ids"]), "regla": r["id"],
             "tipo": x["tipo"], "dudas": "\n".join(x["dudas"]) or None, "tasa": c["tasa"],
             "gasto_dia": c["gasto_dia"], "conv_dia": c["conv_dia"],
-            "datos": json.dumps({"regla": r["nombre"], "valores": _valores(r, x["m"]),
-                                 "frase": frase(r)}, ensure_ascii=False)}
+        }
+        datos = {"regla": r["nombre"], "valores": _valores(r, x["m"]), "frase": frase(r)}
         if previo and x["tipo"] == "dudoso":
-            if previo["regla"] == r["id"]:
+            if previo["regla"] == r["id"] and previo["tipo"] == "dudoso":
                 db.actualizar_aviso_regla(previo["id"], {"dudas": campos["dudas"]})
             continue
         # FASE 2: apagar de verdad, solo los seguros y solo con el interruptor encendido.
@@ -599,6 +601,17 @@ def _guardar_avisos(senalados, abiertos, ahora, apagar=False) -> tuple:
                 db.set_estado_ads(c["ad_ids"], False)
                 campos["apagado_en"] = db.a_texto(ahora)
                 apagados += 1
+                db.registrar_bitacora("estado", nombre=str(c["nombre"] or "")[:120],
+                                      obj_id=c["adset_id"], nivel="adset", cuenta=c["cuenta"],
+                                      valor_nuevo=0, detalle=f"Lo apagó la regla «{r['nombre']}»: "
+                                      f"{datos['valores']}", usuario="Reglas")
+            else:
+                datos["fallo"] = str(res["error"] or "sin detalle")[:300]
+                fallos.append({"nombre": c["nombre"], "motivo": datos["fallo"]})
+        campos["datos"] = json.dumps(datos, ensure_ascii=False)
+        if previo and previo["tipo"] == "apagaria" and "fallo" in datos:
+            db.actualizar_aviso_regla(previo["id"], {"datos": campos["datos"]})
+            continue                        # sigue pendiente: el mismo aviso, no uno nuevo
         if previo:
             db.actualizar_aviso_regla(previo["id"], {
                 **campos, "gasto_despues": None, "conv_despues": None, "ventas_despues": None,
@@ -607,7 +620,7 @@ def _guardar_avisos(senalados, abiertos, ahora, apagar=False) -> tuple:
             db.crear_aviso_regla({**campos, **{k: c[k] for k in (
                 "adset_id", "nombre", "cuenta", "cuenta_id")}})
         nuevos[x["tipo"]] += 1
-    return nuevos, apagados
+    return nuevos, apagados, fallos
 
 
 def _seguir(ctx, abiertos, ventas_al_dia) -> None:
@@ -642,7 +655,9 @@ def _seguir(ctx, abiertos, ventas_al_dia) -> None:
             "ventas_despues": len(ventas),
             "ingresos_despues": sum(ctx.usd(v, moneda) for v in ventas),
             "ventas_fiables": int(fiables),
-            "seguido_hasta": hasta, "apagado_en": hasta if apagado else None,
+            "seguido_hasta": hasta,
+            # Se conserva la primera hora: si lo vuelves a encender, se sabe que ya se había apagado.
+            "apagado_en": a["apagado_en"] or (hasta if apagado else None),
             "estado": "cerrado" if apagado or hoy > ultimo_dia else "siguiendo"})
 
 
@@ -741,7 +756,8 @@ def _revisar(estado) -> None:
     abiertos = db.avisos_reglas("siguiendo")
     ev = evaluar(ctx, lista(), aj, salud, abiertos,
                  db.avisos_reglas(desde=ahora - timedelta(days=30)))
-    nuevos, apagados = _guardar_avisos(ev["senalados"], abiertos, ahora, aj.get("apagar_auto"))
+    nuevos, apagados, fallos = _guardar_avisos(ev["senalados"], abiertos, ahora,
+                                               aj.get("apagar_auto"))
     try:                                  # solo para mostrarla: si falla, la revisión sigue
         ctx.desde = _desde_ultimo_cambio(ctx)
     except Exception as e:
@@ -780,7 +796,7 @@ def _revisar(estado) -> None:
     cuentas = {c["cuenta_id"]: c["cuenta"] for c in ev["conjuntos"]}
     estado.update(
         completa=db.a_texto(ahora), salud=salud, cuenta=ev["cuenta"], nuevos=dict(nuevos),
-        apagados=apagados,
+        apagados=apagados, no_apagados=fallos,
         promedios={"venta": sum(montos) / len(montos) if len(montos) >= MIN_VENTAS else None,
                    "conversacion": gasto / conv if conv else None},
         dudas_conv=[{"nombre": cuentas.get(k) or k, "motivo": v} for k, v in ev["dudas_conv"].items()])
@@ -824,10 +840,14 @@ def _bucle() -> None:
     # las ventas.
     espera = 180
     while not _PARAR.wait(espera):
-        aj = ajustes()
-        if aj["activa"]:
-            revisar()
-        espera = max(15, int(aj["cada"])) * 60
+        try:
+            aj = ajustes()
+            if aj["activa"]:
+                revisar()
+            espera = max(15, int(aj["cada"])) * 60
+        except Exception as e:              # un tropiezo no puede dejar las reglas sin revisar
+            print(f"[reglas] la vuelta falló ({type(e).__name__})", flush=True)
+            espera = 300
 
 
 def iniciar() -> None:

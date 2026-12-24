@@ -57,7 +57,10 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v188 · 2026-12-24"
+APP_VERSION = "v189 · 2026-12-24"
+
+# Costo por conversación (US$) desde el que la cifra se pinta en rojo.
+TOPE_COSTO_CONV = 0.80
 
 # --------------------------------------------------------------------------- #
 #  Paleta editorial (tema "papel"). Estos colores se usan en los estilos inline
@@ -1930,6 +1933,17 @@ def _hace_amigable(dt, ahora) -> str:
     return _fecha_corta(dt.isoformat())
 
 
+def _conv_cara(f) -> bool:
+    """¿Cada conversación cuesta más que el tope? Se compara la cifra que se ve, redondeada."""
+    return round(f.get("costo_conv") or 0, 2) > TOPE_COSTO_CONV
+
+
+def _hace_horas(dt, ahora) -> str:
+    """Tiempo transcurrido, siempre en minutos u horas: hace 35 min · hace 5 h · hace 50 h."""
+    mins = max(0, int((ahora - dt).total_seconds() // 60))
+    return f"hace {mins} min" if mins < 60 else f"hace {mins // 60} h"
+
+
 def _perf_help_text(f, ahora) -> str:
     """Texto (markdown) del tooltip del botón ⓘ: rendimiento desde el último cambio."""
     umod = f.get("ult_mod")
@@ -2135,22 +2149,23 @@ def _render_lista_nativa(filas, nivel):
             st.toast(_msg[1])
     primera = {"ad": "Anuncio", "adset": "Conjunto", "campaign": "Campaña"}[nivel]
     # Encabezado y datos usan la MISMA rejilla de columnas nativas -> alineación exacta.
-    labels = [primera, "Cuenta", "Presupuesto", "Gasto", "Conv.", "Costo/conv.", "CPM",
-              "Ventas", "Costo/venta", "Ingresos", "Ganancia", "ROAS", "Último cambio",
-              "Utilidad desde el cambio", "7 días"]
-    keys = ["nombre", "cuenta", "presupuesto", "gasto", "conv", "costo_conv",
-            "cpm", "num", "costo_venta", "ingresos", "ganancia", "roas", "ult_mod",
-            "utilidad_mod", "serie7"]
+    # Dos columnas llevan dos cifras, una debajo de otra: cada una tiene su título y ordena.
+    titulos = [[(primera, "nombre")], [("Presupuesto", "presupuesto"), ("Gasto", "gasto")],
+               [("Conv.", "conv"), ("Costo/conv.", "costo_conv")], [("CPM", "cpm")],
+               [("Ventas", "num")], [("Costo/venta", "costo_venta")], [("Ingresos", "ingresos")],
+               [("Ganancia", "ganancia")], [("ROAS", "roas")], [("Último cambio", "ult_mod")],
+               [("Utilidad desde el cambio", "utilidad_mod")], [("7 días", "serie7")]]
     # Ancho de la columna del conjunto/anuncio (ampliable con el toggle).
     name_w = 5.6 if st.session_state.get("f_ancho_nombre") else 3.2
-    GRID_W = [name_w, 1.05, .9, .8, .5, .85, .85, .6, .9, 1.2, .9, .85, 1.3, 1.1, 1.2]
+    GRID_W = [name_w, 1.1, .95, .85, .65, .95, 1.2, .9, .85, 1.1, 1.1, 1.2]
     ayudas = {"Presupuesto": "Presupuesto diario", "Gasto": "Importe gastado",
-              "Costo/conv.": "Costo por conversación", "CPM": "Costo por mil impresiones; debajo, el CTR",
+              "Costo/conv.": f"Costo por conversación. En rojo si pasa de {_usd(TOPE_COSTO_CONV)}",
+              "CPM": "Costo por mil impresiones; debajo, el CTR",
               "Costo/venta": "Costo por venta", "Ganancia": "Ingresos menos gasto",
               "Conv.": "Conversaciones",
               "ROAS": ("Ingresos ÷ gasto. La línea de debajo marca el equilibrio (1,00x): "
                        "a la izquierda pierde, a la derecha gana."),
-              "Último cambio": ("Fecha del último cambio de presupuesto y cuántos cambios lleva. "
+              "Último cambio": ("Cuánto hace del último cambio de presupuesto. "
                                 "Ordena por esta columna para ver los más recientes primero."),
               "Utilidad desde el cambio": ("Ingresos menos gasto desde el último cambio de presupuesto; "
                                            "si no tiene cambios, desde que se creó. No depende de la "
@@ -2170,19 +2185,20 @@ def _render_lista_nativa(filas, nivel):
     hc[0].markdown('<div class="th" style="text-align:left">Activo</div>', unsafe_allow_html=True)
     with hc[1]:
         bcols = st.columns(GRID_W, gap="small", vertical_alignment="center")
-        for col, label, key in zip(bcols, labels, keys):
-            # La columna del mini gráfico no se ordena: título simple (sin botón).
-            if key == "serie7":
-                col.markdown(f'<div class="th" title="{esc(ayudas.get(label, ""))}">{esc(label)}</div>',
-                             unsafe_allow_html=True)
-                continue
-            arrow = (" ↓" if dir_c == "desc" else " ↑") if sort_c == key else ""
-            if col.button(f"{label}{arrow}", key=f"sort_{key}", type="tertiary",
-                          help=ayudas.get(label), use_container_width=True):
-                nd = "asc" if (sort_c == key and dir_c == "desc") else "desc"
-                st.query_params["sort"] = key
-                st.query_params["dir"] = nd
-                st.rerun()
+        for col, pares in zip(bcols, titulos):
+            for label, key in pares:
+                # La columna del mini gráfico no se ordena: título simple (sin botón).
+                if key == "serie7":
+                    col.markdown(f'<div class="th" title="{esc(ayudas.get(label, ""))}">{esc(label)}</div>',
+                                 unsafe_allow_html=True)
+                    continue
+                arrow = (" ↓" if dir_c == "desc" else " ↑") if sort_c == key else ""
+                if col.button(f"{label}{arrow}", key=f"sort_{key}", type="tertiary",
+                              help=ayudas.get(label), use_container_width=True):
+                    nd = "asc" if (sort_c == key and dir_c == "desc") else "desc"
+                    st.query_params["sort"] = key
+                    st.query_params["dir"] = nd
+                    st.rerun()
     hc[3].markdown('<div class="th cen" style="margin:0 -24px !important">Acciones</div>',
                    unsafe_allow_html=True)
     st.markdown('<hr class="rowline">', unsafe_allow_html=True)
@@ -2193,7 +2209,8 @@ def _render_lista_nativa(filas, nivel):
         cpm = _num(f["cpm"]) if f["cpm"] is not None else "—"
         ctr = _pct(f["ctr"]) if f["ctr"] is not None else "—"
         conv = int(f["conv"]) if f["conv"] is not None else "—"
-        costoc = _money_html(f["costo_conv"] if f.get("costo_conv") is not None else None)
+        costoc = _num(f["costo_conv"]) if f.get("costo_conv") is not None else "—"
+        caro = " pierde-t" if _conv_cara(f) else ""
         costov = _money_html(f["costo_venta"] if f.get("costo_venta") else None)
         # Su cuenta falló y no hay datos guardados: "—", nunca un 0 que parezca real.
         sin_gasto = f.get("sin_gasto")
@@ -2206,12 +2223,6 @@ def _render_lista_nativa(filas, nivel):
             est_cls, est_txt = "", "Apagado"
         else:
             est_cls, est_txt = "ojo", "Mixto: unos activos y otros apagados"
-        creado = _fecha_corta(f.get("creado"))
-        _cta = str(f["cuenta"] or "")
-        cuenta_cell = (
-            (f'<div class="cta" style="font-size:13px;line-height:20px;white-space:nowrap" '
-             f'title="{esc(_cta)}">{esc(_cta)}</div>' if _cta and _cta != "—" else "")
-            + f'<div class="sub">Creado {creado}</div>')
         # Aviso en palabras, solo en los extremos: gasta y está bajo el equilibrio, o ROAS > 5.
         muy_mal = bool(f["gasto"] and f["gasto"] > 0 and (f["roas"] or 0) < 1.0)
         roas_alto = bool(f["roas"] and f["roas"] > 5)
@@ -2228,8 +2239,8 @@ def _render_lista_nativa(filas, nivel):
             f'<div class="nm"><span class="n{vig}">{esc(str(f["nombre"])[:120])}</span></div>'
             + (f'<div class="sub prod">{esc(f["producto"])}</div>' if f.get("producto") else "")
             + f'<div class="sub">{esc(str(f["sub"]))}{act_txt}</div>{aviso}</div></div>')
-        gastado_cell = (_money_html(None, sub="sin dato") if sin_gasto
-                        else _money_html(f["gasto"], sub=("estimado" if f["estimado"] else None)))
+        gasto_txt = ("Gasto sin dato" if sin_gasto else
+                     f'Gasto <b>{_num(f["gasto"])}</b>{" estimado" if f["estimado"] else ""}')
         # Mini gráfica de 7 días: ingresos (barras) y gasto (línea).
         serie7 = f.get("serie7") or []
         gasto7 = f.get("gasto7") or []
@@ -2241,23 +2252,15 @@ def _render_lista_nativa(filas, nivel):
         spark_cell = (
             f'<div title="Últimos 7 días: ingresos {_usd(sum(serie7))}{_g7}. {esc(_tip)}">'
             f'{_spark_bars(serie7, linea=(gasto7 or None))}</div>')
-        # Último cambio de presupuesto y cuántos lleva.
+        # Cuánto hace del último cambio de presupuesto.
         _ult = f.get("ult_mod")
-        _nc = int(f.get("num_cambios") or 0)
-        if _ult is not None and _nc > 0:
-            ultmod_cell = (
-                f'<div class="big">{_fecha_corta(_ult.isoformat())}</div>'
-                f'<div class="sub">{_hace_amigable(_ult, ahora)}</div>'
-                f'<div class="sub">{_nc} cambio{"s" if _nc != 1 else ""}</div>')
-        else:
-            ultmod_cell = '<div class="sub">Sin cambios</div>'
+        ultmod_cell = (f'<div class="big">{_hace_horas(_ult, ahora)}</div>'
+                       if _ult is not None and int(f.get("num_cambios") or 0) > 0
+                       else '<div class="sub">Sin cambios</div>')
         cells = [
             nombre_html,
-            cuenta_cell,
-            _money_html(f["presupuesto"]),
-            gastado_cell,
-            f'<div class="big">{conv}</div>',
-            costoc,
+            _money_html(f["presupuesto"]) + f'<div class="sub">{gasto_txt}</div>',
+            f'<div class="big">{conv}</div><div class="sub{caro}">{costoc}</div>',
             f'<div class="big">{cpm}</div><div class="sub">{ctr} CTR</div>',
             f'<div class="big">{f["num"]}</div>',
             costov,
@@ -2272,7 +2275,7 @@ def _render_lista_nativa(filas, nivel):
         ganancia_cell = raya if sin_gasto else (
             f'<div class="big {gcls}">{"+" if round(g, 2) > 0 else ""}{_num(g)}</div>')
         roas_cell = raya if sin_gasto else _roas_cell(f["roas"], f["gasto"])
-        cells[10], cells[11] = ganancia_cell, roas_cell
+        cells[7], cells[8] = ganancia_cell, roas_cell
         # Fila de celular: nombre, Gasto y ROAS en una línea (en computador está oculta). Si el
         # nombre no cabe se corta, pero nunca su final "[2]" o "- Copia 2": distingue las copias.
         base, fin = _partir_nombre(str(f["nombre"])[:120])
@@ -2298,7 +2301,7 @@ def _render_lista_nativa(filas, nivel):
             st.markdown(movil_html, unsafe_allow_html=True)
             dcols = st.columns(GRID_W, gap="small", vertical_alignment="top")
             for i, (col, cell) in enumerate(zip(dcols, cells)):
-                col.markdown(f'<div class="gcell{" izq" if i < 2 else ""}">{cell}</div>',
+                col.markdown(f'<div class="gcell{" izq" if i < 1 else ""}">{cell}</div>',
                              unsafe_allow_html=True)
         rc[2].markdown('<span class="iconbtn-anchor"></span>', unsafe_allow_html=True)
         if rc[2].button("", icon=":material/info:", key=f"info_{f['sub']}",
@@ -2359,7 +2362,8 @@ def _cifras_detalle_html(f) -> str:
         ("Ingresos", monto(f["ingresos"]), ""),
         ("Costo/venta", monto(f["costo_venta"] or None), ""),
         ("Conversac.", str(int(f["conv"])) if f["conv"] is not None else "—", ""),
-        ("Costo/conv.", monto(f.get("costo_conv")), ""),
+        ("Costo/conv.", monto(f.get("costo_conv")),
+         "pierde-t" if _conv_cara(f) else ""),
         ("Utilidad desde el último cambio", *_utilidad_mod(f)),
     ]
     celdas = "".join(f'<div><span class="sub">{n}</span><span class="big {c}">{v}</span></div>'
@@ -2901,9 +2905,12 @@ _TABLA_CSS = """
 .st-key-tabla_ads button[kind="tertiary"] div, .st-key-tabla_ads button[kind="tertiary"] span{
     justify-content:flex-end !important; }
 .st-key-sort_nombre button[kind="tertiary"], .st-key-sort_nombre button[kind="tertiary"] div,
-.st-key-sort_nombre button[kind="tertiary"] span,
-.st-key-sort_cuenta button[kind="tertiary"], .st-key-sort_cuenta button[kind="tertiary"] div,
-.st-key-sort_cuenta button[kind="tertiary"] span{ justify-content:flex-start !important; }
+.st-key-sort_nombre button[kind="tertiary"] span{ justify-content:flex-start !important; }
+/* Columnas con dos títulos (Presupuesto y Gasto): uno debajo del otro, igual que sus cifras. */
+.st-key-tabla_ads [data-testid="stColumn"] [data-testid="stColumn"] > [data-testid="stVerticalBlock"]:has(> [class*="st-key-sort_"]){ gap:0 !important; }
+.st-key-tabla_ads .st-key-sort_presupuesto button, .st-key-tabla_ads .st-key-sort_gasto button,
+.st-key-tabla_ads .st-key-sort_conv button, .st-key-tabla_ads .st-key-sort_costo_conv button{ min-height:18px !important; height:18px !important; }
+.st-key-tabla_ads .sub b{ font-weight:500; color:var(--txt); }
 .st-key-tabla_ads button[kind="tertiary"]:hover p,
 .st-key-tabla_ads button[kind="tertiary"].orden p{ color:var(--txt) !important; }
 /* Filas: misma altura y mismo aire; una línea fina entre ellas. */
@@ -2989,6 +2996,7 @@ html body .stApp .st-key-tabla_ads [data-testid="stElementContainer"]:has(.iconb
     /* Títulos: nombre, Gasto y ROAS; se tocan para ordenar. */
     [data-testid="stElementContainer"]:has(.tbl-hdr-anchor) + * > [data-testid="stHorizontalBlock"] > [data-testid="stColumn"]:not(:has([class*="st-key-sort_"])),
     [data-testid="stElementContainer"]:has(.tbl-hdr-anchor) + * [data-testid="stColumn"] [data-testid="stColumn"]:not(:has(.st-key-sort_nombre, .st-key-sort_gasto, .st-key-sort_roas)){ display:none !important; }
+    .st-key-tabla_ads .st-key-sort_presupuesto{ display:none !important; }
     .st-key-tabla_ads [data-testid="stColumn"]:has(.st-key-sort_gasto){ width:auto !important; flex:1 1 0 !important; }
     .st-key-tabla_ads [data-testid="stColumn"] [data-testid="stHorizontalBlock"]:has([class*="st-key-sort_"]){
         display:grid !important; grid-template-columns:var(--fm-cols); gap:8px !important; }
@@ -5803,13 +5811,13 @@ def pagina_reglas():
                   key="rg_apagar_auto",
                   on_change=lambda: reglas.guardar_ajustes(apagar_auto=st.session_state["rg_apagar_auto"]),
                   help="Encendido: la app pausa sola en Facebook los conjuntos que una regla marca "
-                       "como seguros (máx. 3 por revisión; nunca los dudosos). Apagado: solo avisa y "
+                       "como seguros, hasta el máximo por revisión; nunca los dudosos. Apagado: solo avisa y "
                        "tú los apagas desde Avisos.")
 
     ahora, est, aj = db.ahora(), reglas.ultima_revision(), reglas.ajustes()
     cuando = db.a_fecha(est.get("cuando"))
     cada = f'Revisa cada {aj["cada"]} min con la app encendida'
-    modo = ("<b>Apaga sola en Facebook los conjuntos que marca como seguros (máx. 3 por revisión)</b>"
+    modo = (f'<b>Apaga sola en Facebook los conjuntos que marca como seguros (máx. {aj["max_revision"]} por revisión)</b>'
             if aj["apagar_auto"] else
             "<b>No apaga sola: marca los conjuntos y tú los apagas desde Avisos</b>")
     linea.markdown(
@@ -5848,6 +5856,11 @@ def _reglas_estado(est):
         detalle = _por_motivo(est.get("cuentas_sin_dato") or [])
         st.warning(f"{est['error']} {detalle} Puede que falten avisos nuevos.")
         return
+    fallos = est.get("no_apagados") or []
+    if fallos:
+        st.error("**Facebook no dejó apagar " + (f"{len(fallos)} conjuntos" if len(fallos) > 1 else
+                 "un conjunto") + ".** Siguen gastando; la próxima revisión lo intenta otra vez. "
+                 + " · ".join(f"{_md(x['nombre'])}: {_md(x['motivo'])}" for x in fallos[:5]))
     activas = [r for r in reglas.lista() if r["activa"]]
     bloqueos = (est.get("salud") or {}).get("bloqueos", [])
     if bloqueos and any(reglas.usa(r, reglas.CON_VENTAS) for r in activas):
@@ -5872,16 +5885,24 @@ def _mis_reglas(avisos=None):
            f"{_num(prom['venta'])} US$ de ingreso por venta" if prom.get("venta") else ""]
     ref = " y ".join(x for x in ref if x).replace("$", "\\$")     # dos "$" serían una fórmula
     st.caption("Cada regla revisa los conjuntos encendidos y sus anuncios activos. Deben cumplirse "
-               "**todas** sus condiciones. Te avisa, y desde la pestaña **Avisos** apagas cada uno con un toque."
+               "**todas** sus condiciones. "
+               + ("Los que marca como seguros los apaga sola." if reglas.ajustes()["apagar_auto"] else
+                  "Te avisa, y desde la pestaña **Avisos** apagas cada uno con un toque.")
                + (f" Tus promedios: **{ref}**." if ref else ""))
     lista = reglas.lista()
     for r in lista:
         suyos = [a for a in avisos if a["regla"] == r["id"] and a["tipo"] == "apagaria"]
         v = [reglas.veredicto(a) for a in suyos]
         medidos = v.count("acierto") + v.count("error")
-        cuenta = (f"Habría apagado {len(suyos)} en 30 días"
-                  + (f" · acertó {v.count('acierto')} de {medidos}" if medidos else "")
-                  if suyos else "Sin avisos todavía" if r["activa"] else "Detenida")
+        dudosos = sum(a["regla"] == r["id"] and a["tipo"] == "dudoso" for a in avisos)
+        apagados = sum(bool(a["apagado_en"]) for a in suyos)
+        cuenta = " · ".join(x for x in (
+            "" if r["activa"] else "Detenida",
+            f"Señaló {len(suyos)} en 30 días" if suyos else "",
+            f"{apagados} ya se apagaron" if apagados else "",
+            f"acertó {v.count('acierto')} de {medidos}" if medidos else "",
+            f"{dudosos} con dudas" if dudosos else "") if x)
+        cuenta = cuenta or "Ningún conjunto la ha cumplido todavía"
         with st.container(border=True, key=f"rg_regla_{r['id']}"):
             st.toggle(_md(r["nombre"]), value=r["activa"], key=f"rg_on_{r['id']}",
                       on_change=lambda i=r["id"]: reglas.activar(i, st.session_state[f"rg_on_{i}"]))
@@ -6066,8 +6087,9 @@ def _reglas_limites():
     for col, clave, texto, lo, hi, paso, ayuda in (
             (g[1], "max_revision", "Máximo por revisión", 1, 50, 1,
              "Cuántos conjuntos apagaría como máximo cada vez. Los demás esperan a la siguiente."),
-            (g[2], "max_porcentaje", "% máximo en 24 horas", 5, 100, 5,
-             "De tus conjuntos encendidos. Desde 3 señalados, si se pasa puede ser un error en los datos."),
+            (g[2], "max_porcentaje", "% máximo por revisión", 5, 100, 5,
+             "De tus conjuntos encendidos. Desde 3 señalados a la vez, si se pasa puede ser un error "
+             "en los datos y no se apaga ninguno."),
             (g[3], "cobertura_min", "% mínimo de ventas con ID", 50, 100, 5,
              "Solo para reglas que usan ventas.")):
         col.number_input(texto, lo, hi, int(aj[clave]), paso, key=f"rg_aj_{clave}",
@@ -6279,7 +6301,7 @@ def _reglas_resumen(avisos):
     st.markdown(
         '<div class="caja"><div class="caja-f uno">'
         + celda("Si hubieran apagado", valor, nota, cls, True)
-        + celda("Habría apagado", len(avisos), "Conjuntos, últimos 30 días")
+        + celda("Señalados", len(avisos), f"{sum(bool(a['apagado_en']) for a in avisos)} ya se apagaron · 30 días")
         + celda("Habría acertado", f"{aciertos} de {len(medidos)}" if medidos else "—",
                 f"Se mide {reglas.HORAS_VEREDICTO // 24} días después")
         + '</div></div>', unsafe_allow_html=True)
@@ -6309,6 +6331,9 @@ def _aviso_html(a) -> str:
         despues = '<div class="rg-d">El seguimiento empieza en la próxima revisión.</div>'
     dudas = "".join(f"<li>{esc(x)}.</li>" for x in (a["dudas"] or "").split("\n") if x)
     dudas = f'<div class="rg-d">No lo apagaría todavía:<ul>{dudas}</ul></div>' if dudas else ""
+    if d.get("fallo") and not a["apagado_en"]:
+        dudas += (f'<div class="rg-d pierde-t">Facebook no dejó apagarlo: {esc(d["fallo"])} '
+                  'La próxima revisión lo intenta otra vez.</div>')
     return (f'<div class="rg"><div class="rg-t"><span class="rg-n">{esc(str(a["nombre"]))}</span>'
             f'<span class="rg-v {cls}">{txt}</span></div>'
             f'<div class="rg-s">{esc(d["regla"])} · {db.a_fecha(a["creado"]):%d/%m %H:%M} · '
@@ -6318,7 +6343,7 @@ def _aviso_html(a) -> str:
 
 def _aplicar_aviso(a):
     """Apaga en Facebook el conjunto de un aviso. Acción MANUAL (botón + confirmación): el
-    motor de reglas sigue siendo de solo lectura; lo único que toca Facebook es esto."""
+    motor de reglas solo apaga por su cuenta con «Apagar automáticamente» encendido."""
     ids = json.loads(a["ad_ids"])
     ans = [x for x in (db.obtener_anuncio(i) for i in ids) if x]
     conexion_id = ans[0].get("conexion_id") if ans else None
@@ -6353,7 +6378,7 @@ def _dialog_apagar_aviso():
 
 
 def _reglas_avisos(avisos, est):
-    grupos = {"apagaria": "Apagaría", "dudoso": "Con dudas"}
+    grupos = {"apagaria": "Señalados", "dudoso": "Con dudas"}
     n = {t: sum(a["tipo"] == t for a in avisos) for t in grupos}
     st.subheader("Avisos de los últimos 30 días")
     msg = st.session_state.pop("rg_apagar_msg", None)
@@ -6384,7 +6409,7 @@ def _reglas_avisos(avisos, est):
                 ids = json.loads(a["ad_ids"])
                 encendido = any(reglas.es_activo(x)
                                 for x in (db.obtener_anuncio(i) for i in ids) if x)
-                if a["apagado_en"] or not encendido:
+                if not encendido:
                     st.caption("Ya está apagado.")
                 elif st.button("Apagar en Facebook", icon=":material/power_settings_new:",
                                key=f"rg_ap_{a['id']}"):
