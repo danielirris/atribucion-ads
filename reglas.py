@@ -597,6 +597,8 @@ def _guardar_avisos(senalados, abiertos, ahora, apagar=False) -> tuple:
         # FASE 2: apagar de verdad, solo los seguros y solo con el interruptor encendido.
         if apagar and x["tipo"] == "apagaria":
             res = fb.cambiar_estado(c["adset_id"], "adset", False, c.get("conexion_id"))
+            if res.get("eliminado"):
+                continue                    # se eliminó en Facebook: no hay nada que apagar
             if res["ok"]:
                 db.set_estado_ads(c["ad_ids"], False)
                 campos["apagado_en"] = db.a_texto(ahora)

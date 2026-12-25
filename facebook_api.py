@@ -488,15 +488,15 @@ def cargar_todo(abrir_periodos: bool = True) -> dict:
                 _contar_llamado()
                 # list(): lee aquí TODAS las páginas. Si una falla, se salta la cuenta entera.
                 ads = list(AdAccount(cta["act_id"], api=api).get_ads(
-                    params={"effective_status": ["ACTIVE", "PAUSED",
-                                                 "ADSET_PAUSED", "CAMPAIGN_PAUSED"],
+                    params={"effective_status": ["ACTIVE", "PAUSED", "ADSET_PAUSED",
+                                                 "CAMPAIGN_PAUSED", *sorted(_EN_REVISION)],
                             "limit": 500},
                     fields=["id", "name", "adset_id", "campaign_id",
                         "effective_status", "created_time",
-                        "campaign{name}",
+                        "campaign{name,effective_status}",
                         # Presupuesto y país (targeting) VIENEN aquí mismo, para NO
                         # hacer un llamado extra por cada conjunto (evita el rate limit).
-                        "adset{name,daily_budget,targeting}"],
+                        "adset{name,daily_budget,targeting,effective_status}"],
                 ))
             except FacebookRequestError as e:
                 cuentas_sin_leer.add(cta["act_id"])
@@ -521,6 +521,11 @@ def cargar_todo(abrir_periodos: bool = True) -> dict:
             sin_extras = bool(_pausa(con, cta, "presupuestos"))
             for ad in ads:
                 ad_id = ad.get(Ad.Field.id)
+                if _borrado(ad):
+                    continue        # su campaña o su conjunto se eliminó: queda apagado abajo
+                if ad.get(Ad.Field.effective_status) in _EN_REVISION:
+                    ids_vistos.append(ad_id)    # sigue existiendo: se deja como estaba
+                    continue
                 nombre = ad.get(Ad.Field.name) or f"Anuncio {ad_id}"
                 adset_id = ad.get(Ad.Field.adset_id)
                 campaign_id = ad.get("campaign_id")
@@ -615,7 +620,7 @@ def cargar_todo(abrir_periodos: bool = True) -> dict:
         if con["id"] != ENV_CONEXION_ID:
             db.actualizar_conexion(con["id"], ultimo_error=None)
 
-    if ids_vistos:
+    if cuentas_leidas:      # también si ya no queda ni un anuncio
         # Una cuenta puede llegar por dos conexiones: si una sí la leyó, basta.
         db.marcar_inactivos(ids_vistos, cuentas_sin_leer - cuentas_leidas, conexiones_sin_leer)
 
@@ -1432,9 +1437,39 @@ def cambiar_estado(obj_id: str, nivel: str, activar: bool,
         _log(f"{nivel} {obj_id} → {estado}.")
         return {"ok": True, "error": None}
     except FacebookRequestError as e:
+        if not _es_rate_limit(e) and _ya_no_existe(obj_id, nivel, api):
+            db.marcar_eliminado(nivel, obj_id)
+            _log(f"{nivel} {obj_id} ya no existe en Facebook.")
+            return {"ok": False, "eliminado": True, "error": YA_NO_EXISTE}
         return {"ok": False, "error": _fmt_fb_error(e)}
     except Exception as e:
         return {"ok": False, "error": str(e)}
+
+
+YA_NO_EXISTE = "Ya no existe en Facebook: allá se eliminó o se archivó. No está gastando."
+_BORRADOS = {"DELETED", "ARCHIVED"}
+# Recién creados o editados: Facebook todavía no dice si quedan encendidos.
+_EN_REVISION = {"PENDING_REVIEW", "IN_PROCESS", "PREAPPROVED"}
+
+
+def _borrado(obj) -> bool:
+    """Si se eliminó él, su conjunto o su campaña (Facebook puede tardar en pasarlo a los hijos)."""
+    return any(x.get("effective_status") in _BORRADOS or x.get("status") in _BORRADOS
+               for x in (obj, _a_dict(obj.get("adset") or {}), _a_dict(obj.get("campaign") or {})))
+
+
+def _ya_no_existe(obj_id: str, nivel: str, api) -> bool:
+    """Se le pregunta a Facebook. Si no contesta, no se supone nada."""
+    clase = {"campaign": Campaign, "adset": AdSet}.get(nivel, Ad)
+    campos = ["effective_status"]
+    if nivel != "campaign":
+        campos.append("campaign{effective_status}")
+    if nivel not in ("campaign", "adset"):
+        campos.append("adset{effective_status}")
+    try:
+        return _borrado(clase(obj_id, api=api).api_get(fields=campos))
+    except Exception:
+        return False
 
 
 # Facebook no lo muestra aunque esté encendido.
@@ -1446,7 +1481,8 @@ def leer_estados(obj_id: str, nivel: str, conexion_id: Optional[int] = None) -> 
     """{ad_id: estado} del anuncio, o de todos los del conjunto o la campaña. Se calcula con lo
     que está apagado en cada nivel, porque el estado final tarda en llegar después de un cambio.
     {} si no se pudo leer."""
-    campos = ["id", "status", "effective_status", "adset{status}", "campaign{status}"]
+    campos = ["id", "status", "effective_status", "adset{status,effective_status}",
+              "campaign{status,effective_status}"]
     try:
         api = _api_para_conexion(conexion_id)
         if nivel == "ad":
@@ -1456,9 +1492,9 @@ def leer_estados(obj_id: str, nivel: str, conexion_id: Optional[int] = None) -> 
             ads = list(clase(obj_id, api=api).get_ads(fields=campos, params={"limit": 500}))
         estados = {}
         for ad in ads:
-            if ad.get("status") == "PAUSED":
+            if ad.get("status") == "PAUSED" and not _borrado(ad):
                 estado = "PAUSED"
-            elif ad.get("effective_status") in _NO_SALE:
+            elif ad.get("effective_status") in _NO_SALE or _borrado(ad):
                 estado = "OTRO"
             elif _a_dict(ad.get("campaign")).get("status") == "PAUSED":
                 estado = "CAMPAIGN_PAUSED"

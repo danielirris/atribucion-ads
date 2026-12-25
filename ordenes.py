@@ -74,6 +74,9 @@ def cumplir(orden: dict) -> dict:
                   "campaign": anuncio.get("campaign_id")}[nivel]
         conexion = anuncio.get("conexion_id")
         hecho = fb.cambiar_estado(obj_id, nivel, encender, conexion)
+        if hecho.get("eliminado") and not encender:
+            # Ya estaba apagado del todo: es lo que se pidió.
+            return {**r, "ok": True, "estados": [{"adId": str(anuncio["ad_id"]), "estado": "OTRO"}]}
         if not hecho["ok"]:
             return {**r, "error": _motivo(hecho["error"])}
     except Exception as e:

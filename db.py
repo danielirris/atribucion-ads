@@ -331,7 +331,8 @@ def marcar_inactivos(ids_activos: list, cuentas_sin_leer=(), conexiones_sin_leer
             condiciones.append(f"{columna} NOT IN ({','.join('?' for _ in omitir)})")
             valores += omitir
     with _LOCK, _conn() as conn:
-        conn.execute("UPDATE anuncios SET activo = 0"
+        # Sin borrar el estado seguían saliendo encendidos después de eliminarlos en Facebook.
+        conn.execute("UPDATE anuncios SET activo = 0, effective_status = ''"
                      + (f" WHERE {' AND '.join(condiciones)}" if condiciones else ""), valores)
         conn.commit()
 
@@ -347,6 +348,15 @@ def set_estado_ads(ad_ids: list, activar: bool) -> None:
         conn.execute(
             f"UPDATE anuncios SET activo = ?, effective_status = ? WHERE ad_id IN ({ph})",
             [activo, estado, *[str(a) for a in ad_ids]])
+        conn.commit()
+
+
+def marcar_eliminado(nivel: str, obj_id: str) -> None:
+    """Se eliminó en Facebook: sus anuncios quedan apagados. Sus cifras se conservan."""
+    columna = {"campaign": "campaign_id", "adset": "adset_id"}.get(nivel, "ad_id")
+    with _LOCK, _conn() as conn:
+        conn.execute(f"UPDATE anuncios SET activo = 0, effective_status = '' WHERE {columna} = ?",
+                     (str(obj_id),))
         conn.commit()
 
 

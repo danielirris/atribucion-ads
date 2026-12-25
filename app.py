@@ -57,7 +57,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v190 · 2026-12-24"
+APP_VERSION = "v191 · 2026-12-25"
 
 # Costo por conversación (US$) desde el que la cifra se pinta en rojo.
 TOPE_COSTO_CONV = 0.80
@@ -2038,7 +2038,7 @@ def _limpiar_seleccion(filas):
 
 
 def _bulk_estado(sel, activar):
-    ok, err = 0, []
+    ok, ya_no, err = 0, 0, []
     for f in sel:
         r = fb.cambiar_estado(f["status_obj_id"], f.get("status_nivel", "ad"),
                               activar, f.get("conexion_id"))
@@ -2046,11 +2046,14 @@ def _bulk_estado(sel, activar):
             db.set_estado_ads(f["ad_ids"], activar)
             _bitacora_estado(f, activar)
             ok += 1
+        elif r.get("eliminado"):
+            ya_no += 1
         else:
             err.append(r.get("error", ""))
     verbo = "activado(s)" if activar else "pausado(s)"
-    st.session_state["_estado_msg"] = ("ok" if ok else "err",
-        f"{ok} {verbo}." + (f" {len(err)} con error." if err else ""))
+    st.session_state["_estado_msg"] = ("ok" if ok or (ya_no and not err) else "err",
+        f"{ok} {verbo}." + (f" {ya_no} eliminado(s) en Facebook: ya no salen encendidos."
+                            if ya_no else "") + (f" {len(err)} con error." if err else ""))
 
 
 def _barra_acciones_conjunto(filas):
@@ -2747,6 +2750,9 @@ def _toggle_estado_cb(f):
         _bitacora_estado(f, activar)
         st.session_state["_estado_msg"] = ("ok",
             f"{f['nombre']}: {'activado' if activar else 'pausado'} en Facebook.")
+    elif r.get("eliminado"):
+        st.session_state[key] = False
+        st.session_state["_estado_msg"] = ("err" if activar else "ok", f"{f['nombre']}: {r['error']}")
     else:
         st.session_state[key] = not activar  # revertir el toggle
         st.session_state["_estado_msg"] = ("err", f"No se pudo cambiar el estado: {r['error']}")
@@ -6418,6 +6424,8 @@ def _aplicar_aviso(a):
                           "status_nivel": "adset", "cuenta": a["cuenta"]}, False)
         st.session_state["rg_apagar_msg"] = (
             "ok", f"«{a['nombre']}»: apagado en Facebook. Deja de gastar.")
+    elif r.get("eliminado"):
+        st.session_state["rg_apagar_msg"] = ("ok", f"«{a['nombre']}»: {r['error']}")
     else:
         st.session_state["rg_apagar_msg"] = ("err", f"No se pudo apagar: {r['error']}")
 
