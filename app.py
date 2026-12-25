@@ -57,7 +57,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v191 · 2026-12-25"
+APP_VERSION = "v192 · 2026-12-25"
 
 # Costo por conversación (US$) desde el que la cifra se pinta en rojo.
 TOPE_COSTO_CONV = 0.80
@@ -443,6 +443,8 @@ class _CacheFB:
         """Obliga a descargar de nuevo la próxima vez. NO borra los datos: si esa descarga
         falla, son los que se siguen mostrando."""
         alm = _swr_almacen()
+        if not solo_fallidas:
+            fb.olvidar_recientes()
         with alm["lock"]:
             if not solo_fallidas:
                 alm["forzar"][self.nombre] = next(alm["turno"])
@@ -776,8 +778,9 @@ def sidebar_filtros():
     # Las descargas empiezan AQUÍ y no antes: tras un reinicio del servidor, el navegador
     # devuelve el rango elegido justo al dibujar el selector. Antes de eso la app solo ve
     # "Hoy": esperaba unos datos que nadie pidió y luego bajaba los del rango real de a uno.
+    hueco_carga = st.empty()      # siempre está: así lo de abajo no cambia de sitio
     if _hay_conexion_fb():
-        _precalentar_fb(_llamadas_dashboard(*_rango_actual(db.ahora())[:3]))
+        _precalentar_fb(_llamadas_dashboard(*_rango_actual(db.ahora())[:3]), avisar=hueco_carga)
 
     todos = db.obtener_anuncios(solo_activos=False)
     conexiones = db.obtener_conexiones()
@@ -820,10 +823,11 @@ def sidebar_filtros():
                        help="Elige una campaña y pon 'Ver por: Conjunto de anuncios' "
                             "para ver sus conjuntos.")
         st.selectbox("País", ["Todos"] + paises, key="f_pais")
-        _resumen_pais(todos)
+        # Se llena al final, cuando llegue el gasto por país: aquí frenaría toda la página.
+        st.session_state["_hueco_pais"] = st.container()
 
 
-def _resumen_pais(todos):
+def _resumen_pais():
     """Gasto por país en el sidebar. REUSA el mismo caché de 'Rendimiento por país'
     (mismos argumentos) para no hacer ni un llamado extra a Facebook."""
     ahora = db.ahora()
@@ -1317,23 +1321,36 @@ def _llamadas_dashboard(date_preset, since, until):
             (_gasto_lifetime_cache, ())]
 
 
-def _precalentar_fb(llamadas, esperar=True):
+def _precalentar_fb(llamadas, esperar=True, avisar=None):
     """Descarga EN PARALELO las que aún no estén guardadas. Antes iban una tras otra
     (país 4,9 s + insights 6,4 s + 7 días 4,6 s + acumulado 8,2 s ≈ 24 s); en paralelo
-    tarda lo que la más lenta."""
+    tarda lo que la más lenta. El gasto por país no se espera: va al final de la página.
+    `avisar`: hueco de la página donde se dice que se están buscando las cifras."""
     from concurrent.futures import ThreadPoolExecutor
     faltan = [(c, a) for c, a in llamadas if c.falta(a)]
-    if len(faltan) < 2:
-        return                                   # 0 o 1: no vale la pena paralelizar
+    if not faltan:
+        return []
     ex = ThreadPoolExecutor(max_workers=len(faltan))
-    futs = [ex.submit(c._cargar, a) for c, a in faltan]
+    futs = [(c, ex.submit(c._cargar, a)) for c, a in faltan]
     ex.shutdown(wait=False)
     if esperar:
-        for f in futs:
-            try:
-                f.result()
-            except Exception:
-                pass                             # el llamado normal reintenta y muestra el error
+        _esperar_futuros([f for c, f in futs if c is not _gasto_pais_cache], avisar)
+    return [f for _c, f in futs]
+
+
+def _esperar_futuros(futs, avisar=None,
+                     texto="Buscando en Facebook las cifras de estas fechas…"):
+    """Espera las descargas sin trabar la página: si cambias otra vez las fechas o tocas un
+    botón, Streamlit puede cortar aquí y atenderte (la descarga sigue por detrás)."""
+    from concurrent.futures import wait
+    if not futs:
+        return
+    if avisar is None:
+        wait(futs)
+        return
+    while wait(futs, timeout=0.25).not_done:
+        avisar.info(texto, icon=":material/sync:")
+    avisar.empty()
 
 
 def _hay_conexion_fb():
@@ -1343,14 +1360,16 @@ def _hay_conexion_fb():
         return False
 
 
-@st.cache_resource(show_spinner=False)
+@st.cache_resource(show_spinner=False, ttl=6 * 3600)
 def _preparar_hoy():
-    """Una vez por proceso, deja listos por detrás los datos de "Hoy" (el rango con el que
+    """Cada 6 horas, si alguien entra, deja listos por detrás los datos de "Hoy" (el rango con el que
     abre toda sesión nueva). Se llama en el login, para que al entrar ya estén, y al TERMINAR
     de dibujar una página: así no compite con las descargas del rango que se está viendo."""
     if _hay_conexion_fb():
-        threading.Thread(target=_precalentar_fb, args=(_llamadas_dashboard("today", "", ""),),
-                         daemon=True).start()
+        def tarea():
+            _precalentar_fb(_llamadas_dashboard("today", "", ""))
+            fb.calentar_dias()       # los demás días, para que cambiar de fechas sea inmediato
+        threading.Thread(target=tarea, daemon=True).start()
     return True
 
 
@@ -1358,6 +1377,12 @@ def seccion_por_pais():
     """Gasto (de Facebook) y facturación (si las ventas traen país) por país."""
     ahora = db.ahora()
     date_preset, since, until, cutoff, hasta = _rango_actual(ahora)
+
+    st.subheader("Rendimiento por país")
+    if _hay_conexion_fb():
+        hueco = st.empty()
+        _esperar_futuros(_precalentar_fb([(_gasto_pais_cache, (date_preset, since, until))],
+                                         esperar=False), hueco, "Buscando el gasto por país…")
 
     # Gasto por país (breakdown de Facebook) -> USD
     gasto = {}
@@ -1389,7 +1414,6 @@ def seccion_por_pais():
         ingresos[nombre] = ingresos.get(nombre, 0.0) + ing_usd
         ventas_n[nombre] = ventas_n.get(nombre, 0) + d["num"]
 
-    st.subheader("Rendimiento por país")
     if aviso:
         st.caption(aviso)
     paises = sorted(set(gasto) | set(ingresos))
@@ -6862,6 +6886,9 @@ def pagina_dashboard():
     seccion_vista_general()
     st.divider()
     seccion_por_pais()
+    if st.session_state.get("_hueco_pais") is not None:
+        with st.session_state["_hueco_pais"]:
+            _resumen_pais()
     st.divider()
     # Asistente IA AL FINAL del dashboard (usa los datos ya calculados).
     _seccion_ia(st.session_state.get("_ia_filas", []),

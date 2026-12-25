@@ -22,6 +22,7 @@ Nada tumba la app: los errores por conexión/cuenta se acumulan y se muestran.
 import os
 import re
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import traceback
 import time
 from datetime import date, datetime, timedelta
@@ -402,6 +403,31 @@ def _descubrir_cuentas(api, env_account: Optional[str] = None) -> list:
     return cuentas
 
 
+# Las cuentas de cada conexión casi no cambian: preguntarlas antes de CADA descarga gastaba
+# tiempo y cupo de Facebook. cargar_todo (cada 30 min o "Recargar Facebook") las renueva.
+_CUENTAS: dict = {}
+_CUENTAS_LOCKS: dict = {}
+_CUENTAS_LOCK = threading.Lock()
+CUENTAS_SEG = 1800
+
+
+def _cuentas_de(con, api, renovar: bool = False) -> list:
+    """Las cuentas de una conexión, guardadas media hora. Un fallo o una lista vacía no se guarda."""
+    clave = (con["id"], con["token"], con.get("env_account"))
+    with _CUENTAS_LOCK:
+        lock = _CUENTAS_LOCKS.setdefault(clave, threading.Lock())
+    with lock:                # varias descargas a la vez: pregunta una y las demás la esperan
+        e = _CUENTAS.get(clave)
+        if renovar or not e or time.time() - e[0] >= CUENTAS_SEG:
+            cuentas = _descubrir_cuentas(api, con.get("env_account"))
+            e = (time.time(), cuentas)
+            if cuentas:
+                _CUENTAS[clave] = e
+            else:
+                _CUENTAS.pop(clave, None)
+        return [dict(c) for c in e[1]]
+
+
 def probar_conexion(token: str, app_id: Optional[str] = None,
                     app_secret: Optional[str] = None) -> dict:
     """
@@ -457,7 +483,7 @@ def cargar_todo(abrir_periodos: bool = True) -> dict:
             continue
 
         try:
-            cuentas = _descubrir_cuentas(api, con.get("env_account"))
+            cuentas = _cuentas_de(con, api, renovar=True)
         except FacebookRequestError as e:
             err = _fmt_fb_error(e)
             if _es_rate_limit(e):
@@ -774,6 +800,10 @@ def motivo_seguro(e) -> str:
     return f"no se pudo completar la consulta ({type(e).__name__})"
 
 
+CUENTAS_A_LA_VEZ = max(1, int(os.getenv("FB_CUENTAS_A_LA_VEZ", "6")))
+_TURNOS = threading.BoundedSemaphore(CUENTAS_A_LA_VEZ * 2)    # entre TODAS las descargas a la vez
+
+
 def _descargar_por_cuenta(leer, consulta: str) -> dict:
     """Recorre todas las conexiones y cuentas, y devuelve cada cuenta POR SEPARADO junto
     con lo que falló. Así, si una cuenta falla, se sabe cuál es y no se confunde con
@@ -790,41 +820,58 @@ def _descargar_por_cuenta(leer, consulta: str) -> dict:
         res["fallos"].append({"con": con["id"], "act": cta["act_id"] if cta else None,
                               "nombre": cta["name"] if cta else con["alias"], "motivo": motivo})
 
-    for con in _conexiones_efectivas():
+    def _conexion(con):
+        """(conexión, api, cuentas, error)"""
         try:
             api = _api_desde(con["token"], con["app_id"], con["app_secret"])
-            cuentas = _descubrir_cuentas(api, con.get("env_account"))
+            return con, api, _cuentas_de(con, api), None
         except Exception as e:
             if _es_rate_limit(e):
                 _marcar_throttle(e, con, None, consulta)
-            _fallo(con, None, motivo_seguro(e))
-            continue
-        # Sin error pero sin cuentas: solo es normal si esta conexión nunca trajo anuncios.
-        if not cuentas and any(str(a.get("conexion_id")) == str(con["id"])
-                               for a in db.obtener_anuncios()):
-            _fallo(con, None, "Facebook no devolvió sus cuentas")
-        _ZONAS.update({str(c.get("account_id")): c.get("zona") for c in cuentas})
-        for idx, cta in enumerate(cuentas):
+            return con, None, [], e
+
+    def _cuenta(con, api, cta, frenada):
+        """(datos, motivo del fallo). `frenada`: la conexión llegó a su límite general."""
+        with _TURNOS:
+            if frenada:
+                return None, frenada[0]
             en_espera = _pausa(con, cta, consulta)
             if en_espera:
-                _fallo(con, cta, en_espera)
-                continue
-            if idx:
-                _dormir(STAGGER_SEG)  # espaciar cuentas para no golpear el límite
+                return None, en_espera
             try:
                 _contar_llamado()
-                datos = leer(AdAccount(cta["act_id"], api=api), cta)
+                return leer(AdAccount(cta["act_id"], api=api), cta), None
             except Exception as e:
                 limite = _es_rate_limit(e)
-                seguir = not limite or _marcar_throttle(e, con, cta, consulta)
-                _fallo(con, cta, (limite and _pausa(con, cta, consulta)) or motivo_seguro(e))
-                if seguir:
+                if limite and not _marcar_throttle(e, con, cta, consulta):
+                    frenada.append(f"no se consultó por el {motivo_seguro(e)} en {cta['name']}")
+                return None, (limite and _pausa(con, cta, consulta)) or motivo_seguro(e)
+
+    conexiones = _conexiones_efectivas()
+    if conexiones:
+        # Varias cuentas a la vez. Antes iban de a una y con una pausa entre cada dos: con
+        # muchas cuentas, cambiar las fechas tardaba lo que sumaban todas.
+        with ThreadPoolExecutor(max_workers=CUENTAS_A_LA_VEZ) as ex:
+            tareas = []
+            for con, api, cuentas, error in list(ex.map(_conexion, conexiones)):
+                if error is not None:
+                    _fallo(con, None, motivo_seguro(error))
                     continue
-                for pendiente in cuentas[idx + 1:]:   # el límite es de toda la conexión
-                    _fallo(con, pendiente,
-                           f"no se consultó por el {motivo_seguro(e)} en {cta['name']}")
-                break
-            res["partes"][(con["id"], cta["act_id"])] = {"nombre": cta["name"], "datos": datos}
+                # Sin error pero sin cuentas: solo es normal si esta conexión nunca trajo anuncios.
+                if not cuentas and any(str(a.get("conexion_id")) == str(con["id"])
+                                       for a in db.obtener_anuncios()):
+                    _fallo(con, None, "Facebook no devolvió sus cuentas")
+                _ZONAS.update({str(c.get("account_id")): c.get("zona") for c in cuentas})
+                frenada = []
+                tareas += [(con, cta, ex.submit(_cuenta, con, api, cta, frenada))
+                           for cta in cuentas]
+            for con, cta, tarea in tareas:
+                datos, motivo = tarea.result()
+                if motivo:
+                    _fallo(con, cta, motivo)
+                else:
+                    res["partes"][(con["id"], cta["act_id"])] = {"nombre": cta["name"],
+                                                                 "datos": datos}
     for f in res["fallos"]:
         _log(f"Facebook no entregó datos de {f['nombre']}: {f['motivo']}")
     return res
@@ -874,8 +921,10 @@ _CAMPOS_HORA = ["ad_id", "adset_id", "campaign_id", "spend", "impressions", "cli
 _HORAS = {}                    # act_id → {día de la cuenta: {"ts", "filas"}}
 _HORAS_LOCKS = {}
 _HORAS_LOCK = threading.Lock()
-HORAS_RECIENTE_SEG = 60        # ayer y hoy cambian: solo se comparten entre descargas seguidas
+HORAS_RECIENTE_SEG = 240       # ayer y hoy cambian: se comparten solo entre descargas seguidas
+HORAS_SEMANA_SEG = 2 * 3600    # la última semana aún puede recibir conversaciones atrasadas
 HORAS_VIEJO_SEG = 12 * 3600
+DIAS_SUELTOS = 8               # si faltan más días que estos, es más rápido pedir el total
 HORAS_TROZO_DIAS = 7
 ZONAS_SIN_HORA = {}            # {act_id: nombre}: Facebook no quiso dar sus horas
 _ZONAS = {}                    # {account_id sin "act_": zona}, para la gráfica de un anuncio
@@ -970,39 +1019,92 @@ def _leer_horas(cuenta, desde: str, hasta: str, zona: str) -> dict:
     return salida
 
 
-def _filas_locales(cuenta, cta, desde: str, hasta: str) -> Optional[list]:
+def _leer_dias(cuenta, desde: str, hasta: str) -> dict:
+    """{día: [una fila por anuncio]} de una cuenta que va a la misma hora que la operación."""
+    dias = {}
+    for row in cuenta.get_insights(
+            params={"level": "ad", "limit": 500, "time_increment": 1,
+                    "time_range": {"since": desde, "until": hasta}}, fields=_CAMPOS_HORA):
+        if row.get("ad_id") and row.get("date_start"):
+            dias.setdefault(row["date_start"], []).append(
+                {**_medidas(row), "dia": row["date_start"], "ad_id": str(row["ad_id"]),
+                 "adset_id": str(row.get("adset_id") or ""),
+                 "campaign_id": str(row.get("campaign_id") or "")})
+    return dias
+
+
+def olvidar_recientes() -> None:
+    """La próxima lectura vuelve a pedir a Facebook la última semana ("Actualizar cifras")."""
+    desde = (db.ahora().date() - timedelta(days=DIAS_SUELTOS)).isoformat()
+    with _HORAS_LOCK:
+        guardados = list(_HORAS.values())
+    for g in guardados:
+        for d, e in list(g.items()):
+            if d >= desde:
+                e["ts"] = 0
+
+
+def calentar_dias() -> None:
+    """Deja guardados los últimos 31 días de cada cuenta: así, cambiar las fechas solo suma lo
+    que ya está. No lo hace si Facebook está cerca de su límite."""
+    with _ESTADO_LOCK:
+        uso = ESTADO.get("uso_api") or 0
+    if uso >= UMBRAL_USO or _throttled_reciente():
+        return
+    hoy = db.ahora().date()
+    desde, hasta = (hoy - timedelta(days=30)).isoformat(), hoy.isoformat()
+    _descargar_por_cuenta(lambda cuenta, cta: bool(_filas_locales(cuenta, cta, desde, hasta,
+                                                                  por_dia="todos")), "cifras")
+
+
+def _filas_locales(cuenta, cta, desde: str, hasta: str, por_dia="",
+                   reciente: Optional[int] = None) -> Optional[list]:
     """Las filas por hora de una cuenta con OTRA zona, entre dos días LOCALES (incluidos). None
-    si la cuenta va a la misma hora, o si Facebook no da sus horas (queda en ZONAS_SIN_HORA)."""
+    si la cuenta va a la misma hora, o si Facebook no da sus horas (queda en ZONAS_SIN_HORA).
+
+    Cada día se guarda: al cambiar de fechas solo se piden los que falten. `por_dia`: hacer lo
+    mismo, con una fila por día, si la cuenta va a la misma hora; "si" devuelve None cuando
+    faltan muchos días (conviene pedir el total) y "todos" los pide todos. `reciente`: segundos
+    que valen ayer y hoy."""
     act, zona = cta["act_id"], cta.get("zona")
-    if not _zona_distinta(zona, desde, hasta):
+    distinta = _zona_distinta(zona, desde, hasta)
+    if not distinta and not por_dia:
         return None
-    tz, local = ZoneInfo(zona), ZoneInfo(config.APP_TZ)
+    reciente = HORAS_RECIENTE_SEG if reciente is None else reciente
+    tz, local = ZoneInfo(zona if distinta else config.APP_TZ), ZoneInfo(config.APP_TZ)
     ini = datetime.fromisoformat(f"{desde}T00:00:00").replace(tzinfo=local).astimezone(tz).date()
     fin = datetime.fromisoformat(f"{hasta}T23:59:59").replace(tzinfo=local).astimezone(tz).date()
     hoy = datetime.now(tz).date()
     fin = min(fin, hoy)            # Facebook no acepta fechas futuras
     with _HORAS_LOCK:
-        lock = _HORAS_LOCKS.setdefault(act, threading.Lock())
+        lock = _HORAS_LOCKS.setdefault((act, distinta), threading.Lock())
+        guardado = _HORAS.setdefault((act, distinta), {})
     with lock:
-        guardado, ahora = _HORAS.setdefault(act, {}), time.time()
+        ahora = time.time()
 
         def vence(d):
             e = guardado.get(d.isoformat())
-            limite = HORAS_RECIENTE_SEG if (hoy - d).days <= 2 else HORAS_VIEJO_SEG
+            edad = (hoy - d).days
+            limite = (reciente if edad <= 2 else HORAS_SEMANA_SEG if edad <= DIAS_SUELTOS
+                      else HORAS_VIEJO_SEG)
             return e is None or ahora - e["ts"] >= limite
         todos = [ini + timedelta(days=i) for i in range((fin - ini).days + 1)]
         faltan = [d for d in todos if vence(d)]
+        if not distinta and por_dia != "todos" and len(faltan) > DIAS_SUELTOS:
+            return None
+        trozo = HORAS_TROZO_DIAS if distinta else 31
         try:
             while faltan:
                 d0 = faltan[0]
-                d1 = [d for d in faltan if (d - d0).days < HORAS_TROZO_DIAS][-1]
-                nuevas = _leer_horas(cuenta, d0.isoformat(), d1.isoformat(), zona)
+                d1 = [d for d in faltan if (d - d0).days < trozo][-1]
+                nuevas = (_leer_horas(cuenta, d0.isoformat(), d1.isoformat(), zona) if distinta
+                          else _leer_dias(cuenta, d0.isoformat(), d1.isoformat()))
                 for i in range((d1 - d0).days + 1):
                     d = (d0 + timedelta(days=i)).isoformat()
                     guardado[d] = {"ts": ahora, "filas": nuevas.get(d, [])}
                 faltan = [d for d in faltan if d > d1]
         except Exception as e:
-            if _es_rate_limit(e):
+            if _es_rate_limit(e) or not distinta:
                 raise
             ZONAS_SIN_HORA[act] = cta.get("name") or act
             _log(f"Facebook no entregó las horas de {cta.get('name')}: {motivo_seguro(e)}")
@@ -1035,7 +1137,7 @@ def descargar_insights(date_preset: str = "today", nivel: str = "ad",
 
     def leer(cuenta, cta):
         fechas = _fechas(date_preset, time_range)
-        horas = _filas_locales(cuenta, cta, *fechas) if fechas else None
+        horas = _filas_locales(cuenta, cta, *fechas, por_dia="si") if fechas else None
         if horas is not None:
             sumas = {}
             for f in horas:
@@ -1126,7 +1228,7 @@ def descargar_gasto_diario(date_preset: str = "last_7d") -> dict:
     def leer(cuenta, cta):
         resultado: dict = {}
         fechas = _fechas(date_preset)
-        horas = _filas_locales(cuenta, cta, *fechas) if fechas else None
+        horas = _filas_locales(cuenta, cta, *fechas, por_dia="si") if fechas else None
         if horas is not None:
             for f in horas:
                 d = resultado.setdefault(f["ad_id"], {})
@@ -1150,7 +1252,7 @@ def descargar_dias(desde: str, hasta: str) -> dict:
     Los datos de cada cuenta son {ad_id: {"YYYY-MM-DD": {"gasto": nativo, "conv": n}}}."""
     def leer(cuenta, cta):
         resultado: dict = {}
-        horas = _filas_locales(cuenta, cta, desde, hasta)
+        horas = _filas_locales(cuenta, cta, desde, hasta, reciente=60)   # las reglas deciden con esto
         if horas is not None:
             for f in horas:
                 d = resultado.setdefault(f["ad_id"], {}).setdefault(
