@@ -282,6 +282,7 @@ def _lista_anuncios(ctx) -> list:
             "campanaId": str(a.get("campaign_id") or ""),
             "campana": _corto(a.get("campaign_nombre"), 200),
             "cuenta": _corto(a.get("cuenta_nombre"), 200),
+            "pais": _corto(a.get("cuenta_pais"), 200),      # donde está pautado
             "estado": _corto(estado or "ACTIVE", 40),
             "creado": str(a.get("fecha_creacion") or "")[:10],
             **_cambio(getattr(ctx, "desde", {}).get(str(a["ad_id"])))})

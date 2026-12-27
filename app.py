@@ -58,7 +58,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v193 · 2026-12-27"
+APP_VERSION = "v194 · 2026-12-27"
 
 # Costo por conversación (US$) desde el que la cifra se pinta en rojo.
 TOPE_COSTO_CONV = 0.80
@@ -1642,7 +1642,7 @@ def seccion_vista_general():
     if filtro != "Todos":
         anuncios = [a for a in anuncios if _es_activo(a) == (filtro == "Activos")]
     filas = _construir_filas(anuncios, nivel, cifras)
-    if clasif.productos:
+    if clasif.productos and not suyo:      # dentro de un producto todos son suyos
         de_anuncio = {a["ad_id"]: clasif.nombre(clasif.de(a)) for a in anuncios}
         for f in filas:
             f["producto"] = de_anuncio[f["ad_rep"]]
