@@ -171,7 +171,8 @@ def firmar_producto(cuerpo: bytes, secreto: Optional[str] = None,
 
 
 def anuncios_de_producto(producto_id: str) -> dict:
-    """{"nombre", "ids"} de un producto. Si no se puede saber, lanza RuntimeError con el motivo:
+    """{"nombre", "ids", "otros"} de un producto (`otros`: {id: nombre} de los demás del mismo
+    dueño; vacío si FlujoChat aún no los manda). Si no se puede saber, lanza RuntimeError con el motivo:
     quien llama NO debe mostrar los anuncios de todos."""
     guardado = _PRODUCTOS.get(producto_id)
     if guardado and time.time() - guardado[0] < PRODUCTO_SEG:
@@ -187,7 +188,8 @@ def anuncios_de_producto(producto_id: str) -> dict:
                                        "x-flujochat-firma": firmar_producto(cuerpo)})
             if r.status_code == 200:
                 d = r.json()
-                datos = {"nombre": str(d["nombre"]), "ids": frozenset(map(str, d["anuncios"]))}
+                datos = {"nombre": str(d["nombre"]), "ids": frozenset(map(str, d["anuncios"])),
+                         "otros": {str(o["id"]): str(o["nombre"]) for o in d.get("otros") or []}}
                 _PRODUCTOS[producto_id] = (time.time(), datos)
                 return datos
             if r.status_code == 422:

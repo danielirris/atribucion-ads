@@ -58,7 +58,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v195 · 2026-12-27"
+APP_VERSION = "v196 · 2026-12-27"
 
 # Costo por conversación (US$) desde el que la cifra se pinta en rojo.
 TOPE_COSTO_CONV = 0.80
@@ -594,27 +594,6 @@ def _recargar_facebook():
     st.rerun()
 
 
-def _leer_ventas_sheet():
-    """Lee las filas de Google Sheets e importa las ventas NUEVAS (dedup por id).
-    Útil cuando registras o editas una venta a mano en el Sheet y quieres verla ya."""
-    with st.spinner("Leyendo ventas de Google Sheets..."):
-        try:
-            r = gs.sincronizar()
-        except Exception as e:
-            st.error(f"No pude leer el Sheet: {e}")
-            return
-    if not r.get("ok"):
-        st.error(r.get("error") or "No se pudo leer Google Sheets. "
-                 "Revisa la URL en Configuración → Fuentes de ventas.")
-        return
-    n = r.get("insertadas", 0)
-    if n:
-        st.toast(f"{n} venta(s) nueva(s) importada(s) del Sheet", icon=":material/receipt_long:")
-    else:
-        st.toast("El Sheet ya estaba al día (sin ventas nuevas)", icon=":material/check:")
-    st.rerun()
-
-
 _BRAND_HTML = """
 <div class="acc-brand">
   <div class="acc-logo">
@@ -642,12 +621,18 @@ def sidebar_estado(pagina: str = "dashboard"):
 # ---- Abierta desde un producto de FlujoChat (?producto=<id>) ----
 # Todas las páginas muestran solo sus anuncios. Lo que es de todo el negocio (Configuración, gasto
 # por país, cuadre de ventas) queda en «Todos».
+_FC_TODOS = "todos"
 _PAGINAS_PRODUCTO = ("dashboard", "graficos", "reglas", "actividad")
 
 
 def _producto_fc():
-    """{"nombre", "ids"} del producto desde el que se abrió, o None si se ve todo el negocio."""
+    """{"nombre", "ids"} del producto elegido, o None si se ve todo el negocio. Al abrir desde
+    un producto de FlujoChat es el de esa pestaña; se cambia con _elegir_producto_fc."""
     return st.session_state.get("_fc_producto") if _embebido_flujochat() else None
+
+
+def _abierto_en_producto() -> bool:
+    return _embebido_flujochat() and bool(st.session_state.get("_fc_lista"))
 
 
 def _leer_producto_fc():
@@ -656,14 +641,49 @@ def _leer_producto_fc():
     pid = st.query_params.get("producto") or st.session_state.get("_fc_producto_id")
     if not _embebido_flujochat() or not pid:
         return
-    st.session_state["_fc_producto_id"] = pid
+    st.session_state["_fc_producto_id"] = pid = str(pid)[:64]
+    elegido = st.session_state.get("_fc_elegido") or pid
     try:
-        st.session_state["_fc_producto"] = flujochat_source.anuncios_de_producto(str(pid)[:64])
+        propio = flujochat_source.anuncios_de_producto(pid)
+        st.session_state["_fc_lista"] = {pid: propio["nombre"], **propio["otros"]}
+        if elegido not in (pid, _FC_TODOS):
+            try:
+                propio = flujochat_source.anuncios_de_producto(elegido)
+            except RuntimeError as e:      # se vuelve al de la pestaña, y se dice
+                st.session_state["_fc_elegido"] = elegido = pid
+                st.warning(f"No se pudo abrir ese producto. {e} Sigues en {_md(propio['nombre'])}.")
+        st.session_state["_fc_producto"] = None if elegido == _FC_TODOS else propio
     except RuntimeError as e:
         st.error(f"No se pudieron separar los anuncios de este producto. {e}")
         st.button("Intentar otra vez", icon=":material/refresh:", type="primary", key="fc_reintentar")
         st.caption("Mientras tanto, los de todo el negocio están en **Todos → Anuncios**.")
         st.stop()
+
+
+def _elegir_producto_fc():
+    """Producto: el de la pestaña de FlujoChat, otro o todos. Sigue elegido en Gráficos y Reglas."""
+    lista = st.session_state.get("_fc_lista") or {}
+    propio = st.session_state.get("_fc_producto_id")
+    opciones = [*lista, _FC_TODOS]
+    actual = st.session_state.get("_fc_elegido") or propio
+    st.session_state["f_producto_fc"] = actual if actual in opciones else propio
+
+    def _cambio():
+        st.session_state["_fc_elegido"] = st.session_state["f_producto_fc"]
+        # Los filtros son nombres del producto anterior: en otro no existen.
+        for k in ("f_business", "f_cuenta", "f_campana"):
+            st.session_state[k] = []
+        st.session_state["f_pais"] = "Todos"
+    st.selectbox("Producto", opciones, key="f_producto_fc", on_change=_cambio,
+                 format_func=lambda i: "Todos los productos" if i == _FC_TODOS else
+                 f"{lista[i]} (esta pestaña)" if i == propio else lista[i])
+
+
+def _fila_producto_fc():
+    """El mismo selector en Gráficos, Reglas y Bitácora: siempre se ve de quién son las cifras."""
+    if _abierto_en_producto():
+        with st.columns([1, 2])[0]:
+            _elegir_producto_fc()
 
 
 def _del_producto(filas) -> list:
@@ -688,11 +708,12 @@ _PAGINAS = {
 }
 
 
-def _top_tabs(active: str):
+def _top_tabs(active: str, ancho: bool = True):
     """Pestañas grandes arriba: Dashboard | Gráficos | Reglas (misma letra de título).
-    La activa se ve en tinta; las otras en gris y clicables para cambiar de vista."""
+    La activa se ve en tinta; las otras en gris y clicables para cambiar de vista.
+    `ancho`: ocupan toda la fila (en el Dashboard la comparten con los botones de datos)."""
     st.markdown('<span class="toptabs-anchor"></span>', unsafe_allow_html=True)
-    cols = st.columns([1.35, 1.35, 1.35, 2.65], vertical_alignment="bottom")
+    cols = st.columns([1.35, 1.35, 1.35, 2.65] if ancho else 3, vertical_alignment="bottom")
     for i, (key, label) in enumerate([("dashboard", "Dashboard"), ("graficos", "Gráficos"),
                                       ("reglas", "Reglas")]):
         with cols[i]:
@@ -701,11 +722,14 @@ def _top_tabs(active: str):
             elif st.button(label, key=f"toptab_{key}", use_container_width=True):
                 st.session_state["_pagina"] = key
                 st.rerun()
+    if active != "dashboard":      # ahí va junto a Ver por y Estado
+        _fila_producto_fc()
 
 
 def _sidebar_nav(pagina: str):
     """Navegación al PIE de la barra lateral (Configuración abajo, como se pidió)."""
-    st.sidebar.divider()
+    if pagina == "dashboard" or not _embebido_flujochat():      # si no, no hay nada que separar
+        st.sidebar.divider()
     for key, (label, icon) in _PAGINAS.items():
         if _producto_fc() and key not in _PAGINAS_PRODUCTO:
             continue
@@ -798,7 +822,8 @@ def sidebar_filtros():
     """Filtros globales que afectan al Dashboard (se guardan en session_state).
     En el sidebar: Buscar, Rango de fechas y un expander 'Filtros' con el resto.
     (Ver por / Estado están arriba en el Dashboard.)"""
-    st.sidebar.divider()
+    if not _embebido_flujochat():      # ahí no hay marca que separar
+        st.sidebar.divider()
     st.sidebar.text_input("Buscar", key="f_buscar", placeholder="Nombre o ID",
                           help="Busca por fragmento en el nombre del anuncio, conjunto, "
                                "campaña o el ID. Ej: 'BOLIS' encuentra '[18/8] p6 BOLIS'.")
@@ -1568,10 +1593,9 @@ def seccion_vista_general():
             default=st.session_state.get("f_estado", "Activos"), key="f_estado")
     suyo = _producto_fc()
     with ct3:
-        if suyo:
+        if _abierto_en_producto():
             productos_sel = []
-            st.markdown(f'<div class="fc-prod"><span>Producto</span>'
-                        f'<b>{_html.escape(suyo["nombre"])}</b></div>', unsafe_allow_html=True)
+            _elegir_producto_fc()
         else:
             productos_sel = _filtro_producto(clasif)
     nivel = _NIVELES.get(nivel_lbl, "adset")
@@ -1876,6 +1900,39 @@ def _cuadre_ventas(todos, ventas_agg, filas, rango_lbl, cutoff=None, hasta=None)
                    "**Configuración → Fuentes de ventas → Excel → Limpieza de ventas**.")
 
 
+def _selector_equivalente():
+    """Moneda del subtítulo. El valor grande siempre es USD (oficial); debajo va el
+    equivalente, si se elige otra moneda. Va antes de los totales, que la leen guardada."""
+    csel = st.selectbox(
+        "Ver equivalente en", _MONEDAS_SUBTITULO,
+        index=_MONEDAS_SUBTITULO.index(_moneda_subtitulo()),
+        format_func=lambda m: "Dólares (USD)" if m == "USD" else m,
+        key="sel_moneda_equivalente",
+        help="El valor principal siempre está en dólares. Si eliges otra moneda, "
+             "debajo verás su equivalente.")
+    if csel != _moneda_subtitulo():
+        db.set_config(_CONF_EQUIVALENTE, csel)
+
+
+_RANGOS_RAPIDOS = {"Hoy": "Hoy", "Ayer": "Ayer", "7 días": "Últimos 7 días",
+                   "30 días": "Últimos 30 días"}
+
+
+def _botones_rango():
+    """Hoy | Ayer | 7 días | 30 días. Es el mismo «Rango de fechas» de la barra lateral, donde
+    siguen Este mes, Máximo y el calendario: con esos, aquí no queda ninguno marcado."""
+    actual = st.session_state.get("f_rango", "Hoy")
+    st.session_state["f_rango_btn"] = next(
+        (corto for corto, largo in _RANGOS_RAPIDOS.items() if largo == actual), None)
+
+    def _cambio():
+        # Tocar el ya marcado lo suelta (None): se deja como estaba.
+        corto = st.session_state.get("f_rango_btn")
+        if corto:
+            st.session_state["f_rango"] = _RANGOS_RAPIDOS[corto]
+    st.segmented_control("Fechas", list(_RANGOS_RAPIDOS), key="f_rango_btn", on_change=_cambio)
+
+
 def _render_totales(filas, sin_adid, rango, con_filtros=False, desde=()):
     """El cuadro de totales. `filas`: las cifras por cuenta (ver _Cifras.por_cuenta)."""
     gasto = sum(f["gasto"] or 0 for f in filas)
@@ -1892,18 +1949,7 @@ def _render_totales(filas, sin_adid, rango, con_filtros=False, desde=()):
     costo_venta = (gasto / num) if num > 0 else 0.0
     costo_conv = (gasto / conv) if conv > 0 else 0.0
 
-    # Selector de la moneda del subtítulo, ARRIBA de las tarjetas KPI. El valor grande
-    # siempre es USD (oficial); debajo va el equivalente, si se elige otra moneda.
-    _c1, _ = st.columns([1, 4])
-    csel = _c1.selectbox(
-        "Ver equivalente en", _MONEDAS_SUBTITULO,
-        index=_MONEDAS_SUBTITULO.index(_moneda_subtitulo()),
-        format_func=lambda m: "Dólares (USD)" if m == "USD" else m,
-        key="sel_moneda_equivalente",
-        help="El valor principal siempre está en dólares. Si eliges otra moneda, "
-             "debajo verás su equivalente.")
-    if csel != _moneda_subtitulo():
-        db.set_config(_CONF_EQUIVALENTE, csel)
+    csel = _moneda_subtitulo()      # se elige arriba (_selector_equivalente)
 
     ingresos_cop = sum(f.get("ingresos_cop") or 0.0 for f in filas)
     # Subtítulo (equivalente en la moneda elegida) bajo cada valor en dinero.
@@ -1923,11 +1969,13 @@ def _render_totales(filas, sin_adid, rango, con_filtros=False, desde=()):
         txt = _num(v)
         return f'{"+" if signo and v > 0 else ""}{txt}<small>US$</small>'
 
-    def _celda(titulo, valor, meta="", cls="", clave=False, ayuda=""):
+    def _celda(titulo, valor, meta="", cls="", clave=False, ayuda="", otra=None):
         tip = f' title="{ayuda}"' if ayuda else ""
         return (f'<div class="caja-c{" clave" if clave else ""}"{tip}>'
                 f'<div class="caja-l">{titulo}</div><div class="caja-v {cls}">{valor}</div>'
-                f'<div class="caja-m">{meta or ""}</div></div>')
+                f'<div class="caja-m">{meta or ""}</div>'
+                + (f'<div class="caja-l caja-otra">{otra[0]}</div><div class="caja-v">{otra[1]}</div>'
+                   if otra else "") + '</div>')
 
     cls_g = "gana-t" if round(ganancia, 2) > 0 else "pierde-t" if round(ganancia, 2) < 0 else ""
     cls_r = ("" if gasto <= 0 else
@@ -1935,7 +1983,7 @@ def _render_totales(filas, sin_adid, rango, con_filtros=False, desde=()):
     # % de conversaciones que terminan en compra (ventas ÷ conversaciones).
     conv_pct = (num / conv * 100.0) if conv > 0 else 0.0
     v_gan, v_gas, v_roas = _us(ganancia, signo=True), _us(gasto), _x(roas)
-    v_cv, v_cc = _us(costo_venta), _us(costo_conv)
+    v_cv, v_cc, v_conv = _us(costo_venta), _us(costo_conv), f"{conv:,.0f}".replace(",", ".")
     m_gan, m_gas, m_roas = nat["Ganancia"], nat["Gasto total"], "Equilibrio en 1,00x"
     m_cv, m_cc, m_ven = nat["Costo/venta"], nat["Costo/conv"], f"{_pct(conv_pct, 1)} de las conversaciones"
     # Si Facebook no entregó el gasto de algunas filas, lo que sale de restar o dividir por él
@@ -1943,7 +1991,7 @@ def _render_totales(filas, sin_adid, rango, con_filtros=False, desde=()):
     faltan = sum(1 for f in filas if f.get("sin_gasto"))
     if faltan:
         cls_g = cls_r = ""
-        v_cc, m_cc, m_ven = "—", "Sin dato", ""        # tampoco se conocen las conversaciones
+        v_cc, m_cc, m_ven, v_conv = "—", "Sin dato", "", "—"        # tampoco se conocen las conversaciones
         if faltan == len(filas):
             v_gan = v_gas = v_roas = v_cv = "—"
             m_gan = m_gas = m_roas = m_cv = "Sin dato"
@@ -1968,7 +2016,8 @@ def _render_totales(filas, sin_adid, rango, con_filtros=False, desde=()):
         + _celda("ROAS", v_roas, m_roas, cls_r,
                  ayuda="En 1,00x los ingresos igualan al gasto")
         + _celda("Costo por venta", v_cv, m_cv)
-        + _celda("Costo por conversación", v_cc, m_cc)
+        + _celda("Costo por conversación", v_cc, m_cc,
+                 otra=("Cantidad de conversaciones", v_conv))
         + _celda("Utilidad desde el último cambio", v_ud, m_ud, cls_ud,
                  ayuda="Anuncios encendidos: ingresos menos gasto, cada uno desde su último "
                        "cambio de presupuesto. No depende de la fecha elegida"))
@@ -3473,88 +3522,6 @@ def seccion_lote():
 
 
 # --------------------------------------------------------------------------- #
-#  Registro rápido de venta manual (útil en despliegue online)
-# --------------------------------------------------------------------------- #
-def seccion_venta_manual():
-    """Registrar venta manual, en la barra lateral izquierda."""
-    with st.sidebar.expander("Registrar venta", expanded=False):
-        st.caption("Registra una venta al instante (se atribuye al período de presupuesto "
-                   "activo del anuncio).")
-        anuncios = _del_producto(db.obtener_anuncios(solo_activos=False))
-        opciones = {f"{a['nombre']}  ·  {a['ad_id']}": a["ad_id"] for a in anuncios}
-
-        with st.form("form_venta_manual"):
-            if opciones:
-                modo_libre = st.checkbox("Escribir ID manualmente", value=False)
-                if modo_libre:
-                    ad_id = st.text_input("ID_Anuncio")
-                else:
-                    sel = st.selectbox("Anuncio", list(opciones.keys()))
-                    ad_id = opciones[sel]
-            else:
-                ad_id = st.text_input("ID_Anuncio (aún no hay anuncios cargados)")
-            valor = st.number_input("Valor de la venta", min_value=0.0, value=0.0, step=1.0)
-            usar_ahora = st.toggle("Usar hora actual", value=True)
-            hora = None
-            if not usar_ahora:
-                f = st.date_input("Fecha")
-                h = st.time_input("Hora")
-                hora = datetime.combine(f, h)
-            enviado = st.form_submit_button("Registrar venta", type="primary",
-                                            use_container_width=True)
-
-        if enviado:
-            r = watcher.registrar_venta_manual(ad_id, valor, hora=hora)
-            if r["ok"]:
-                destino = (f"período {r['periodo_id']}" if r["periodo_id"]
-                           else "sin período (no había presupuesto activo a esa hora)")
-                st.success(f"Venta registrada y atribuida a {destino}.")
-            else:
-                st.error(f"{r['error']}")
-            time.sleep(0.8)
-            st.rerun()
-
-
-def seccion_corregir_ventas():
-    """Corregir/borrar una venta puntual mal importada (p. ej. 9000 en vez de 90)."""
-    with st.sidebar.expander("Corregir venta", expanded=False):
-        st.caption("¿Se subió una venta con el valor equivocado (ej. 9000 en vez de 90)? "
-                   "Corrige el valor aquí mismo, o bórrala y vuelve a leer el Excel/Sheet "
-                   "ya corregido.")
-        recientes = _del_producto(db.ventas_recientes(500 if _producto_fc() else 25))[:25]
-        if not recientes:
-            st.caption("Aún no hay ventas registradas.")
-            return
-        etiquetas = {}
-        for v in recientes:
-            fch = str(v.get("hora_venta") or "")[:16].replace("T", " ")
-            aid = (str(v.get("ad_id") or "").strip() or "(sin ad_id)")[:14]
-            etq = (f"#{v['id']} · {_num(v['valor_venta'])} · {aid} · {fch} · "
-                   f"{v.get('hoja_origen') or '—'}")
-            etiquetas[etq] = v
-        sel = st.selectbox("Venta a corregir (más recientes primero)", list(etiquetas.keys()),
-                           key="corr_sel")
-        v = etiquetas[sel]
-        nuevo = st.number_input("Valor correcto (en la moneda de la venta)", min_value=0.0,
-                                value=float(v.get("valor_venta") or 0.0), step=1.0,
-                                key=f"corr_val_{v['id']}")
-        c1, c2 = st.columns(2)
-        if c1.button("Guardar valor", type="primary", use_container_width=True, key="corr_save"):
-            db.actualizar_valor_venta(v["id"], nuevo)
-            db.set_config("ventas_cambio", db.a_texto(db.ahora()))  # refresca el dashboard
-            st.success(f"Venta #{v['id']} corregida a {_num(nuevo)}.")
-            time.sleep(0.6)
-            st.rerun()
-        if c2.button("Borrar venta", use_container_width=True, key="corr_del"):
-            db.borrar_venta(v["id"])
-            db.set_config("ventas_cambio", db.a_texto(db.ahora()))
-            st.warning(f"Venta #{v['id']} borrada. Si la corriges en el Excel/Sheet y "
-                       "vuelves a **Leer ventas del Sheet**, entrará ya corregida.")
-            time.sleep(0.9)
-            st.rerun()
-
-
-# --------------------------------------------------------------------------- #
 #  Sección 2 — Detalle por anuncio
 # --------------------------------------------------------------------------- #
 def seccion_detalle():
@@ -4197,19 +4164,20 @@ def _inject_flujochat_css():
     .stApp :is(.caja, .inf-l), .stApp [data-testid="stMain"] [data-testid="stExpander"] details,
     .stApp div[data-testid="stVerticalBlockBorderWrapper"]{
         border:var(--borde) !important; border-radius:20px !important; }
-    .fc-prod{ display:flex; flex-direction:column; gap:4px; min-width:0; }
-    .fc-prod span{ font-size:13px; line-height:20px; color:var(--sub); }
-    .fc-prod b{ min-height:40px; display:flex; align-items:center; font-size:16px; line-height:20px;
-        font-weight:600; overflow-wrap:anywhere; }
     /* Con la columna cerrada, el botón que la vuelve a abrir vive en esta barra: ahí se deja. */
     .stApp:not(:has([data-testid="stExpandSidebarButton"])) [data-testid="stToolbar"],
     [data-testid="stToolbarActions"], [data-testid="stAppDeployButton"], [data-testid="stMainMenu"],
     [data-testid="stDecoration"], [data-testid="stStatusWidget"]{ display:none !important; }
     header[data-testid="stHeader"]{ background:transparent !important; height:0 !important; min-height:0 !important; }
     /* Sin la franja vacía de arriba: el menú de FlujoChat ya está encima. */
-    .stMainBlockContainer, [data-testid="stMainBlockContainer"], .block-container{ padding-top:24px !important; }
-    [data-testid="stSidebarHeader"]{ height:auto !important; min-height:0 !important; padding:12px 16px 0 !important; }
-    [data-testid="stSidebarUserContent"]{ padding-top:8px !important; }
+    .stMainBlockContainer, [data-testid="stMainBlockContainer"], .block-container{ padding-top:12px !important; }
+    /* El botón de cerrarla flota junto a «Buscar»: en su propia fila dejaba un hueco arriba. */
+    [data-testid="stSidebarHeader"]{ position:absolute !important; top:8px; right:44px; z-index:3; width:auto !important;
+        height:auto !important; min-height:0 !important; margin:0 !important; padding:0 !important; }
+    [data-testid="stSidebarHeader"] [data-testid="stLogoSpacer"]{ display:none !important; }
+    [data-testid="stSidebarUserContent"]{ padding-top:16px !important; }
+    /* En celular la barra es una capa: por encima de la cabecera, que si no tapa «Buscar». */
+    @media (max-width:768px){ .stApp [data-testid="stSidebar"]{ z-index:999991 !important; } }
     [data-testid="stExpandSidebarButton"]{ position:fixed !important; top:8px; left:12px; z-index:1000;
         width:40px; height:40px; min-height:40px !important; border-radius:12px !important;
         background:var(--card) !important; border:1px solid var(--card-brd) !important; }
@@ -4621,6 +4589,7 @@ def _inject_css():
     .caja-f.dos .caja-v{ font-size:20px; line-height:28px; padding-top:0 !important; }
     .caja-v small{ font-size:13px; font-weight:400; font-family:'Inter',sans-serif; font-stretch:100%;
         margin-left:8px; color:var(--sub) !important; }
+    .caja-otra{ margin-top:12px; }
     .caja-m{ font-size:12px; line-height:16px; min-height:16px; color:var(--sub); }
     .caja-m:empty{ display:none; }    /* en dólares no hay equivalente: sin hueco */
 
@@ -5658,7 +5627,7 @@ def pagina_graficos():
     _prods = [] if suyo else db.productos_distintos()
     if suyo:
         st.caption("Solo cuentan sus anuncios y las ventas que llegaron por ellos.")
-    prods_sel = None if suyo else st.multiselect("Producto", _prods, key="graf_productos",
+    prods_sel = None if suyo or _abierto_en_producto() else st.multiselect("Producto", _prods, key="graf_productos",
                                placeholder=("Todos los productos" if _prods
                                             else "Sin productos aún: llegan con las ventas"),
                                disabled=not _prods) or None
@@ -5977,7 +5946,7 @@ def pagina_ventas():
     ventas = db.ventas_en_rango(cutoff)
     st.caption(f"Todas las ventas registradas desde **{cutoff.strftime('%d/%m %H:%M')}** hasta ahora "
                "(todas las fuentes: Excel, Google Sheets, Supabase y manuales). "
-               "Para corregir una venta mal subida usa **Corregir venta** en el Dashboard.")
+               "Las de FlujoChat se corrigen en sus Comprobantes.")
     if not ventas:
         st.info("No hay ventas registradas en los últimos 3 días.")
         return
@@ -6809,6 +6778,7 @@ def _reglas_datos(est, ahora):
 
 def pagina_actividad():
     st.title("Bitácora")
+    _fila_producto_fc()
     _panel_actividad()
 
 
@@ -6977,9 +6947,8 @@ def _fmt_hace(dt, ahora):
 
 @st.fragment(run_every=30)
 def _timer_actualizacion():
-    """Timer en vivo del último 'arrastre' de anuncios. Se refresca solo cada 30 s
-    (rerun del fragmento, NO recarga de página → no cierra la sesión). Cuando el
-    hilo de fondo trae datos nuevos, dispara un rerun completo para verlos."""
+    """Versión, último 'arrastre' de anuncios y uso de la API, al pie del Dashboard. Se refresca
+    solo cada 30 s (rerun del fragmento, NO recarga de página → no cierra la sesión)."""
     ahora = db.ahora()
     ult = db.get_config("ultima_actualizacion", "") or ""
     dt = db.a_fecha(ult) if ult else None
@@ -7007,6 +6976,11 @@ def _timer_actualizacion():
         partes.append('<span class="aviso">Facebook frenó el ritmo por un momento</span>')
     st.markdown(f'<div class="estado-linea">{"".join(partes)}</div>', unsafe_allow_html=True)
 
+
+@st.fragment(run_every=30)
+def _boton_datos_nuevos():
+    """«Ver datos nuevos», arriba: solo sale cuando llegaron anuncios o ventas."""
+    ult = db.get_config("ultima_actualizacion", "") or ""
     # Si llegaron datos nuevos (anuncios o ventas) desde el último render, OFRECEMOS
     # actualizar con un botón — NO hacemos un st.rerun() automático. Motivo: un rerun
     # completo aquí DESCARTA cualquier @st.dialog abierto (Info / Presupuesto /
@@ -7084,13 +7058,13 @@ def _panel_sync_ventas():
 
 
 def pagina_dashboard():
-    _top_tabs("dashboard")
-    top1, top2 = st.columns([2, 3], vertical_alignment="center")
-    with top1:
-        _timer_actualizacion()
-    with top2, st.container(key="acciones_datos"):
-        # Tres botones de datos: Recargar es la acción principal; los otros dos, secundarios.
-        b1, b2, b3 = st.columns(3)
+    izq, der = st.columns([3, 2], vertical_alignment="center")
+    with izq:
+        _top_tabs("dashboard", ancho=False)
+    with der, st.container(key="acciones_datos"):
+        # Recargar es la acción principal; Actualizar, la secundaria. Las ventas del Sheet se
+        # leen solas (y a mano en Configuración → Fuentes de ventas).
+        b1, b2 = st.columns(2)
         if b1.button("Recargar Facebook", icon=":material/sync:", use_container_width=True, type="primary",
                      help="COMPLETO y pesado (unos segundos): vuelve a descubrir cuentas, "
                           "re-lista TODOS los anuncios/conjuntos/campañas y refresca el gasto. "
@@ -7110,16 +7084,13 @@ def pagina_dashboard():
             except Exception:
                 pass
             st.rerun()
-        if b3.button("Leer ventas del Sheet", icon=":material/receipt_long:", use_container_width=True, type="secondary",
-                     help="Lee Google Sheets e importa las ventas NUEVAS (no toca Facebook). "
-                          "Úsalo cuando registras o editas una venta a mano en el Sheet y quieres "
-                          "verla al instante, sin esperar la sincronización automática."):
-            _leer_ventas_sheet()
+    izq, der = st.columns([3, 2], vertical_alignment="bottom")
+    with izq:
+        _botones_rango()
+    with der:
+        _selector_equivalente()
+    _boton_datos_nuevos()
 
-    # Paneles de la barra lateral (registrar venta arriba; el cuadre lo agrega
-    # seccion_vista_general una vez calculados los datos).
-    seccion_venta_manual()
-    seccion_corregir_ventas()
     seccion_vista_general()
     st.divider()
     if not _producto_fc():     # Facebook da el gasto por país por cuenta, no por producto
@@ -7132,6 +7103,7 @@ def pagina_dashboard():
     # Asistente IA AL FINAL del dashboard (usa los datos ya calculados).
     _seccion_ia(st.session_state.get("_ia_filas", []),
                 st.session_state.get("_ia_contexto", ""))
+    _timer_actualizacion()
 
 
 # --------------------------------------------------------------------------- #
