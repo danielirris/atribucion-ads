@@ -1289,7 +1289,7 @@ def ad_ids_por_producto() -> dict:
 
 
 def ventas_por_hora(cutoff: datetime, hasta: Optional[datetime] = None,
-                    productos: Optional[list] = None) -> dict:
+                    productos: Optional[list] = None, ad_ids=None) -> dict:
     """Ventas agrupadas por HORA del día (00-23): {'HH': {'num', 'ingreso_nat'}}."""
     cond = ["hora_venta >= ?"]
     args = [a_texto(cutoff)]
@@ -1298,6 +1298,9 @@ def ventas_por_hora(cutoff: datetime, hasta: Optional[datetime] = None,
     if productos:
         cond.append("producto IN (%s)" % ",".join("?" for _ in productos))
         args.extend(productos)
+    if ad_ids is not None:      # vacío = ninguna venta, no todas
+        cond.append("ad_id IN (SELECT value FROM json_each(?))")
+        args.append(json.dumps(sorted(ad_ids)))
     where = " WHERE " + " AND ".join(cond)
     with _conn() as conn:
         rows = conn.execute(
@@ -1314,7 +1317,7 @@ def ventas_por_hora(cutoff: datetime, hasta: Optional[datetime] = None,
 
 
 def ventas_diarias_totales(desde: datetime, hasta: Optional[datetime] = None,
-                    productos: Optional[list] = None) -> dict:
+                    productos: Optional[list] = None, ad_ids=None) -> dict:
     """Ventas por DÍA de TODA la base: {'YYYY-MM-DD': {'num', 'ingreso_nat'}}."""
     cond = ["hora_venta >= ?"]
     args = [a_texto(desde)]
@@ -1323,6 +1326,9 @@ def ventas_diarias_totales(desde: datetime, hasta: Optional[datetime] = None,
     if productos:
         cond.append("producto IN (%s)" % ",".join("?" for _ in productos))
         args.extend(productos)
+    if ad_ids is not None:      # vacío = ninguna venta, no todas
+        cond.append("ad_id IN (SELECT value FROM json_each(?))")
+        args.append(json.dumps(sorted(ad_ids)))
     where = " WHERE " + " AND ".join(cond)
     with _conn() as conn:
         rows = conn.execute(

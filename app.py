@@ -32,6 +32,7 @@ import desde_cambio
 import calculos
 import crecer
 import facebook_api as fb
+import flujochat_source
 import excel_watcher as watcher
 import supabase_source as supa
 import gsheets as gs
@@ -57,7 +58,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v192 · 2026-12-25"
+APP_VERSION = "v193 · 2026-12-27"
 
 # Costo por conversación (US$) desde el que la cifra se pinta en rojo.
 TOPE_COSTO_CONV = 0.80
@@ -638,6 +639,45 @@ def sidebar_estado(pagina: str = "dashboard"):
         sidebar_filtros()
 
 
+# ---- Abierta desde un producto de FlujoChat (?producto=<id>) ----
+# Todas las páginas muestran solo sus anuncios. Lo que es de todo el negocio (Configuración, gasto
+# por país, cuadre de ventas) queda en «Todos».
+_PAGINAS_PRODUCTO = ("dashboard", "graficos", "reglas", "actividad")
+
+
+def _producto_fc():
+    """{"nombre", "ids"} del producto desde el que se abrió, o None si se ve todo el negocio."""
+    return st.session_state.get("_fc_producto") if _embebido_flujochat() else None
+
+
+def _leer_producto_fc():
+    """Se llama una vez por recarga, antes de dibujar. Si no se sabe cuáles son sus anuncios, la
+    página se detiene: nunca se muestran los de todos como si fueran suyos."""
+    pid = st.query_params.get("producto") or st.session_state.get("_fc_producto_id")
+    if not _embebido_flujochat() or not pid:
+        return
+    st.session_state["_fc_producto_id"] = pid
+    try:
+        st.session_state["_fc_producto"] = flujochat_source.anuncios_de_producto(str(pid)[:64])
+    except RuntimeError as e:
+        st.error(f"No se pudieron separar los anuncios de este producto. {e}")
+        st.button("Intentar otra vez", icon=":material/refresh:", type="primary", key="fc_reintentar")
+        st.caption("Mientras tanto, los de todo el negocio están en **Todos → Anuncios**.")
+        st.stop()
+
+
+def _del_producto(filas) -> list:
+    """Solo los anuncios (o ventas) del producto abierto; sin producto, todos."""
+    p = _producto_fc()
+    return filas if p is None else [f for f in filas if str(f.get("ad_id")) in p["ids"]]
+
+
+def _avisos_del_producto(avisos) -> list:
+    p = _producto_fc()
+    return avisos if p is None else [
+        a for a in avisos if p["ids"].intersection(map(str, json.loads(a["ad_ids"] or "[]")))]
+
+
 # Páginas de la app (para la navegación propia en el pie de la barra lateral).
 _PAGINAS = {
     "dashboard": ("Dashboard", ":material/dashboard:"),
@@ -667,6 +707,8 @@ def _sidebar_nav(pagina: str):
     """Navegación al PIE de la barra lateral (Configuración abajo, como se pidió)."""
     st.sidebar.divider()
     for key, (label, icon) in _PAGINAS.items():
+        if _producto_fc() and key not in _PAGINAS_PRODUCTO:
+            continue
         if st.sidebar.button(label, icon=icon, use_container_width=True,
                              type="primary" if key == pagina else "secondary",
                              key=f"nav_{key}"):
@@ -782,7 +824,7 @@ def sidebar_filtros():
     if _hay_conexion_fb():
         _precalentar_fb(_llamadas_dashboard(*_rango_actual(db.ahora())[:3]), avisar=hueco_carga)
 
-    todos = db.obtener_anuncios(solo_activos=False)
+    todos = _del_producto(db.obtener_anuncios(solo_activos=False))
     conexiones = db.obtener_conexiones()
     # Solo listamos Business REALES: ENV o una conexión que exista de verdad. Así no
     # aparecen "Conexión N" fantasma de anuncios de una conexión ya eliminada.
@@ -797,7 +839,8 @@ def sidebar_filtros():
     # (para que un Business recién agregado aparezca aunque aún no hayas Recargado).
     business = sorted(
         {_alias_conexion(a.get("conexion_id"), conexiones) for a in todos}
-        | {_alias_conexion(c["id"], conexiones) for c in conexiones if c.get("activo")})
+        | {_alias_conexion(c["id"], conexiones) for c in conexiones
+           if c.get("activo") and not _producto_fc()})
     cuentas = sorted({(a.get("cuenta_nombre") or "—") for a in todos})
     paises = sorted({(a.get("cuenta_pais") or "—") for a in todos})
     campanas = sorted({a.get("campaign_nombre") for a in todos if a.get("campaign_nombre")})
@@ -806,7 +849,7 @@ def sidebar_filtros():
                 ("f_business", "f_cuenta", "f_campana")) \
         + (1 if st.session_state.get("f_pais", "Todos") not in ("Todos", None) else 0)
     # Filtro rápido: mostrar solo los anuncios en vigilancia.
-    n_vig = len(_get_vigilados())
+    n_vig = len(_del_producto([{"ad_id": i} for i in _get_vigilados()]))
     st.sidebar.toggle(f"Solo en vigilancia ({n_vig})", key="f_solo_vig",
                       help="Muestra únicamente los anuncios que tienes marcados en vigilancia.")
     titulo = f"Filtros ({n_act})" if n_act else "Filtros"
@@ -824,7 +867,7 @@ def sidebar_filtros():
                             "para ver sus conjuntos.")
         st.selectbox("País", ["Todos"] + paises, key="f_pais")
         # Se llena al final, cuando llegue el gasto por país: aquí frenaría toda la página.
-        st.session_state["_hueco_pais"] = st.container()
+        st.session_state["_hueco_pais"] = None if _producto_fc() else st.container()
 
 
 def _resumen_pais():
@@ -1482,7 +1525,7 @@ def _anuncios_vigentes() -> list:
     """Todos los anuncios, sin los HUÉRFANOS: los de una conexión (business) que ya se
     eliminó. (ENV = conexion_id NULL/0 siempre válido.) Así no aparecen cuentas fantasma."""
     conexiones = {str(c["id"]) for c in db.obtener_conexiones()}
-    return [a for a in db.obtener_anuncios(solo_activos=False)
+    return [a for a in _del_producto(db.obtener_anuncios(solo_activos=False))
             if a.get("conexion_id") in (None, 0, "0") or str(a.get("conexion_id")) in conexiones]
 
 
@@ -1523,8 +1566,14 @@ def seccion_vista_general():
         st.segmented_control(
             "Estado", ["Activos", "Apagados", "Todos"],
             default=st.session_state.get("f_estado", "Activos"), key="f_estado")
+    suyo = _producto_fc()
     with ct3:
-        productos_sel = _filtro_producto(clasif)
+        if suyo:
+            productos_sel = []
+            st.markdown(f'<div class="fc-prod"><span>Producto</span>'
+                        f'<b>{_html.escape(suyo["nombre"])}</b></div>', unsafe_allow_html=True)
+        else:
+            productos_sel = _filtro_producto(clasif)
     nivel = _NIVELES.get(nivel_lbl, "adset")
 
     filtro = st.session_state.get("f_estado") or "Activos"
@@ -1567,6 +1616,10 @@ def seccion_vista_general():
             return all(w in blob for w in palabras)
         anuncios = [a for a in anuncios if _match_busqueda(a)]
 
+    if suyo and not todos:
+        st.info(f"**{_md(suyo['nombre'])}** todavía no tiene anuncios. Aparecen aquí cuando le "
+                "escribe gente que llega por ellos.")
+        return
     if not anuncios:
         st.info("No hay datos para este filtro. Cambia los filtros o pulsa **Recargar Facebook** "
                 "para traer los anuncios de Facebook.")
@@ -1603,7 +1656,7 @@ def seccion_vista_general():
     # Si hay un filtro que acota por debajo del Business (campaña, producto, cuenta, país,
     # búsqueda o vigilancia), NO se suman al total (si no, inflan la ganancia como si
     # fueran de ese filtro). Con solo Business (o sin filtro) sí se incluyen.
-    _filtro_acota = bool(cuentas_sel or campanas_sel or productos_sel
+    _filtro_acota = bool(suyo or cuentas_sel or campanas_sel or productos_sel
                          or (pais_sel != "Todos") or q or st.session_state.get("f_solo_vig"))
     if fuente != "meta" and not _filtro_acota:
         moneda_v = db.get_config("moneda_ventas", "auto")
@@ -1649,6 +1702,10 @@ def seccion_vista_general():
             d.strftime("%d/%m/%Y") for d in (cutoff, hasta_dt - timedelta(days=1))))
     _render_totales(totales, sin_adid, fechas, desde=desde, con_filtros=bool(_filtro_acota or business_sel))
 
+    if suyo:
+        st.caption("Aquí cuentan las ventas que llegaron por sus anuncios. Las que llegaron sin "
+                   "anuncio se suman en el Dashboard del producto.")
+
     # Solo mostramos aviso si Facebook frenó (el gasto puede quedar corto). La frescura
     # rutinaria del gasto ya no se muestra (ruido); el botón ↻ Actualizar la refresca.
     if not aviso and _hay_conexion_fb():
@@ -1660,7 +1717,8 @@ def seccion_vista_general():
             st.caption("Facebook frenó hace poco: la lista de anuncios y sus presupuestos pueden "
                        "tardar en ponerse al día.")
 
-    _cuadre_ventas(todos, ventas_agg, filas, rango_lbl, cutoff, hasta_dt)
+    if not suyo:
+        _cuadre_ventas(todos, ventas_agg, filas, rango_lbl, cutoff, hasta_dt)
 
     # La IA se renderiza al FINAL del dashboard (pagina_dashboard); aquí solo guardamos
     # los datos ya calculados para que los use.
@@ -1916,7 +1974,7 @@ def _render_totales(filas, sin_adid, rango, con_filtros=False, desde=()):
                        "cambio de presupuesto. No depende de la fecha elegida"))
     st.markdown(f'<div class="caja"><div class="caja-f uno">{arriba}</div>'
                 f'<div class="caja-f dos">{abajo}</div></div>', unsafe_allow_html=True)
-    st.markdown(f'<div class="caja-m">{rango} · Suma de todos los anuncios'
+    st.markdown(f'<div class="caja-m">{rango} · Suma de {"sus" if _producto_fc() else "todos los"} anuncios'
                 f'{" · Con tus filtros" if con_filtros else ""}</div>', unsafe_allow_html=True)
 
     # Nota chica de ventas sin ad_id (van incluidas en el total de arriba).
@@ -3339,7 +3397,7 @@ def seccion_venta_manual():
     with st.sidebar.expander("Registrar venta", expanded=False):
         st.caption("Registra una venta al instante (se atribuye al período de presupuesto "
                    "activo del anuncio).")
-        anuncios = db.obtener_anuncios(solo_activos=False)
+        anuncios = _del_producto(db.obtener_anuncios(solo_activos=False))
         opciones = {f"{a['nombre']}  ·  {a['ad_id']}": a["ad_id"] for a in anuncios}
 
         with st.form("form_venta_manual"):
@@ -3380,7 +3438,7 @@ def seccion_corregir_ventas():
         st.caption("¿Se subió una venta con el valor equivocado (ej. 9000 en vez de 90)? "
                    "Corrige el valor aquí mismo, o bórrala y vuelve a leer el Excel/Sheet "
                    "ya corregido.")
-        recientes = db.ventas_recientes(25)
+        recientes = _del_producto(db.ventas_recientes(500 if _producto_fc() else 25))[:25]
         if not recientes:
             st.caption("Aún no hay ventas registradas.")
             return
@@ -3921,15 +3979,24 @@ PALETAS = {
 }
 PALETA_DEFECTO, MODO_DEFECTO = "selva", "auto"
 
-# Dentro de la página «Anuncios» de FlujoChat (?origen=flujochat; «embed» lo reserva Streamlit y no llega): sus colores (tema «centralita
-# de noche», apps/web/app/globals.css) y su letra, y sin marca ni «Cerrar sesión» propios.
+# Dentro de la página «Anuncios» de FlujoChat (?origen=flujochat; «embed» lo reserva Streamlit y
+# no llega): los colores de sus tres temas (apps/web/app/marca.css), sus letras y sus formas, y sin
+# marca ni «Cerrar sesión» propios. Si cambia la marca allá, se cambia aquí.
 # No está en PALETAS: no se elige en Apariencia, solo se usa al abrir desde FlujoChat.
+# `elegido`/`en_elegido`: lo seleccionado (--picked). `borde`: el de las tarjetas (--edge).
 PALETA_FLUJOCHAT = {
-    "nombre": "FlujoChat", "desc": "La de FlujoChat",
-    "dark": _tema("#13121F", "#1B1A2B", "#262439", "#171627", "#EEEDF7", "#BAB7D4", "#9894B4",
-                  "#8F7CFF", "#120F2A", "#8F7CFF", "#5EE69A", "#FF6B78", "#FFB547"),
-    "light": _tema("#F6F5FB", "#FFFFFF", "#EEEDF6", "#F0EFF8", "#191729", "#4C4866", "#625E7C",
-                   "#5B46E0", "#FFFFFF", "#5B46E0", "#17834A", "#C22B3C", "#8A5300"),
+    "dark": {**_tema("#0A0A0A", "#141414", "#1C1C1C", "#0A0A0A", "#FFFFFF", "#A3A3A3", "#A3A3A3",
+                     "#CCFF00", "#0A0A0A", "#CCFF00", "#4ADE80", "#FF5C62", "#FFB224"),
+             "brd": "#2A2A2A", "brd2": "#6E6E6E", "elegido": "#CCFF00", "en_elegido": "#0A0A0A",
+             "borde": "1px solid #2A2A2A"},
+    "light": {**_tema("#F4F4F4", "#FFFFFF", "#ECECEC", "#F4F4F4", "#0A0A0A", "#4A4A4A", "#595959",
+                      "#CCFF00", "#0A0A0A", "#4A5C00", "#0B6B38", "#C9252D", "#8A5300"),
+              "brd": "#DCDCDC", "brd2": "#767676", "elegido": "#CCFF00", "en_elegido": "#0A0A0A",
+              "borde": "1px solid #DCDCDC"},
+    "vivo": {**_tema("#FDF6E8", "#FFFFFF", "#F5ECD9", "#FDF6E8", "#111111", "#45423B", "#5C584F",
+                     "#EC5B3D", "#111111", "#3545F5", "#0B6B38", "#C01F2B", "#8A5300"),
+             "brd": "#DDD2BB", "brd2": "#111111", "elegido": "#3545F5", "en_elegido": "#FFFFFF",
+             "borde": "2px solid #111111"},
 }
 
 
@@ -3960,7 +4027,9 @@ def _inject_theme_vars():
     El modo "auto" sigue el ?theme=light|dark que manda Datibot (oscuro por defecto)."""
     pal, modo = _preferencias_ui()
     qp = (st.query_params.get("theme") or "").strip().lower()
-    if modo == "auto" or _embebido_flujochat():
+    if _embebido_flujochat():
+        theme = qp if qp in PALETA_FLUJOCHAT else "dark"
+    elif modo == "auto":
         theme = qp if qp in ("light", "dark") else "dark"
     else:
         theme = modo
@@ -3977,23 +4046,78 @@ def _inject_theme_vars():
            f"--signal:{T['signal']};--on-signal:{T['on_signal']};--acc:{T['acc']};--neu:{T['neu']};"
            f"--c-green:{T['green']};--c-red:{T['red']};--c-amber:{T['amber']};"
            f"--tabla-filtro:{'invert(.9) hue-rotate(180deg)' if theme == 'dark' else 'none'};")
-    st.markdown(f"<style>:root{{{css}}} html{{color-scheme:{theme};}}</style>", unsafe_allow_html=True)
+    if _embebido_flujochat():
+        titulo, texto = (("Anton", "Space Grotesk") if theme == "vivo" else ("Space Grotesk", "Inter"))
+        css += (f"--elegido:{T['elegido']};--en-elegido:{T['en_elegido']};--borde:{T['borde']};"
+                f"--l-titulo:'{titulo}','Space Grotesk',sans-serif;--l-texto:'{texto}',sans-serif;"
+                f"--p-titulo:{400 if theme == 'vivo' else 600};")
+    st.markdown(f"<style>:root{{{css}}} html{{color-scheme:{'dark' if theme == 'dark' else 'light'};}}</style>", unsafe_allow_html=True)
     st.session_state["_ui_theme"] = theme
     st.session_state["_ui_paleta"] = pal
 
 
 def _inject_flujochat_css():
-    """Dentro de FlujoChat: su letra (IBM Plex Sans) en todo menos los íconos, sin el menú de
+    """Dentro de FlujoChat: sus letras, sus formas y lo elegido en su color, sin el menú de
     Streamlit y con los bordes que ya pone la página de FlujoChat."""
     if not _embebido_flujochat():
         return
     st.markdown("""
     <style>
-    @import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap');
-    .stApp :is(p, span, div, label, input, textarea, button, h1, h2, h3, h4, h5, h6, td, th, li, a, small, strong):not([data-testid="stIconMaterial"]):not([class*="material"]){
-        font-family:'IBM Plex Sans', sans-serif !important; font-stretch:normal !important; }
+    @import url('https://fonts.googleapis.com/css2?family=Anton&family=Inter:wght@400;500;600&family=Space+Grotesk:wght@400;500;600&display=swap');
+    .stApp :is(p, span, div, label, input, textarea, button, h4, h5, h6, td, th, li, a, small, strong):not([data-testid="stIconMaterial"]):not([class*="material"]){
+        font-family:var(--l-texto) !important; font-stretch:normal !important; }
+    html body .stApp.stApp.stApp :is(h1, h2, h3, h1 *, h2 *, h3 *, .caja-v){
+        font-family:var(--l-titulo) !important; font-stretch:normal !important;
+        font-weight:var(--p-titulo) !important; }
+    /* La tabla sigue con una letra angosta: con la de FlujoChat, los títulos se montan entre sí. */
+    html body .stApp.stApp.stApp .st-key-tabla_ads :is(.th, .big, .gcell, .gcell *, .sub, button[kind="tertiary"] p):not(.ad-name *){
+        font-family:'Archivo',sans-serif !important; font-stretch:72% !important; }
+    html body .stApp.stApp.stApp .st-key-tabla_ads .sub:not(.ad-name *){ font-stretch:66% !important; }
     .stApp [data-testid="stIconMaterial"]{
         font-family:'Material Symbols Outlined','Material Symbols Rounded','Material Icons' !important; }
+
+    /* Dashboard | Gráficos | Reglas: las mismas pestañas de FlujoChat (.segmented). */
+    .stApp [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stLayoutWrapper"]{
+        width:fit-content !important; padding:4px; border-radius:16px; background:var(--surf2); }
+    .stApp [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stLayoutWrapper"] [data-testid="stHorizontalBlock"]{
+        gap:4px !important; flex-wrap:nowrap !important; align-items:center !important; }
+    .stApp [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stLayoutWrapper"] [data-testid="stColumn"]:not(:has(.toptab, button)){
+        display:none !important; }
+    html body .stApp .toptab.active,
+    html body .stApp [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stLayoutWrapper"] button{
+        min-height:40px !important; padding:0 16px !important; border-radius:12px !important;
+        display:flex; align-items:center; }
+    html body .stApp .toptab.active{ background:var(--elegido); color:var(--en-elegido);
+        font-family:var(--l-texto) !important; font-size:14px !important; line-height:20px !important;
+        font-weight:500 !important; }
+    html body .stApp [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stLayoutWrapper"] button p{
+        font-family:var(--l-texto) !important; font-size:14px !important; line-height:20px !important;
+        font-weight:500 !important; color:var(--sub) !important; -webkit-text-fill-color:var(--sub) !important; }
+
+    /* Ver por, Estado, periodos: en su caja, y lo elegido con el color de FlujoChat. */
+    .stApp [data-testid="stButtonGroup"] > div:has(button){ width:fit-content; max-width:100%; gap:4px !important;
+        padding:4px !important; border-radius:16px; background:var(--surf2) !important; }
+    .stApp button[kind="segmented_control"], .stApp button[kind="segmented_controlActive"]{
+        border-radius:12px !important; margin:0 !important; padding:4px 14px !important; }
+    .stApp button[kind="segmented_controlActive"]{ background:var(--elegido) !important;
+        background-color:var(--elegido) !important; border-color:transparent !important; }
+    .stApp button[kind="segmented_controlActive"] *{ color:var(--en-elegido) !important;
+        -webkit-text-fill-color:var(--en-elegido) !important; }
+
+    /* Botones y campos de 12, tarjetas de 20, como allá. */
+    .stApp .stButton button, .stApp .stDownloadButton button, .stApp .stFormSubmitButton button,
+    [data-testid="stDialog"] .stButton button, .stApp [data-testid="stTextInputRootElement"],
+    .stApp [data-testid="stNumberInputContainer"], .stApp .stTextArea [data-baseweb="textarea"],
+    .stApp [data-baseweb="select"] > div, .stApp [data-testid="stDateInput"] div[data-baseweb="input"],
+    .stApp [data-testid="stSidebar"] [data-testid="stExpander"] details,
+    .stApp [data-testid="stAlertContainer"]{ border-radius:12px !important; }
+    .stApp :is(.caja, .inf-l), .stApp [data-testid="stMain"] [data-testid="stExpander"] details,
+    .stApp div[data-testid="stVerticalBlockBorderWrapper"]{
+        border:var(--borde) !important; border-radius:20px !important; }
+    .fc-prod{ display:flex; flex-direction:column; gap:4px; min-width:0; }
+    .fc-prod span{ font-size:13px; line-height:20px; color:var(--sub); }
+    .fc-prod b{ min-height:40px; display:flex; align-items:center; font-size:16px; line-height:20px;
+        font-weight:600; overflow-wrap:anywhere; }
     /* Con la columna cerrada, el botón que la vuelve a abrir vive en esta barra: ahí se deja. */
     .stApp:not(:has([data-testid="stExpandSidebarButton"])) [data-testid="stToolbar"],
     [data-testid="stToolbarActions"], [data-testid="stAppDeployButton"], [data-testid="stMainMenu"],
@@ -4004,7 +4128,7 @@ def _inject_flujochat_css():
     [data-testid="stSidebarHeader"]{ height:auto !important; min-height:0 !important; padding:12px 16px 0 !important; }
     [data-testid="stSidebarUserContent"]{ padding-top:8px !important; }
     [data-testid="stExpandSidebarButton"]{ position:fixed !important; top:8px; left:12px; z-index:1000;
-        width:40px; height:40px; min-height:40px !important; border-radius:8px !important;
+        width:40px; height:40px; min-height:40px !important; border-radius:12px !important;
         background:var(--card) !important; border:1px solid var(--card-brd) !important; }
     [data-testid="stExpandSidebarButton"]:hover{ background:var(--surf2) !important; }
     /* Sitio para el botón, sin la franja vacía de arriba. */
@@ -5445,8 +5569,13 @@ def pagina_graficos():
                      "30 días": (30, "last_30d")}[rlbl]
     # Filtro por producto (columna 'producto' de las ventas). Afecta a las cifras de VENTAS;
     # el gasto de Facebook no viene por producto, así que sigue siendo el total.
-    _prods = db.productos_distintos()
-    prods_sel = st.multiselect("Producto", _prods, key="graf_productos",
+    # Abierta desde un producto de FlujoChat, todo (también el gasto) es solo de sus anuncios.
+    suyo = _producto_fc()
+    ids = suyo["ids"] if suyo else None
+    _prods = [] if suyo else db.productos_distintos()
+    if suyo:
+        st.caption("Solo cuentan sus anuncios y las ventas que llegaron por ellos.")
+    prods_sel = None if suyo else st.multiselect("Producto", _prods, key="graf_productos",
                                placeholder=("Todos los productos" if _prods
                                             else "Sin productos aún: llegan con las ventas"),
                                disabled=not _prods) or None
@@ -5459,7 +5588,7 @@ def pagina_graficos():
     desde = medianoche - timedelta(days=ndias - 1)   # ndias calendario, incluye hoy
 
     # Monedas y tasas a USD (gasto por cuenta, ventas por moneda de ventas).
-    anuncios = db.obtener_anuncios(solo_activos=False)
+    anuncios = _del_producto(db.obtener_anuncios(solo_activos=False))
     ad_mon = {a["ad_id"]: (a.get("cuenta_moneda") or "USD") for a in anuncios}
     mv = db.get_config("moneda_ventas", "auto")
     if mv == "auto":
@@ -5475,10 +5604,10 @@ def pagina_graficos():
                             help="Cualquier día anterior, hora por hora")
     horas = [f"{h:02d}" for h in range(24)]
     xh = [f"{h}:00" for h in horas]
-    vh = db.ventas_por_hora(medianoche, manana, prods_sel)            # hoy
+    vh = db.ventas_por_hora(medianoche, manana, prods_sel, ids)            # hoy
     y_hoy = [vh.get(h, {}).get("num", 0) for h in horas]
     cmp_ini = datetime.combine(cmp_dia, datetime.min.time())
-    vh_cmp = db.ventas_por_hora(cmp_ini, cmp_ini + timedelta(days=1), prods_sel)  # día elegido
+    vh_cmp = db.ventas_por_hora(cmp_ini, cmp_ini + timedelta(days=1), prods_sel, ids)  # día elegido
     y_cmp = [vh_cmp.get(h, {}).get("num", 0) for h in horas]
     f1 = go.Figure()
     f1.add_trace(go.Bar(x=xh, y=y_hoy, name="Hoy", marker_color=ACC_HEX,
@@ -5521,11 +5650,13 @@ def pagina_graficos():
         return _rate_cache[m]
     gasto_dia = {d: 0.0 for d in dias}
     for aid, serie in (gd or {}).items():
+        if suyo and str(aid) not in ids:
+            continue
         r = _rc(ad_mon.get(aid, "USD"))
         for d, sp in serie.items():
             if d in gasto_dia:
                 gasto_dia[d] += (sp or 0.0) * r
-    vdt = db.ventas_diarias_totales(desde, manana, prods_sel)   # {dia: {num, ingreso_nat, por_moneda}}
+    vdt = db.ventas_diarias_totales(desde, manana, prods_sel, ids)   # {dia: {num, ingreso_nat, por_moneda}}
     # Cada venta se convierte con SU moneda (país); '?' usa el respaldo mv.
     ing_dia = {d: sum(val * _rc(mv if mon == "?" else mon)
                       for mon, val in (vdt.get(d, {}).get("por_moneda") or {}).items())
@@ -5571,6 +5702,8 @@ def pagina_graficos():
 
     # ---------- Insights del rango (para conversión y embudo) ----------
     ins = _insights_cache(preset, "ad", "", "")   # {ad_id: {impressions, clicks, conversaciones, ...}}
+    if suyo:
+        ins = {k: m for k, m in ins.items() if str(k) in ids}
     aviso = _aviso_fb([(_gasto_diario_cache, (preset,)), (_insights_cache, (preset, "ad", "", ""))],
                       "No se suma aquí, así que la ganancia sale **más alta de lo real**.",
                       "Pulsa **Actualizar cifras** en el Dashboard para reintentar.") if _hay_conexion_fb() else ""
@@ -5841,6 +5974,7 @@ _VEREDICTOS = {
 
 def pagina_reglas():
     _top_tabs("reglas")
+    suyo = _producto_fc()
     linea = st.empty()       # se llena después de los botones, con lo que ellos cambien
     # Sin st.rerun(): al cortar la página antes de dibujar los filtros, Streamlit olvida la
     # opción elegida pero la pantalla la sigue marcando, y la lista no coincide.
@@ -5851,14 +5985,15 @@ def pagina_reglas():
             st.toast("Ya había una revisión en curso." if r.get("en_curso")
                      else "La revisión no se completó. Mira el aviso." if r["error"]
                      else "Revisión terminada.")
-        st.toggle("Revisar automáticamente", value=bool(reglas.ajustes()["activa"]), key="rg_activa",
-                  on_change=lambda: reglas.guardar_ajustes(activa=st.session_state["rg_activa"]))
-        st.toggle("Apagar automáticamente", value=bool(reglas.ajustes()["apagar_auto"]),
-                  key="rg_apagar_auto",
-                  on_change=lambda: reglas.guardar_ajustes(apagar_auto=st.session_state["rg_apagar_auto"]),
-                  help="Encendido: la app pausa sola en Facebook los conjuntos que una regla marca "
-                       "como seguros, hasta el máximo por revisión; nunca los dudosos. Apagado: solo avisa y "
-                       "tú los apagas desde Avisos.")
+        if not suyo:      # estos dos valen para todos los productos: se cambian en «Todos»
+            st.toggle("Revisar automáticamente", value=bool(reglas.ajustes()["activa"]), key="rg_activa",
+                      on_change=lambda: reglas.guardar_ajustes(activa=st.session_state["rg_activa"]))
+            st.toggle("Apagar automáticamente", value=bool(reglas.ajustes()["apagar_auto"]),
+                      key="rg_apagar_auto",
+                      on_change=lambda: reglas.guardar_ajustes(apagar_auto=st.session_state["rg_apagar_auto"]),
+                      help="Encendido: la app pausa sola en Facebook los conjuntos que una regla marca "
+                           "como seguros, hasta el máximo por revisión; nunca los dudosos. Apagado: solo avisa y "
+                           "tú los apagas desde Avisos.")
 
     ahora, est, aj = db.ahora(), reglas.ultima_revision(), reglas.ajustes()
     cuando = db.a_fecha(est.get("cuando"))
@@ -5873,21 +6008,26 @@ def pagina_reglas():
         '</div>', unsafe_allow_html=True)
     if aj["apagar_auto"]:
         st.warning("**El apagado automático está encendido.** La app pausa sola en Facebook los "
-                   "conjuntos que una regla marca como seguros. Para solo avisar, apaga el interruptor "
-                   "**Apagar automáticamente**.")
+                   "conjuntos que una regla marca como seguros. "
+                   + ("Para solo avisar, cámbialo en **Todos → Anuncios**." if suyo else
+                      "Para solo avisar, apaga el interruptor **Apagar automáticamente**."))
     _reglas_estado(est)
-    avisos = db.avisos_reglas(desde=ahora - timedelta(days=30))
+    avisos = _avisos_del_producto(db.avisos_reglas(desde=ahora - timedelta(days=30)))
     _reglas_apagados(avisos, ahora)
     vista = st.segmented_control(
-        "Vista", ["Mis reglas", "Crecer", "Avisos", "Mis datos"],
-        default="Mis reglas", key="rg_vista", label_visibility="collapsed") or "Mis reglas"
+        "Vista", ["Avisos", "Mis reglas"] if suyo else ["Mis reglas", "Crecer", "Avisos", "Mis datos"],
+        default="Avisos" if suyo else "Mis reglas", key="rg_vista",
+        label_visibility="collapsed") or ("Avisos" if suyo else "Mis reglas")
     if vista == "Mis reglas":
+        if suyo:
+            st.info("Las reglas son las mismas para todos tus productos: si cambias una aquí, "
+                    "cambia en todos.")
         _mis_reglas(avisos)
     elif vista == "Crecer":
         _reglas_crecer(est)
     elif vista == "Avisos":
         _reglas_resumen([a for a in avisos if a["tipo"] == "apagaria"])
-        _reglas_avisos(avisos, est)
+        _reglas_avisos(avisos, {} if suyo else est)
     else:
         _reglas_datos(est, ahora)
 
@@ -6583,12 +6723,17 @@ def pagina_actividad():
 def _panel_actividad():
     st.caption("Cada cambio de presupuesto y cada anuncio pausado o activado, con el ROAS, el "
                "gasto y las ventas de ese momento. También cada duplicado y, si falló, por qué.")
-    total = db.contar_bitacora()
+    suyo = _producto_fc()
     filtro = st.radio("Ver", ["Todo", "Solo presupuesto", "Solo estado", "Solo duplicados"],
                       horizontal=True, key="bit_filtro")
     acc = {"Solo presupuesto": "presupuesto", "Solo estado": "estado",
            "Solo duplicados": "duplicar"}.get(filtro)
-    filas = db.leer_bitacora(limite=1000, accion=acc)
+    filas = db.leer_bitacora(limite=20000 if suyo else 1000, accion=acc)
+    if suyo:
+        objetos = {str(a.get(k)) for a in _del_producto(db.obtener_anuncios(solo_activos=False))
+                   for k in ("ad_id", "adset_id", "campaign_id") if a.get(k)}
+        filas = [f for f in filas if str(f.get("obj_id")) in objetos][:1000]
+    total = len(filas) if suyo else db.contar_bitacora()
     st.caption(f"{total} evento(s) en total")
     if not filas:
         st.info("Aún no hay actividad. Cuando cambies un presupuesto, o pauses o actives un "
@@ -6620,7 +6765,7 @@ def _panel_actividad():
     c1, c2 = st.columns(2)
     c1.download_button("Descargar CSV (para la IA)", df.to_csv(index=False).encode("utf-8"),
                        "bitacora_actividad.csv", "text/csv", use_container_width=True)
-    if c2.button("Borrar toda la bitácora", use_container_width=True):
+    if not suyo and c2.button("Borrar toda la bitácora", use_container_width=True):
         if st.session_state.get("_confirm_borrar_bit"):
             n = db.borrar_bitacora()
             st.session_state["_confirm_borrar_bit"] = False
@@ -6885,11 +7030,13 @@ def pagina_dashboard():
     seccion_corregir_ventas()
     seccion_vista_general()
     st.divider()
-    seccion_por_pais()
+    if not _producto_fc():     # Facebook da el gasto por país por cuenta, no por producto
+        seccion_por_pais()
     if st.session_state.get("_hueco_pais") is not None:
         with st.session_state["_hueco_pais"]:
             _resumen_pais()
-    st.divider()
+    if not _producto_fc():
+        st.divider()
     # Asistente IA AL FINAL del dashboard (usa los datos ya calculados).
     _seccion_ia(st.session_state.get("_ia_filas", []),
                 st.session_state.get("_ia_contexto", ""))
@@ -6905,6 +7052,7 @@ def main():
     _inject_css()
     _inject_responsive_css()
     _inject_flujochat_css()
+    _leer_producto_fc()
     # Página por query param (?pagina=…) — permite abrir la Configuración desde
     # Datibot aunque ya no esté en el menú. Se aplica una vez; luego manda la navegación.
     _qp = st.query_params.get("pagina")
@@ -6914,6 +7062,8 @@ def main():
     pagina = st.session_state.get("_pagina", "dashboard")
     # 'configuracion' sigue siendo válida aunque esté OCULTA del menú (se abre desde Datibot).
     if pagina not in _PAGINAS and pagina != "configuracion":
+        pagina = "dashboard"
+    if _producto_fc() and pagina not in _PAGINAS_PRODUCTO:
         pagina = "dashboard"
     sidebar_estado(pagina)
     if pagina == "configuracion":

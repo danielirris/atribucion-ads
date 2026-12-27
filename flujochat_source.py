@@ -150,6 +150,60 @@ def _sincronizar() -> dict:
 
 
 # --------------------------------------------------------------------------- #
+#  Los anuncios de un producto (la app abierta desde un producto de FlujoChat)
+# --------------------------------------------------------------------------- #
+# De qué producto es cada anuncio lo sabe FlujoChat: a cuál le escribe la gente que llega por él.
+# Se le pregunta (POST /ads/producto, firmado con otra clave derivada) para usar SU reparto y que
+# las cifras coincidan con las de sus pantallas.
+PRODUCTO_SEG = 60            # cada cuánto se vuelve a preguntar
+PRODUCTO_VIEJO_SEG = 3600    # si FlujoChat no responde, hasta cuándo sirve lo último
+_PRODUCTOS = {}              # {id: (cuándo, {"nombre", "ids"})}
+
+
+def firmar_producto(cuerpo: bytes, secreto: Optional[str] = None,
+                    ahora: Optional[float] = None) -> str:
+    secreto = secreto if secreto is not None else _clave()
+    llave = hmac.new(secreto.encode(), b"flujochat-producto-v1", hashlib.sha256).digest()
+    ts = int(ahora if ahora is not None else time.time())
+    mac = hmac.new(llave, f"{ts}.{hashlib.sha256(cuerpo).hexdigest()}".encode(),
+                   hashlib.sha256).hexdigest()
+    return f"{ts}.{mac}"
+
+
+def anuncios_de_producto(producto_id: str) -> dict:
+    """{"nombre", "ids"} de un producto. Si no se puede saber, lanza RuntimeError con el motivo:
+    quien llama NO debe mostrar los anuncios de todos."""
+    guardado = _PRODUCTOS.get(producto_id)
+    if guardado and time.time() - guardado[0] < PRODUCTO_SEG:
+        return guardado[1]
+    motivo = "FlujoChat no respondió."
+    if not config.flujochat_configurado():
+        motivo = "Falta conectar esta plataforma con FlujoChat."
+    else:
+        try:
+            cuerpo = json.dumps({"producto": producto_id}).encode()
+            r = requests.post(f"{config.FLUJOCHAT_API_URL}/ads/producto", data=cuerpo, timeout=10,
+                              headers={"content-type": "application/json",
+                                       "x-flujochat-firma": firmar_producto(cuerpo)})
+            if r.status_code == 200:
+                d = r.json()
+                datos = {"nombre": str(d["nombre"]), "ids": frozenset(map(str, d["anuncios"]))}
+                _PRODUCTOS[producto_id] = (time.time(), datos)
+                return datos
+            if r.status_code == 422:
+                raise RuntimeError("Ese producto ya no existe en FlujoChat.")
+            if r.status_code == 404:
+                motivo = "Falta redesplegar la API de FlujoChat."
+            elif r.status_code == 401:
+                motivo = "FlujoChat no aceptó la firma de esta plataforma."
+        except (requests.RequestException, ValueError, KeyError, TypeError):
+            pass      # el error puede traer la dirección: no se muestra
+    if guardado and time.time() - guardado[0] < PRODUCTO_VIEJO_SEG:
+        return guardado[1]
+    raise RuntimeError(motivo)
+
+
+# --------------------------------------------------------------------------- #
 #  Resumen para FlujoChat: reglas, avisos y cifras de los conjuntos encendidos
 # --------------------------------------------------------------------------- #
 # Se manda al terminar cada revisión de reglas (reglas.revisar) a POST /ads/resumen. Va firmado
