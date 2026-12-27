@@ -206,6 +206,10 @@ def init_db() -> None:
     _asegurar_columna("anuncios", "adset_nombre", "TEXT")
     _asegurar_columna("anuncios", "budget_nivel", "TEXT")
     _asegurar_columna("anuncios", "budget_obj_id", "TEXT")
+    # WhatsApp del conjunto (solo dígitos; "no" = no manda a WhatsApp; vacío = no se pudo leer)
+    # y si el conjunto es copia de otro (1), según Facebook o porque se copió desde aquí.
+    _asegurar_columna("anuncios", "whatsapp", "TEXT")
+    _asegurar_columna("anuncios", "es_copia", "INTEGER")
     _asegurar_columna("ventas", "ext_id", "TEXT")
     _asegurar_columna("ventas", "producto", "TEXT")
     _asegurar_columna("ventas", "pais", "TEXT")
@@ -235,7 +239,8 @@ def upsert_anuncio(ad_id: str, nombre: str, adset_id: Optional[str] = None,
                    cuenta_nombre: Optional[str] = None, cuenta_pais: Optional[str] = None,
                    campaign_id: Optional[str] = None, campaign_nombre: Optional[str] = None,
                    adset_nombre: Optional[str] = None, cuenta_moneda: Optional[str] = None,
-                   budget_nivel: Optional[str] = None, budget_obj_id: Optional[str] = None) -> None:
+                   budget_nivel: Optional[str] = None, budget_obj_id: Optional[str] = None,
+                   whatsapp: Optional[str] = None, es_copia: Optional[int] = None) -> None:
     """Inserta o actualiza un anuncio."""
     with _LOCK, _conn() as conn:
         conn.execute(
@@ -244,8 +249,8 @@ def upsert_anuncio(ad_id: str, nombre: str, adset_id: Optional[str] = None,
                 (ad_id, nombre, adset_id, activo, fecha_creacion, effective_status,
                  conexion_id, cuenta_id, cuenta_nombre, cuenta_pais, cuenta_moneda,
                  campaign_id, campaign_nombre, adset_nombre, budget_nivel, budget_obj_id,
-                 ultima_actualizacion)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 whatsapp, es_copia, ultima_actualizacion)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(ad_id) DO UPDATE SET
                 nombre               = excluded.nombre,
                 adset_id             = COALESCE(excluded.adset_id, anuncios.adset_id),
@@ -262,11 +267,13 @@ def upsert_anuncio(ad_id: str, nombre: str, adset_id: Optional[str] = None,
                 adset_nombre         = COALESCE(excluded.adset_nombre, anuncios.adset_nombre),
                 budget_nivel         = COALESCE(excluded.budget_nivel, anuncios.budget_nivel),
                 budget_obj_id        = COALESCE(excluded.budget_obj_id, anuncios.budget_obj_id),
+                whatsapp             = COALESCE(excluded.whatsapp, anuncios.whatsapp),
+                es_copia             = COALESCE(excluded.es_copia, anuncios.es_copia),
                 ultima_actualizacion = excluded.ultima_actualizacion
             """,
             (str(ad_id), nombre, adset_id, activo, fecha_creacion, effective_status,
              conexion_id, cuenta_id, cuenta_nombre, cuenta_pais, cuenta_moneda,
-             campaign_id, campaign_nombre, adset_nombre, budget_nivel, budget_obj_id,
+             campaign_id, campaign_nombre, adset_nombre, budget_nivel, budget_obj_id, whatsapp, es_copia,
              a_texto(ahora())),
         )
         conn.commit()

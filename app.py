@@ -58,10 +58,43 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v196 · 2026-12-27"
+APP_VERSION = "v197 · 2026-12-27"
 
-# Costo por conversación (US$) desde el que la cifra se pinta en rojo.
-TOPE_COSTO_CONV = 0.80
+# Límites para pintar las filas y para avisar al duplicar. Se cambian en Configuración →
+# Límites y colores; estos son los que trae la app. Montos en US$.
+LIMITES = {"roas": 1.2, "conv": 0.70, "venta": 2.20, "minimo": 5.0, "duplicar": 100.0}
+_LIMITES_SEG = 15
+
+
+def _limites() -> dict:
+    """Los límites guardados. En memoria unos segundos: se consultan por cada fila."""
+    previo = st.session_state.get("_limites")
+    if previo and time.time() - previo[0] < _LIMITES_SEG:
+        return previo[1]
+    try:
+        datos = json.loads(db.get_config("limites_filas", "") or "{}")
+        lim = {k: float(datos.get(k, v)) for k, v in LIMITES.items()}
+    except Exception:
+        lim = dict(LIMITES)
+    st.session_state["_limites"] = (time.time(), lim)
+    return lim
+
+
+def _color_fila(f) -> str:
+    """Franja de la fila con las cifras del rango elegido: "va-bien" (verde), "va-mal" (roja),
+    "poco" (gris: aún no hay datos para juzgar) o "" (normal)."""
+    gasto = f.get("gasto")
+    if f.get("sin_gasto") or gasto is None:     # su cuenta falló: no se sabe
+        return ""
+    lim, roas = _limites(), round(f.get("roas") or 0, 2)
+    if f.get("num") and gasto > 0 and roas >= 1.5:
+        return "va-bien"
+    if round(gasto, 2) < lim["minimo"]:
+        return "poco"
+    # Gastó y no vendió nada: no hay costo por venta que comparar, pero ya es un perdedor.
+    caro = (not f.get("num") or _conv_cara(f)
+            or round(f.get("costo_venta") or 0, 2) > lim["venta"])
+    return "va-mal" if roas <= lim["roas"] and caro else ""
 
 # --------------------------------------------------------------------------- #
 #  Paleta editorial (tema "papel"). Estos colores se usan en los estilos inline
@@ -1098,6 +1131,10 @@ def _construir_filas(anuncios, nivel, cifras):
     # Anuncios cuya cuenta falló en esa descarga: ahí "no aparece" no significa 0.
     _falta7 = _gasto_diario_cache.quienes_faltan("last_7d")
 
+    # Número y origen de cada conjunto: los anuncios copiados dentro de uno no lo traen.
+    _numero_conj = {a.get("adset_id"): a["whatsapp"] for a in anuncios if a.get("whatsapp")}
+    _copias = {a.get("adset_id") for a in anuncios if a.get("es_copia")}
+
     grupos = {}
     for a in anuncios:
         if nivel == "adset":
@@ -1235,7 +1272,9 @@ def _construir_filas(anuncios, nivel, cifras):
             "costo_conv": costo_conv, "costo_conv_nat": costo_conv_nat,
             # datos para acciones (modificar presupuesto / duplicar / prender-apagar)
             "ad_rep": rep["ad_id"], "ad_ids": [x["ad_id"] for x in ads],
-            "adset_rep": rep.get("adset_id"),
+            "adset_rep": rep.get("adset_id"), "conjunto": rep.get("adset_nombre"),
+            "whatsapp": sorted({_numero_conj.get(x.get("adset_id")) or "" for x in ads}),
+            "es_copia": any(x.get("adset_id") in _copias for x in ads),
             "conjuntos": len({x.get("adset_id") for x in ads}),
             "conexion_id": rep.get("conexion_id"),
             "budget_obj_id": rep.get("budget_obj_id") or rep.get("adset_id"),
@@ -1763,6 +1802,9 @@ def seccion_vista_general():
                 "encendidos y apagados. Para verlos en la tabla, elige **Todos** en Estado.")
         return
     filas = _ordenar_filas(filas)
+    for k in st.session_state.pop("_desmarcar", []):
+        if st.session_state.get(k):
+            st.session_state[k] = False
     st.markdown(_TABLA_CSS, unsafe_allow_html=True)
     _barra_acciones_conjunto(filas)
     # Contenedor con key -> clase .st-key-tabla_ads. En computador, si no cabe, se desliza
@@ -2068,7 +2110,7 @@ def _hace_amigable(dt, ahora) -> str:
 
 def _conv_cara(f) -> bool:
     """¿Cada conversación cuesta más que el tope? Se compara la cifra que se ve, redondeada."""
-    return round(f.get("costo_conv") or 0, 2) > TOPE_COSTO_CONV
+    return round(f.get("costo_conv") or 0, 2) > _limites()["conv"]
 
 
 def _hace_horas(dt, ahora) -> str:
@@ -2164,8 +2206,9 @@ def _utilidad_mod_cell(f) -> str:
 
 
 def _limpiar_seleccion(filas):
-    for f in filas:
-        st.session_state.pop(f"sel_{f['sub']}", None)
+    """Se desmarcan al volver a dibujar la página: borrar la casilla de la memoria no la desmarca
+    en la pantalla, y ya dibujada no se puede cambiar."""
+    st.session_state["_desmarcar"] = [f"sel_{f['sub']}" for f in filas]
 
 
 def _bulk_estado(sel, activar):
@@ -2187,6 +2230,46 @@ def _bulk_estado(sel, activar):
                             if ya_no else "") + (f" {len(err)} con error." if err else ""))
 
 
+def _numero_tapado(numero) -> str:
+    """+57 300 *** 3077: el país, el comienzo y los 4 últimos."""
+    n = fb.solo_digitos(numero)
+    m = re.match(r"(521|549|1|34|5[1-8]|50\d|59\d)(?=\d{7})", n)
+    pais = {"521": "52", "549": "54"}.get(m[1], m[1]) if m else ""
+    resto = n[len(m[1]):] if m else n
+    return f"+{pais} {resto[:3]} *** {n[-4:]}" if pais else f"+*** {n[-4:]}"
+
+
+_RE_COPIA = re.compile(r"(\[\d+\]|[-–—]\s*(copia|copy)(\s*\d+)?)\s*$", re.IGNORECASE)
+
+
+def _origen_y_numero(f) -> tuple:
+    """(¿copia?, [números], texto de la línea bajo el nombre). Los números son los del conjunto
+    en Facebook. "" en la lista = conjunto de WhatsApp cuyo número no se pudo leer."""
+    campana = f.get("status_nivel") == "campaign"
+    copia = bool(_RE_COPIA.search(str(f["nombre"] if campana or f.get("status_nivel") == "adset"
+                                      else f.get("conjunto") or "")) or (f.get("es_copia") and not campana))
+    numeros = f.get("whatsapp") or [""]
+    if "" in numeros:
+        return copia, numeros, "Número sin confirmar"
+    que = "Copia" if copia else ("Campaña original" if campana else "Conjunto original")
+    if numeros == ["no"]:
+        return copia, [], f"{que} · Sin WhatsApp"
+    fines = list(dict.fromkeys(n[-4:] for n in numeros if n != "no"))
+    return copia, numeros, f"{que} · {' y '.join(fines[:2])}" + (
+        f" y {len(fines) - 2} más" if len(fines) > 2 else "")
+
+
+def _linea_origen(f) -> str:
+    _, numeros, texto = _origen_y_numero(f)
+    if "" in numeros:
+        return (f'<span class="medio-t" title="Facebook no entregó el número de WhatsApp de este '
+                f'conjunto. Pulsa Recargar Facebook.">{texto}</span>')
+    # En celular se corta «Conjunto original», nunca los 4 dígitos.
+    que, _, fin = texto.partition(" · ")
+    return (f'<span class="o1" title="WhatsApp al que llegan los mensajes">{_html.escape(que)}</span>'
+            f'<span class="o2"> · {_html.escape(fin)}</span>')
+
+
 def _barra_acciones_conjunto(filas):
     """Barra de acciones para modificar VARIOS anuncios a la vez (los seleccionados)."""
     sel = [f for f in filas if st.session_state.get(f"sel_{f['sub']}")]
@@ -2194,6 +2277,15 @@ def _barra_acciones_conjunto(filas):
         return
     with st.container(border=True):
         st.markdown(f"**{len(sel)} seleccionado(s)** — acción en conjunto")
+        if all(f.get("status_nivel") == "adset" for f in sel):
+            if st.button(f"Duplicar {len(sel)} conjunto" + ("s" if len(sel) != 1 else ""),
+                         icon=":material/content_copy:", key="bulk_dup"):
+                st.session_state["lote_sel"] = sel
+                for k in ("lote_avance", "_lote_leidos"):
+                    st.session_state.pop(k, None)
+                _dialog_lote()
+        else:
+            st.caption("Para duplicar varios a la vez, elige la vista **Conjuntos**.")
         modo = st.radio("Presupuesto:", ["Porcentaje % (sobre el de cada uno)",
                                          "Monto fijo (USD, igual para todos)"],
                         horizontal=True, key="bulk_modo")
@@ -2293,7 +2385,7 @@ def _render_lista_nativa(filas, nivel):
     name_w = 5.6 if st.session_state.get("f_ancho_nombre") else 3.6
     GRID_W = [name_w, .95, .8, .9, .85, .6, .9, .95, .9, .8, 1.0, 1.05, 1.25]
     ayudas = {"Presupuesto": "Presupuesto diario", "Gasto": "Importe gastado",
-              "Costo/conv.": f"Costo por conversación. En rojo si pasa de {_usd(TOPE_COSTO_CONV)}",
+              "Costo/conv.": "Costo por conversación. En rojo si pasa de " + _usd(_limites()["conv"]),
               "CPM": "Costo por mil impresiones; debajo, el CTR",
               "Costo/venta": "Costo por venta", "Ganancia": "Ingresos menos gasto",
               "Conv.": "Conversaciones",
@@ -2357,24 +2449,18 @@ def _render_lista_nativa(filas, nivel):
             est_cls, est_txt = "", "Apagado"
         else:
             est_cls, est_txt = "ojo", "Mixto: unos activos y otros apagados"
-        # Aviso en palabras, solo en los extremos: gasta y está bajo el equilibrio, o ROAS > 5.
-        muy_mal = bool(f["gasto"] and f["gasto"] > 0 and (f["roas"] or 0) < 1.0)
-        roas_alto = bool(f["roas"] and f["roas"] > 5)
-        aviso = ('<span class="pierde-t" title="Gasta más de lo que vende. Considera pausar '
-                 'o ajustar.">Bajo el equilibrio</span> · ' if muy_mal
-                 else '<span class="gana-t">ROAS alto</span> · ' if roas_alto else "")
+        origen = _linea_origen(f)
+        aviso = ' · <span class="gana-t">ROAS alto</span>' if f["roas"] and f["roas"] > 5 else ""
         # ¿Está EN VIGILANCIA? (cualquiera de sus ad_ids marcado) → nombre subrayado.
         es_vig = any(str(a) in vigilados for a in f.get("ad_ids", []))
         vig = ' vig" title="En vigilancia' if es_vig else ""
-        act_txt = f'{a_n}/{t_n} activos · ' if nivel != "ad" else ""
         # El nombre va en una línea: si no cabe se corta, menos el final "[2]" de las copias.
         base, fin = _partir_nombre(str(f["nombre"])[:120])
-        prod = f.get("producto") if f.get("producto") != catalogo.SIN else ""
         nombre_html = (
             f'<div class="ad-name" title="{esc(str(f["nombre"]))}"><span class="pt {est_cls}" title="{est_txt}" role="img" '
             f'aria-label="{est_txt}"></span><div>'
             f'<div class="nm"><span class="n{vig}">{esc(base)}</span><span class="nf">{esc(fin)}</span></div>'
-            f'<div class="sub">{aviso}{act_txt}{esc(prod) + " · " if prod else ""}{esc(str(f["sub"]))}</div></div></div>')
+            f'<div class="sub">{origen}{aviso}</div></div></div>')
         gasto_cell = raya if sin_gasto else (
             _money_html(f["gasto"]) + ('<div class="sub">Estimado</div>' if f["estimado"] else ""))
         # Mini gráfica de 7 días: ingresos (barras) y gasto (línea).
@@ -2414,12 +2500,12 @@ def _render_lista_nativa(filas, nivel):
         roas_cell = raya if sin_gasto else _roas_cell(f["roas"], f["gasto"])
         cells[8], cells[9] = ganancia_cell, roas_cell
         # Fila de celular: nombre, Gasto y ROAS en una línea (en computador está oculta).
-        # Fila verde: ya vendió y recupera al menos 1,5 veces el gasto (igual que en FlujoChat).
-        va_bien = bool(not sin_gasto and f["num"] and (f["gasto"] or 0) > 0 and (f["roas"] or 0) >= 1.5)
+        # El color de la franja lo decide _color_fila.
+        color = _color_fila(f)
         movil_html = (
-            f'<div class="fm{" va-bien" if va_bien else ""}"><div class="fm-n"><span class="pt {est_cls}" title="{est_txt}" '
+            f'<div class="fm{" " + color if color else ""}"><div class="fm-i"><div class="fm-n"><span class="pt {est_cls}" title="{est_txt}" '
             f'role="img" aria-label="{est_txt}"></span><span class="fm-t{vig}">{esc(base)}</span>'
-            f'<span class="fm-f">{esc(fin)}</span></div>'
+            f'<span class="fm-f">{esc(fin)}</span></div><div class="fm-o">{origen}</div></div>'
             f'<div class="fm-v"><span class="fm-l">Gasto: </span>'
             f'<span class="big">{"—" if sin_gasto else _num(f["gasto"])}</span></div>'
             f'<div class="fm-v"><span class="fm-l">ROAS: </span>'
@@ -2468,7 +2554,8 @@ def _dialog_info():
     if not f:
         return
     st.markdown(f"#### {f['nombre']}")
-    st.caption((f"**{_md(f['producto'])}** · " if f.get("producto") else "")
+    st.caption(f"{_md(_origen_y_numero(f)[2])} · {f['activos']}/{f['total']} activos · "
+               + (f"**{_md(f['producto'])}** · " if f.get("producto") else "")
                + f"{f.get('cuenta','')} · ID del anuncio: {f.get('sub','')}")
 
     st.markdown(_TABLA_CSS, unsafe_allow_html=True)
@@ -2701,6 +2788,14 @@ def _elegir_numero(f, paginas, clave) -> str:
     return numero
 
 
+def _numero_y_producto(numero) -> str:
+    """"+57 300 *** 3077 (Velas)", en Markdown. Dice si FlujoChat no conoce ese número."""
+    prod = flujochat_source.producto_de_numero(numero)
+    detras = (f"({_md(prod)})" if prod else "(ese número no está en ningún producto de FlujoChat)"
+              if prod == "" else "(no se pudo preguntar a FlujoChat de qué producto es)")
+    return f"**{_md(_numero_tapado(numero))}** {detras}"
+
+
 def _numero_copias(f, nivel, clave) -> tuple:
     """Muestra con qué WhatsApp quedarán las copias. Devuelve ({conjunto: número}, se puede crear).
     El número sale del conjunto original en Facebook, nunca del producto de FlujoChat."""
@@ -2721,16 +2816,17 @@ def _numero_copias(f, nivel, clave) -> tuple:
         return {}, True
     faltan = [c for c in conjuntos if not c["numero"]]
     if nivel == "ad":                    # se quedan en el conjunto que ya existe
-        st.markdown("Las copias quedan en el mismo conjunto, con su mismo WhatsApp"
-                    + ("." if faltan else f": **+{conjuntos[0]['numero']}**."))
+        st.markdown("Los mensajes llegarán al mismo WhatsApp del conjunto"
+                    + ("." if faltan else f": {_numero_y_producto(conjuntos[0]['numero'])}"))
         return {}, True
     numeros = {c["id"]: c["numero"] for c in conjuntos if c["numero"]}
     distintos = list(dict.fromkeys(numeros.values()))
     if len(distintos) == 1:
-        st.markdown(f"Las copias quedarán con el WhatsApp **+{distintos[0]}**, el del original.")
+        st.markdown(f"Los mensajes llegarán al: {_numero_y_producto(distintos[0])}")
     elif distintos:
-        st.markdown("Cada conjunto conserva su WhatsApp:\n" + "\n".join(
-            f"- {_md(c['nombre'])}: **+{c['numero']}**" for c in conjuntos if c["numero"]))
+        st.markdown("Los mensajes llegarán al WhatsApp de cada conjunto:\n" + "\n".join(
+            f"- {_md(c['nombre'])}: {_numero_y_producto(c['numero'])}"
+            for c in conjuntos if c["numero"]))
     if faltan:
         st.warning("Facebook no dice qué WhatsApp usa " + (
             "el original" if len(conjuntos) == 1 else
@@ -2744,8 +2840,178 @@ def _numero_copias(f, nivel, clave) -> tuple:
     elegido = _elegir_numero(f, {c["page_id"] for c in cambiar}, clave)
     if not elegido:
         return numeros, False
-    st.markdown(f"Quedarán con el WhatsApp **+{elegido}**, el que elegiste.")
+    st.markdown(f"Los mensajes llegarán al que elegiste: {_numero_y_producto(elegido)}")
     return {**numeros, **{c["id"]: elegido for c in cambiar}}, True
+
+
+def _usd_md(v) -> str:
+    """Monto para Markdown: con dos «$» en un texto, Streamlit lo toma por una fórmula."""
+    return _usd(v).replace("$", "\\$")
+
+
+def _activar_al_duplicar(clave, diario, comparte="") -> tuple:
+    """Interruptor «Activar al duplicar», encendido por defecto, con lo que empezaría a gastar.
+    `diario`: US$ al día que se suman; None si las copias no traen presupuesto propio. Devuelve
+    (activar, se puede seguir)."""
+    activar = st.toggle("Activar al duplicar", value=True, key=f"dupact_{clave}")
+    cuanto = (f"{_usd_md(diario)} al día" if diario is not None else comparte)
+    if not activar:
+        st.caption(f"Quedan en pausa. Al encenderlas gastarían {cuanto}." if diario is not None
+                   else f"Quedan en pausa. {comparte}")
+        return False, True
+    st.markdown(f"Empieza a gastar **{cuanto}** en cuanto se active." if diario is not None
+                else f"Empiezan a gastar en cuanto se activen. {comparte}")
+    tope = _limites()["duplicar"]
+    if diario is not None and round(diario, 2) > tope:
+        return True, st.checkbox(f"Sí, quiero sumar {_usd_md(diario)} al día (es más de {_usd_md(tope)})",
+                                 key=f"dupsi_{clave}_{diario:.2f}")
+    return True, True
+
+
+def _gasto_de_copias(f, nivel, n, presu) -> tuple:
+    """(US$ al día que suman n copias o None, frase si no traen presupuesto propio)."""
+    if nivel == "ad":
+        return None, "Comparten el presupuesto de su conjunto."
+    if f.get("budget_nivel") == "campaign":
+        if nivel == "adset":
+            return None, "Comparten el presupuesto de la campaña."
+        # Cada campaña copiada lleva el presupuesto de la original.
+        return ((n * f["presupuesto"], "") if f.get("presupuesto") is not None
+                else (None, "Cada copia lleva el presupuesto de la campaña original."))
+    return n * presu * (max(1, int(f.get("conjuntos") or 1)) if nivel == "campaign" else 1), ""
+
+
+MAX_COPIAS_LOTE = 50
+
+
+def _numeros_lote(sel) -> dict:
+    """{conjunto: número o ""} de los elegidos; "no" si no manda a WhatsApp. Usa lo ya leído y
+    solo le pregunta a Facebook por los que faltan, una vez."""
+    leidos = st.session_state.setdefault("_lote_leidos", {})
+    salida = {}
+    for f in sel:
+        sub, sabido = f["sub"], (f.get("whatsapp") or [""])[0]
+        if not sabido:
+            if sub not in leidos:
+                r = fb.leer_numeros("adset", f.get("status_obj_id"), f.get("conexion_id"))
+                leidos[sub] = "" if r["error"] else (
+                    r["conjuntos"][0]["numero"] if r["conjuntos"] else "no")
+            sabido = leidos[sub]
+        salida[sub] = sabido
+    return salida
+
+
+def _crear_lote(pedidos, activar, avance) -> None:
+    """Duplica uno por uno y anota cada resultado en `avance`. Aquí no se dibuja nada: si la
+    persona cierra la ventana a mitad, el lote termina igual."""
+    for i, p in enumerate(pedidos):
+        f = p["f"]
+        try:
+            res = fb.duplicar_objeto(
+                "adset", f.get("status_obj_id"), p["n"],
+                float(p["presu"] / (f.get("rate_c") or 1)) if p["presu"] is not None
+                else float(f.get("presup_nat") or 0),
+                activar=activar, conexion_id=f.get("conexion_id"), cuenta_id=f.get("cuenta_id"),
+                cuenta_nombre=f.get("cuenta_nombre"), reutilizar_post=True, dry_run=False,
+                moneda=f.get("moneda"),
+                numeros={str(f.get("status_obj_id")): p["numero"]} if p["numero"] else {})
+        except Exception as e:
+            res = {"exitosas": [], "fallidas": [{"nombre": "", "error": type(e).__name__}]}
+        ok = res.get("exitosas", [])
+        motivos = [res["error_global"]] if res.get("error_global") else []
+        motivos += [x["error"] for x in res.get("fallidas", [])]
+        motivos += [f"Un anuncio no se copió: {m}" for x in ok for m in x.get("anuncios_fallidos") or []]
+        avisos = [m for x in ok for m in x.get("avisos") or []]
+        avance.append({"nombre": f["nombre"], "pedidas": p["n"], "hechas": len(ok),
+                       "encendidas": sum(1 for x in ok if x.get("encendida")),
+                       "motivos": list(dict.fromkeys(motivos)), "avisos": list(dict.fromkeys(avisos))})
+        if res.get("limite"):       # Facebook frenó: insistir solo alarga la espera
+            avance += [{"nombre": q["f"]["nombre"], "pedidas": q["n"], "hechas": 0, "encendidas": 0,
+                        "motivos": ["No se intentó: Facebook frenó por límite de uso. "
+                                    "Inténtalo más tarde."], "avisos": []} for q in pedidos[i + 1:]]
+            break
+
+
+def _resumen_lote(avance) -> None:
+    hechas, pedidas = sum(r["hechas"] for r in avance), sum(r["pedidas"] for r in avance)
+    enc = sum(r["encendidas"] for r in avance)
+    texto = (f"Copias creadas: {hechas} de {pedidas}. "
+             + (f"{enc} encendida" + ("s" if enc != 1 else "") if enc else "Ninguna encendida")
+             + (f" y {hechas - enc} en pausa." if enc and hechas > enc else "."))
+    (st.success if hechas == pedidas and not any(r["motivos"] for r in avance)
+     else st.warning if hechas else st.error)(texto)
+    for r in avance:
+        linea = f"**{_md(r['nombre'])}**: {r['hechas']} de {r['pedidas']}"
+        if r["motivos"]:
+            st.error(linea + ". " + " ".join(_md(m) for m in r["motivos"]))
+        elif r["avisos"]:
+            st.warning(linea + ". " + " ".join(_md(m) for m in r["avisos"]))
+        else:
+            st.markdown(f":material/check: {linea}")
+    if hechas:
+        st.caption("Ya salen en la tabla. Pulsa **Recargar Facebook** para ponerlas al día. "
+                   "Todo quedó en la Bitácora.")
+
+
+@st.dialog("Duplicar varios conjuntos", width="large", on_dismiss="rerun")
+def _dialog_lote():
+    sel = st.session_state.get("lote_sel") or []
+    avance = st.session_state.get("lote_avance")
+    if avance:
+        _resumen_lote(avance)
+        if st.button("Listo", type="primary", key="lote_listo", use_container_width=True):
+            _limpiar_seleccion(sel)
+            st.rerun()
+        return
+    if not (fb.SDK_DISPONIBLE and fb._conexiones_efectivas()):
+        st.info("Necesitas una conexión de Facebook activa para duplicar.")
+        return
+    with st.spinner("Leyendo los números de WhatsApp…"):
+        numeros = _numeros_lote(sel)
+    pedidos, fuera = [], []
+    with st.container(key="lote"):
+        for f in sel:
+            sub, numero = f["sub"], numeros[f["sub"]]
+            if not numero:
+                fuera.append(f["nombre"])
+                continue
+            propio = f.get("budget_nivel") != "campaign"
+            with st.container(key=f"lotef_{sub}", border=True):
+                st.markdown(f"**{_md(f['nombre'])}**  \n" + (
+                    "No manda a WhatsApp" if numero == "no" else _numero_y_producto(numero)))
+                with st.container(horizontal=True, gap="small", vertical_alignment="bottom"):
+                    n = int(st.number_input("Copias", 1, 10, 1, 1, key=f"loten_{sub}"))
+                    presu = (st.number_input("US$ al día por copia", min_value=0.5, value=4.0,
+                                             step=1.0, key=f"lotep_{sub}") if propio else None)
+                st.caption((f"Suma {_usd_md(n * presu)} al día" if propio
+                            else "Comparte el presupuesto de su campaña")
+                           + (f" · El original tiene {_usd_md(f['presupuesto'])}"
+                              if propio and f.get("presupuesto") is not None else ""))
+            pedidos.append({"f": f, "n": n, "presu": presu, "numero": "" if numero == "no" else numero})
+    if fuera:
+        st.warning("Facebook no dice qué WhatsApp usan, así que quedan fuera del lote. Duplícalos "
+                   "uno por uno para elegir el número: " + ", ".join(map(_md, fuera)) + ".")
+    if not pedidos:
+        return
+    copias = sum(p["n"] for p in pedidos)
+    con_monto = [p for p in pedidos if p["presu"] is not None]
+    total = sum(p["n"] * p["presu"] for p in con_monto) if con_monto else None
+    st.markdown(f"**{len(pedidos)} conjunto{'s' if len(pedidos) != 1 else ''} · {copias} "
+                f"copia{'s' if copias != 1 else ''}"
+                + (f" · {_usd_md(total)} al día en total**" if total is not None else "**"))
+    activar, listo = _activar_al_duplicar("lote", total, "Comparten el presupuesto de su campaña.")
+    if copias > MAX_COPIAS_LOTE:
+        st.warning(f"Máximo {MAX_COPIAS_LOTE} copias a la vez, para que Facebook no frene.")
+        listo = False
+    # La clave cambia con cada uso: un segundo toque mientras se crean no duplica otra vez.
+    vez = st.session_state.setdefault("lote_vez", 0)
+    if st.button(f"Duplicar y activar {copias}" if activar else f"Duplicar {copias} en pausa",
+                 type="primary", key=f"lote_ok_{vez}", use_container_width=True, disabled=not listo):
+        st.session_state["lote_vez"] = vez + 1
+        st.session_state["lote_avance"] = avance = []
+        with st.spinner(f"Creando {copias} copias, una por una. Puede tardar varios minutos…"):
+            _crear_lote(pedidos, activar, avance)
+        st.rerun(scope="fragment")
 
 
 def _duplicar_movil(f):
@@ -2759,27 +3025,13 @@ def _duplicar_movil(f):
     # la campaña. Solo se pide un monto cuando cada conjunto nuevo tiene el suyo.
     pide_monto = nivel != "ad" and f.get("budget_nivel") != "campaign"
     with st.container(horizontal=True, gap="small", key="det_dup_campos"):
-        n = int(st.number_input("Copias", min_value=1, max_value=10, value=4, step=1,
+        n = int(st.number_input("Copias", min_value=1, max_value=10, value=1, step=1,
                                 key=f"det_dupn_{sub}"))
         presu = (st.number_input("US$ al día por conjunto", min_value=0.5, value=4.0, step=1.0,
                                  key=f"det_dupp_{sub}") if pide_monto else None)
-    activar = st.toggle("Encender las copias de una vez", value=False, key=f"det_dupa_{sub}")
-    if nivel == "ad":
-        nota = "Las copias quedan en el mismo conjunto y comparten su presupuesto."
-    elif nivel == "adset":
-        nota = (f"En total, {_usd(n * presu)} al día." if pide_monto
-                else "Las copias comparten el presupuesto de la campaña.")
-    elif pide_monto:
-        nota = "Cada conjunto copiado tendrá ese presupuesto."
-    else:
-        nota = "Cada copia lleva el mismo presupuesto de la campaña original" + (
-            f": {_usd(f['presupuesto'])} al día." if f["presupuesto"] is not None else ".")
-    if activar:
-        st.warning(f"Facebook puede empezar a gastar. {nota}")
-    else:
-        st.caption(f"{nota} Quedan en pausa. Los anuncios conservan su publicación, con likes "
-                   "y comentarios.")
+    activar, seguir = _activar_al_duplicar(f"m_{sub}", *_gasto_de_copias(f, nivel, n, presu))
     numeros, listo = _numero_copias(f, nivel, f"m_{sub}")
+    listo = listo and seguir
     # La clave cambia con cada uso: un segundo toque mientras se crean las copias ya no
     # corresponde a ningún botón y no duplica otra vez.
     k_res = f"det_dup_{sub}"
@@ -2790,8 +3042,8 @@ def _duplicar_movil(f):
     def boton(numero):
         que = copias if not st.session_state.get(k_res) else (
             f"otras {copias}" if n != 1 else "otra copia")
-        return sitio.button(f"Crear y encender {que}" if activar
-                            else f"Crear {que} en pausa", type="primary",
+        return sitio.button(f"Duplicar y activar {que}" if activar
+                            else f"Duplicar {que} en pausa", type="primary",
                             key=f"det_dupok_{sub}_{numero}", width="stretch",
                             disabled=not listo)
     if boton(vez):
@@ -2829,7 +3081,7 @@ def _avisos_duplicado(res, nivel, lbl, donde="arriba a la derecha") -> list:
             raros = list(dict.fromkeys(m for x in ok for m in x.get("avisos") or []))
             if numeros and not raros:
                 avisos.append(("success", "Comprobado en Facebook: quedaron con el WhatsApp "
-                                          + ", ".join(f"+{n}" for n in numeros) + "."))
+                                          + ", ".join(_md(_numero_tapado(n)) for n in numeros) + "."))
             avisos += [("warning", m) for m in raros]
             avisos.append(("info", f"Pulsa **Recargar Facebook** ({donde}) para ver "
                                    "las copias con sus anuncios en la tabla."))
@@ -3042,25 +3294,30 @@ def _pop_duplicar(f):
     st.markdown(f"**Duplicar {lbl}: {esc_nombre(f)}**")
     st.caption(f"Estás en la vista **{lbl}**. Se duplica el {lbl} de forma **manual** "
                "(sin `/copies`), reutilizando el mismo creativo → **conserva la publicación "
-               "y su prueba social** (likes, comentarios, compartidos). Las copias quedan "
-               "**pausadas** por defecto.")
+               "y su prueba social** (likes, comentarios, compartidos).")
     hay = bool(fb._conexiones_efectivas()) if fb.SDK_DISPONIBLE else False
     if not hay:
         st.info("Necesitas una conexión de Facebook activa para duplicar.")
         return
-    n = st.number_input("Número de copias", min_value=1, max_value=10, value=4, step=1,
+    n = st.number_input("Número de copias", min_value=1, max_value=10, value=1, step=1,
                         key=f"dupn_{f['sub']}")
     presu = st.number_input(f"Presupuesto por copia (USD)", min_value=0.0,
                             value=4.0, step=1.0, key=f"dupp_{f['sub']}",
                             help="Se aplica al conjunto nuevo (si la campaña no es CBO).")
-    activar = st.toggle("Activar copias de inmediato", value=False, key=f"dupa_{f['sub']}")
     numeros, listo = _numero_copias(f, nivel, f"d_{f['sub']}")
+    activar, seguir = _activar_al_duplicar(f"d_{f['sub']}",
+                                           *_gasto_de_copias(f, nivel, int(n), presu))
     reutilizar = True
     dry = st.toggle("Solo comprobar (no crea nada)", value=False,
                     key=f"dupdry_{f['sub']}",
                     help="Facebook revisa la copia y dice si la aceptaría. No se crea nada.")
-    if st.button("Duplicar ahora" if not dry else "Comprobar con Facebook", type="primary",
-                 key=f"dupbtn_{f['sub']}", use_container_width=True, disabled=not listo):
+    # La clave cambia con cada uso: como viene encendido, un doble toque gastaría el doble.
+    vez = st.session_state.setdefault("dup_vez", 0)
+    if st.button("Comprobar con Facebook" if dry else "Duplicar y activar" if activar
+                 else "Duplicar en pausa", type="primary", key=f"dupbtn_{f['sub']}_{vez}",
+                 use_container_width=True, disabled=not listo or not (seguir or dry)):
+        if not dry:
+            st.session_state["dup_vez"] = vez + 1
         nativo = presu / (f["rate_c"] or 1)
         with st.spinner(f"{'Comprobando con Facebook' if dry else 'Duplicando'} ({lbl})..."):
             res = fb.duplicar_objeto(nivel, obj_id, int(n), float(nativo),
@@ -3181,7 +3438,7 @@ html body .stApp .st-key-tabla_ads [data-testid="stElementContainer"]:has(.iconb
 [data-testid="stLayoutWrapper"]:has(> .st-key-det_movil),
 .st-key-tabla_ads [data-testid="stElementContainer"]:has(.fm){ display:none; }
 .neutro-t{ color:var(--sub) !important; }
-@media (max-width:940px){
+@media (max-width:940px), (min-width:560px) and (max-height:500px) and (orientation:landscape) and (pointer:coarse){
     /* Nota e interruptor "Seleccionar" comparten una línea */
     .st-key-tabla_nota{ min-height:40px; justify-content:center; padding-right:152px; }
     .st-key-tabla_nota p{ font-size:12px !important; line-height:16px !important; }
@@ -3196,11 +3453,15 @@ html body .stApp .st-key-tabla_ads [data-testid="stElementContainer"]:has(.iconb
     /* La fila: se muestra la línea de celular y se esconde la rejilla de 14 columnas. */
     .st-key-tabla_ads [data-testid="stElementContainer"]:has(.fm){ display:block; width:100%; }
     .st-key-tabla_ads [data-testid="stElementContainer"]:has(.fm) ~ *{ display:none !important; }
-    .fm{ display:grid; grid-template-columns:var(--fm-cols); gap:8px; align-items:center; height:40px; }
+    .fm{ display:grid; grid-template-columns:var(--fm-cols); gap:8px; align-items:center; height:52px; padding:0 8px; }
     .fm-n{ display:flex; align-items:center; min-width:0; font-size:14px; line-height:20px; font-weight:500;
         color:var(--txt); white-space:pre; }
     .fm-n .pt{ flex:none; margin-top:0; }
     .fm-t{ min-width:0; overflow:hidden; text-overflow:ellipsis; } .fm-f{ flex:none; }
+    .fm-i{ min-width:0; }
+    .fm-o .o1{ overflow:hidden; text-overflow:ellipsis; } .fm-o .o2{ flex:none; }
+    .fm-o{ display:flex; padding-left:16px; overflow:hidden; text-overflow:ellipsis; white-space:pre; font-size:12px;
+        line-height:16px; font-weight:400; font-stretch:80%; color:var(--sub); }
     .fm-v{ text-align:right; min-width:0; }
     .st-key-tabla_ads .fm-v .big{ font-size:15px; line-height:20px; font-stretch:85%; }
     .fm-l{ position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
@@ -3220,12 +3481,12 @@ html body .stApp .st-key-tabla_ads [data-testid="stElementContainer"]:has(.iconb
     .st-key-tabla_ads [class*="st-key-tg_"]{ display:none; }
     .stApp:has(.st-key-movil_seleccionar input:checked) .st-key-tabla_ads [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .fm) > [data-testid="stColumn"]:first-child{ display:block !important; flex:0 0 40px !important; width:40px !important; }
     .stApp:has(.st-key-movil_seleccionar input:checked) .st-key-tabla_ads [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .fm) > [data-testid="stColumn"]:has([class*="st-key-info_"]){ left:40px; }
-    .st-key-tabla_ads [class*="st-key-sel_"] label{ width:40px; min-height:40px; align-items:center; }
+    .st-key-tabla_ads [class*="st-key-sel_"] label{ width:40px; padding-left:8px; min-height:40px; align-items:center; }
     /* Títulos: nombre, Gasto y ROAS; se tocan para ordenar. */
     [data-testid="stElementContainer"]:has(.tbl-hdr-anchor) + * > [data-testid="stHorizontalBlock"] > [data-testid="stColumn"]:not(:has([class*="st-key-sort_"])),
     [data-testid="stElementContainer"]:has(.tbl-hdr-anchor) + * [data-testid="stColumn"] [data-testid="stColumn"]:not(:has(.st-key-sort_nombre, .st-key-sort_gasto, .st-key-sort_roas)){ display:none !important; }
     .st-key-tabla_ads [data-testid="stColumn"] [data-testid="stHorizontalBlock"]:has([class*="st-key-sort_"]){
-        display:grid !important; grid-template-columns:var(--fm-cols); gap:8px !important; }
+        display:grid !important; grid-template-columns:var(--fm-cols); gap:8px !important; padding:0 8px; }
     .st-key-tabla_ads [data-testid="stColumn"] [data-testid="stColumn"]:has([class*="st-key-sort_"]){ width:auto !important; }
     .st-key-tabla_ads button[kind="tertiary"]{ height:36px; min-height:36px !important; }
     .st-key-tabla_ads .th, .st-key-tabla_ads button[kind="tertiary"] p{ font-size:13px !important; font-stretch:85%; }
@@ -4201,6 +4462,15 @@ def _inject_responsive_css():
         .caja-c.clave{ grid-column:1 / -1; border-bottom:1px solid var(--card-brd); }
         .caja-c.clave + .caja-c{ border-left:none; }
     }
+    /* ===================== Celular acostado: solo pestañas y anuncios, a todo el ancho =====================
+       La columna de la izquierda (Buscar, filtros) queda para el celular parado. */
+    @media (min-width:560px) and (max-height:500px) and (orientation:landscape) and (pointer:coarse){
+        .stApp [data-testid="stSidebar"], .stApp [data-testid="stHeader"], [data-testid="stExpandSidebarButton"]{ display:none !important; }
+        .stApp [data-testid="stMainBlockContainer"], .stApp:has([data-testid="stExpandSidebarButton"]) [data-testid="stMainBlockContainer"]{
+            padding:8px max(16px, env(safe-area-inset-right)) 32px max(16px, env(safe-area-inset-left)) !important; }
+        .stApp:has([data-testid="stHeader"] button) [data-testid="stElementContainer"]:has(.tbl-hdr-anchor) + *{ top:0 !important; }
+        html body .stApp button[kind="segmented_control"], html body .stApp button[kind="segmented_controlActive"]{ padding:4px 10px !important; }
+    }
     /* ===================== Celular / tableta ===================== */
     @media (max-width:768px){
         [data-testid="stMainBlockContainer"], .block-container{ padding:64px 16px 48px !important; }
@@ -4227,6 +4497,11 @@ def _inject_responsive_css():
         [data-testid="stElementContainer"]:has(.toptabs-anchor) + [data-testid="stHorizontalBlock"]{
             flex-wrap:nowrap !important; align-items:baseline !important; }
         .stTabs [data-baseweb="tab"]{ padding:8px 12px; }
+        /* Los dos botones de recargar, uno al lado del otro */
+        .st-key-acciones_datos [data-testid="stHorizontalBlock"]{ flex-wrap:nowrap !important; gap:8px !important; }
+        .st-key-acciones_datos [data-testid="stColumn"]{ flex:1 1 0 !important; width:auto !important; min-width:0 !important; }
+        .st-key-acciones_datos button{ padding:0 8px !important; }
+        html body .stApp button[kind="segmented_control"], html body .stApp button[kind="segmented_controlActive"]{ padding:4px 8px !important; }
         .stTabs .stTabs [data-baseweb="tab-list"]{ gap:16px; }
         .emb{ grid-template-columns:1fr max-content max-content; gap:4px 12px; }
         .emb .b{ grid-column:1 / -1; margin-bottom:12px; }
@@ -4568,7 +4843,11 @@ def _inject_css():
     .eq i.gana{ background:var(--c-green); } .eq i.pierde{ background:var(--c-red); }
     .gana-t{ color:var(--c-green) !important; } .pierde-t{ color:var(--c-red) !important; }
     .medio-t{ color:var(--c-amber) !important; }
-    /* Fila verde: el anuncio va bien (ROAS de 1,5 o más). Solo la fila. */
+    /* Franja de la fila: roja = pierde, gris = pocos datos (_color_fila), verde = va bien. */
+    .st-key-tabla_ads [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .va-mal){
+        background:color-mix(in srgb, var(--c-red) 14%, transparent) !important; }
+    .st-key-tabla_ads [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .poco){
+        background:color-mix(in srgb, var(--sub) 10%, transparent) !important; }
     .st-key-tabla_ads [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .va-bien){
         background:color-mix(in srgb, var(--c-green) 13%, transparent) !important; }
 
@@ -5335,6 +5614,33 @@ def pagina_tutoriales():
     st.caption("Se abre en una pesta\u00f1a nueva, con tu misma sesi\u00f3n.")
 
 
+def _panel_limites():
+    st.subheader("Límites y colores")
+    st.caption("Deciden la franja de cada fila de la tabla, con las fechas que elijas arriba. "
+               "Aplican para todos los productos. Montos en US$.")
+    lim = _limites()
+    with st.form("limites", border=False):
+        st.markdown("**Franja roja:** ROAS igual o menor al límite, y además conversación o venta "
+                    "más caras que su límite, o ninguna venta.")
+        c = st.columns(3)
+        roas = c[0].number_input("ROAS", 0.0, 10.0, lim["roas"], 0.1, format="%.2f")
+        conv = c[1].number_input("Costo por conversación", 0.0, 1000.0, lim["conv"], 0.05, format="%.2f",
+                                 help="También es el límite para pintar esa cifra en rojo.")
+        venta = c[2].number_input("Costo por venta", 0.0, 1000.0, lim["venta"], 0.1, format="%.2f")
+        st.markdown("**Franja gris:** gastó menos de esto. Son muy pocos datos para juzgar.")
+        minimo = st.columns(3)[0].number_input("Gasto mínimo", 0.0, 10000.0, lim["minimo"], 1.0,
+                                                format="%.2f")
+        st.markdown("**Al duplicar:** pide confirmar otra vez si las copias suman más que esto al día.")
+        tope = st.columns(3)[0].number_input("Total diario", 1.0, 100000.0, lim["duplicar"], 10.0,
+                                              format="%.2f")
+        if st.form_submit_button("Guardar límites", type="primary"):
+            db.set_config("limites_filas", json.dumps(dict(
+                roas=roas, conv=conv, venta=venta, minimo=minimo, duplicar=tope)))
+            st.session_state.pop("_limites", None)
+            st.success("Límites guardados.")
+    st.caption("La franja verde no cambia: ya vendió y su ROAS es de 1,5 o más.")
+
+
 def _panel_apariencia():
     st.subheader("Apariencia")
     st.caption("Elige la paleta de colores y si la app va en oscuro o en claro. Se guarda en este "
@@ -5537,8 +5843,8 @@ def pagina_configuracion():
     st.title("Configuración")
     st.caption("De dónde entran tus ventas, tus Business de Facebook, la IA y los colores de la app")
     grupos = st.tabs(["Fuentes de ventas", "Conectar Business", "Productos",
-                      "Reglas de apagado", "Inteligencia artificial", "Apariencia",
-                      "Herramientas"])
+                      "Reglas de apagado", "Límites y colores", "Inteligencia artificial",
+                      "Apariencia", "Herramientas"])
 
     # --- Grupo 1: de dónde entran las ventas ---
     with grupos[0]:
@@ -5575,18 +5881,22 @@ def pagina_configuracion():
     with grupos[3]:
         _mis_reglas()
 
-    # --- Grupo 5: IA ---
+    # --- Grupo 5: cuándo se pinta una fila de rojo o de gris ---
     with grupos[4]:
+        _panel_limites()
+
+    # --- Grupo 6: IA ---
+    with grupos[5]:
         st.caption("Conecta el asistente de IA (OpenAI o Anthropic) que responde preguntas "
                    "sobre tus anuncios.")
         _panel_ia()
 
-    # --- Grupo 6: apariencia (paleta y modo) ---
-    with grupos[5]:
+    # --- Grupo 7: apariencia (paleta y modo) ---
+    with grupos[6]:
         _panel_apariencia()
 
-    # --- Grupo 7: herramientas / diagnóstico ---
-    with grupos[6]:
+    # --- Grupo 8: herramientas / diagnóstico ---
+    with grupos[7]:
         t = st.tabs(["Auditoría de ventas", "Limpieza de ventas", "Diagnóstico API"])
         with t[0]:
             _panel_auditoria_ventas()

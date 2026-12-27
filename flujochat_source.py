@@ -170,6 +170,31 @@ def firmar_producto(cuerpo: bytes, secreto: Optional[str] = None,
     return f"{ts}.{mac}"
 
 
+NUMEROS_SEG = 300
+_NUMEROS = {"cuando": 0.0, "lista": None}
+
+
+def producto_de_numero(numero: str) -> Optional[str]:
+    """Qué producto de FlujoChat atiende ese WhatsApp: su nombre, "" si ninguno, o None si no se
+    pudo preguntar (falta redesplegar la API, no contesta…)."""
+    import facebook_api as fb
+    if _NUMEROS["lista"] is None or time.time() - _NUMEROS["cuando"] > NUMEROS_SEG:
+        if not config.flujochat_configurado():
+            return None
+        try:
+            cuerpo = json.dumps({"numeros": True}).encode()
+            r = requests.post(f"{config.FLUJOCHAT_API_URL}/ads/numeros", data=cuerpo, timeout=10,
+                              headers={"content-type": "application/json",
+                                       "x-flujochat-firma": firmar_producto(cuerpo)})
+            if r.status_code != 200:
+                return None
+            lista = [(str(x["numero"]), str(x["producto"])) for x in r.json()["numeros"]]
+        except (requests.RequestException, ValueError, KeyError, TypeError):
+            return None         # el error puede traer la dirección: no se muestra
+        _NUMEROS.update(cuando=time.time(), lista=lista)
+    return next((p for n, p in _NUMEROS["lista"] if fb.mismo_numero(n, numero)), "")
+
+
 def anuncios_de_producto(producto_id: str) -> dict:
     """{"nombre", "ids", "otros"} de un producto (`otros`: {id: nombre} de los demás del mismo
     dueño; vacío si FlujoChat aún no los manda). Si no se puede saber, lanza RuntimeError con el motivo:
