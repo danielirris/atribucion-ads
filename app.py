@@ -35,7 +35,9 @@ import facebook_api as fb
 import flujochat_source
 import excel_watcher as watcher
 import supabase_source as supa
+import vista_horarias
 import gsheets as gs
+import horarias
 import reglas
 import servicios as servicios_fondo
 import productos as catalogo
@@ -58,7 +60,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v197 · 2026-12-27"
+APP_VERSION = "v198 · 2026-12-27"
 
 # Límites para pintar las filas y para avisar al duplicar. Se cambian en Configuración →
 # Límites y colores; estos son los que trae la app. Montos en US$.
@@ -2239,7 +2241,8 @@ def _numero_tapado(numero) -> str:
     return f"+{pais} {resto[:3]} *** {n[-4:]}" if pais else f"+*** {n[-4:]}"
 
 
-_RE_COPIA = re.compile(r"(\[\d+\]|[-–—]\s*(copia|copy)(\s*\d+)?)\s*$", re.IGNORECASE)
+_RE_COPIA = re.compile(r"(\[\d+\]|[-–—]\s*(copia|copy)(\s*\d+)?|·\s*copia\s*\d+\s*·\s*\d\d/\d\d)\s*$",
+                       re.IGNORECASE)
 
 
 def _origen_y_numero(f) -> tuple:
@@ -4892,6 +4895,7 @@ def _inject_css():
     .rg-d{ color:var(--sub); margin-top:4px; } .rg-d b{ color:var(--txt); font-weight:500; }
     .rg-d ul, .rg-vista ul{ margin:0; padding-left:20px; }
     .rg-d li, .rg-vista li{ margin:0; font-size:14px; line-height:20px; }
+    html body .stApp [class*="st-key-hr_t_"]{ border:1px solid var(--card-brd) !important; border-radius:12px; padding:16px !important; }
     .rg-fr{ font-size:14px; line-height:20px; color:var(--txt); } .rg-fr + .rg-s{ margin:4px 0 12px; }
     [class*="st-key-rg_regla_"] [data-testid="stToggle"] p, [class*="st-key-rg_regla_"] label p{ font-weight:500; }
     .st-key-rg_mas_cond button *{ color:var(--txt) !important; -webkit-text-fill-color:var(--txt) !important; }
@@ -6335,8 +6339,35 @@ _VEREDICTOS = {
 
 
 def pagina_reglas():
+    """Las reglas de cada hora (horarias.py). Las anteriores quedan en su propia pestaña."""
     _top_tabs("reglas")
     suyo = _producto_fc()
+    vista_horarias.estado(solo_ver=bool(suyo))
+    if suyo:
+        st.caption("Las reglas son las mismas para todos tus productos: se cambian en **Todos**. Aquí ves "
+                   "lo que hicieron en este.")
+    vistas = ["Historial", "Reglas anteriores"] if suyo else ["Reglas", "Conjuntos", "Historial",
+                                                              "Reglas anteriores"]
+    vista = st.segmented_control("Sección", vistas, default=vistas[0], key="hr_vista_p" if suyo else "hr_vista",
+                                 label_visibility="collapsed") or vistas[0]
+    if vista == "Reglas":
+        vista_horarias.tarjetas()
+    elif vista == "Conjuntos":
+        vista_horarias.conjuntos()
+    elif vista == "Historial":
+        vista_horarias.historial(suyo["nombre"] if suyo else None)
+    elif horarias.en_real():
+        st.info("Desde que las reglas de cada hora están en modo real, estas ya no avisan ni actúan. Aquí "
+                "queda su historial.")
+        _reglas_apagados(_avisos_del_producto(
+            db.avisos_reglas(desde=db.ahora() - timedelta(days=30))), db.ahora())
+    else:
+        st.caption("Siguen como las tenías mientras las nuevas están en simulación. Se apagan solas al pasar a "
+                   "modo real.")
+        _reglas_anteriores(suyo)
+
+
+def _reglas_anteriores(suyo):
     linea = st.empty()       # se llena después de los botones, con lo que ellos cambien
     # Sin st.rerun(): al cortar la página antes de dibujar los filtros, Streamlit olvida la
     # opción elegida pero la pantalla la sigue marcando, y la lista no coincide.

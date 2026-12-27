@@ -757,7 +757,8 @@ def revisar() -> dict:
 
 
 def _revisar(estado) -> None:
-    ahora, aj = db.ahora(), ajustes()
+    import horarias
+    ahora, aj, relevadas = db.ahora(), ajustes(), horarias.en_real()
     if not (fb.SDK_DISPONIBLE and fb._conexiones_efectivas()):
         estado["error"] = "No hay una conexión de Facebook activa."
         return
@@ -775,10 +776,11 @@ def _revisar(estado) -> None:
     salud = salud_ventas(ctx.ventas, set(ctx.por_id), ctx.fuente, ahora, aj["cobertura_min"])
     _seguir(ctx, db.avisos_reglas("siguiendo"), not salud["bloqueos"])
     abiertos = db.avisos_reglas("siguiendo")
-    ev = evaluar(ctx, lista(), aj, salud, abiertos,
+    # Con las reglas de cada hora funcionando de verdad, estas ya no señalan ni apagan.
+    ev = evaluar(ctx, [] if relevadas else lista(), aj, salud, abiertos,
                  db.avisos_reglas(desde=ahora - timedelta(days=30)))
     nuevos, apagados, fallos = _guardar_avisos(ev["senalados"], abiertos, ahora,
-                                               aj.get("apagar_auto"))
+                                               aj.get("apagar_auto") and not relevadas)
     try:                                  # solo para mostrarla: si falla, la revisión sigue
         ctx.desde = _desde_ultimo_cambio(ctx)
     except Exception as e:
@@ -789,7 +791,7 @@ def _revisar(estado) -> None:
     _ULTIMOS.update(ahora=ahora, conjuntos=ev["conjuntos"], totales=totales_por_dia(ctx))
     try:                                  # subir y duplicar los que venden: aparte del apagado
         import crecer
-        estado["crecer"] = crecer.revisar(
+        estado["crecer"] = {} if relevadas else crecer.revisar(
             ctx, ev["conjuntos"], [x["c"]["adset_id"] for x in ev["senalados"]], salud, ahora)
     except Exception as e:
         estado["crecer"] = {"error": type(e).__name__}

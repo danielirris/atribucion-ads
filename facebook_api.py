@@ -1418,6 +1418,22 @@ def actualizar_presupuesto_facebook(adset_id: str, nuevo_monto: float,
     return actualizar_presupuesto(adset_id, "adset", nuevo_monto, conexion_id, moneda)
 
 
+def leer_conjunto(adset_id: str, conexion_id: Optional[int] = None, moneda=None) -> dict:
+    """Cómo está AHORA el conjunto: {"ok", "error", "activo", "presupuesto"}. `activo` es su propio
+    interruptor. `presupuesto` es el diario, en la moneda de la cuenta; None si no usa uno propio."""
+    api = _api_para_conexion(conexion_id) if SDK_DISPONIBLE and adset_id else None
+    if api is None:
+        return {"ok": False, "error": "No hay token para la conexión de este conjunto."}
+    _contar_llamado()
+    try:
+        x = AdSet(adset_id, api=api).api_get(fields=["status", "effective_status", "daily_budget"])
+        diario = x.get("daily_budget")
+        return {"ok": True, "error": None, "activo": x.get("status") == "ACTIVE" and not _borrado(x),
+                "presupuesto": float(diario) / _offset_moneda(moneda) if diario else None}
+    except Exception as e:
+        return {"ok": False, "error": motivo_seguro(e)}
+
+
 # --- Cola de cambios de presupuesto PENDIENTES (reintento ante rate limit) --- #
 _PEND_KEY = "pendientes_presupuesto"
 _PEND_LOCK = threading.Lock()
@@ -2094,6 +2110,126 @@ def duplicar_anuncio(ad_id: str, num_copias: int, presupuesto: float,
     return resultado
 
 
+def _lo_que_segmenta(tg) -> dict:
+    """Lo principal del público. Facebook agrega y ordena campos al guardar: comparar todo el
+    texto daría diferencias que no existen."""
+    tg = _a_dict(tg or {})
+    geo = _a_dict(tg.get("geo_locations") or {})
+
+    def ids(lista):
+        return sorted(str(_a_dict(x).get("id") or _a_dict(x).get("key") or x) if isinstance(x, dict)
+                      else str(x) for x in lista or [])
+    return {"edad": (tg.get("age_min") or 18, tg.get("age_max") or 65), "genero": ids(tg.get("genders")),
+            "geo": {k: ids(geo.get(k)) for k in ("countries", "regions", "cities", "zips") if geo.get(k)},
+            "publicos": (ids(tg.get("custom_audiences")), ids(tg.get("excluded_custom_audiences"))),
+            "idiomas": ids(tg.get("locales")), "donde": ids(tg.get("publisher_platforms"))}
+
+
+def _diferencias(src: dict, copia: dict) -> list:
+    """En qué no quedó igual la copia (sin contar el número, que se mira aparte)."""
+    a, b = (_a_dict(x.get("promoted_object") or {}) for x in (src, copia))
+    pares = [("la página", a.get("page_id"), b.get("page_id")),
+             ("el pixel", a.get("pixel_id"), b.get("pixel_id")),
+             ("el evento de optimización", (a.get("custom_event_type"), src.get("optimization_goal")),
+              (b.get("custom_event_type"), copia.get("optimization_goal"))),
+             ("el destino", src.get("destination_type"), copia.get("destination_type")),
+             ("la segmentación", _lo_que_segmenta(src.get("targeting")),
+              _lo_que_segmenta(copia.get("targeting")))]
+    return [que for que, x, y in pares if (x or None) != (y or None)]
+
+
+def copia_exacta(origen_id: str, nombre: str, presupuesto: float, conexion_id, cuenta_id, cuenta_nombre,
+                 moneda, ya_id: Optional[str], puede, al_crear) -> dict:
+    """Una copia ENCENDIDA del conjunto y sus anuncios, para las reglas de cada hora. Nace en pausa
+    y solo se enciende si quedó igual (número, página, pixel, evento, público y anuncios).
+    Se puede repetir sin crear otra: sigue con `ya_id` o con la que ya tenga ese nombre.
+    `puede()`: si todavía es hora de crear. `al_crear(id)`: apenas existe.
+    {"estado": lista | mala | limite | tarde | error, "id", "motivo", "esperado"?, "quedo"?}"""
+    api = _api_para_conexion(conexion_id) if SDK_DISPONIBLE else None
+    if api is None:
+        return {"estado": "error", "motivo": "No hay token para la conexión."}
+    nuevo, encendiendo = ya_id, False
+
+    def anuncios(ident):
+        _contar_llamado()
+        return [_a_dict(a) for a in AdSet(ident, api=api).get_ads(
+            fields=["name", "status", "creative{id}"], params={"limit": 200})]
+
+    def mala(motivo, **mas):
+        cambiar_estado(nuevo, "adset", False, conexion_id)
+        return {"estado": "mala", "id": nuevo, "motivo": motivo, **mas}
+    try:
+        origen = _origenes(api, "adset", origen_id)[0]
+        src, numero = _preparar_origen(api, origen, {})
+        if _campaign_es_cbo(api, src.get("campaign_id")):
+            return {"estado": "mala", "motivo": "El presupuesto está en la campaña, no en el conjunto."}
+        if not nuevo:
+            nuevo = next((str(x["id"]) for x in map(_a_dict, Campaign(src["campaign_id"], api=api).get_ad_sets(
+                fields=["id", "name"], params={"limit": 500})) if x.get("name") == nombre), None)
+            if not nuevo:
+                if not puede():
+                    return {"estado": "tarde", "motivo": "Llegaron las 12:00."}
+                nuevo = str(_a_dict(_crear_adset_manual(api, _act_id(cuenta_id), src, presupuesto, "PAUSED",
+                                                        moneda=moneda, nombre=nombre))["id"])
+            al_crear(nuevo)
+        copia = _a_dict(_con_backoff(lambda: AdSet(nuevo, api=api).api_get(fields=_ADSET_FIELDS)))
+        if numero:
+            quedo = _numero_de(api, copia)
+            if not quedo:
+                return mala("Facebook no deja comprobar con qué número quedó.")
+            if not mismo_numero(quedo, numero):
+                return mala("Quedó con otro número de WhatsApp.", esperado=numero, quedo=quedo)
+        distinto = _diferencias(origen, copia)
+        if distinto:
+            return mala(f"No quedó igual al original en {', '.join(distinto)}.")
+
+        def llave(a):
+            return a.get("name"), str(_a_dict(a.get("creative")).get("id") or "")
+        propios, ya = anuncios(origen_id), [llave(a) for a in anuncios(nuevo)]
+        if not any(a.get("status") == "ACTIVE" for a in propios):
+            return mala("El original no tiene anuncios encendidos.")
+        for a in propios:
+            if llave(a) in ya:
+                ya.remove(llave(a))
+                continue
+            # El que tengas apagado dentro del original también queda apagado en la copia.
+            _crear_ad_manual(api, _act_id(cuenta_id), a.get("name") or "Anuncio", nuevo, llave(a)[1],
+                             "ACTIVE" if a.get("status") == "ACTIVE" else "PAUSED")
+        hechos = anuncios(nuevo)
+        if len(hechos) < len(propios):
+            return mala(f"Solo quedaron {len(hechos)} de {len(propios)} anuncios.")
+        if not puede():
+            return {"estado": "tarde", "id": nuevo, "motivo": "Llegaron las 12:00: quedó apagada."}
+        encendiendo = True
+        _con_backoff(lambda: AdSet(nuevo, api=api).api_update(params={"status": "ACTIVE"}))
+        encendiendo = False
+    except SinNumero as e:
+        return {"estado": "mala", "id": nuevo, "motivo": str(e)}
+    except Exception as e:
+        if encendiendo:                     # pudo quedar encendida sin que lo sepamos
+            cambiar_estado(nuevo, "adset", False, conexion_id)
+        return {"estado": "limite" if _es_rate_limit(e) else "error", "id": nuevo,
+                "motivo": _fmt_fb_error(e) if isinstance(e, FacebookRequestError) else motivo_seguro(e)}
+    try:
+        orig = next((a for a in db.obtener_anuncios() if str(a.get("adset_id") or "") == str(origen_id)), {})
+        for a in hechos:
+            activo = a.get("status") == "ACTIVE"
+            db.upsert_anuncio(a["id"], a.get("name"), adset_id=nuevo, activo=int(activo),
+                              effective_status="ACTIVE" if activo else "PAUSED", conexion_id=conexion_id,
+                              cuenta_id=cuenta_id, cuenta_nombre=cuenta_nombre, adset_nombre=nombre,
+                              campaign_id=src.get("campaign_id"), campaign_nombre=orig.get("campaign_nombre"),
+                              budget_nivel="adset", budget_obj_id=nuevo, whatsapp=numero or None, es_copia=1,
+                              cuenta_moneda=moneda, cuenta_pais=orig.get("cuenta_pais"),
+                              fecha_creacion=db.a_texto(db.ahora()))
+            db.abrir_periodo(a["id"], float(presupuesto))
+        db.registrar_bitacora("duplicar", nombre=nombre[:120], obj_id=str(origen_id), nivel="adset",
+                              cuenta=cuenta_nombre, valor_nuevo=1, detalle="Copia encendida por la regla 4",
+                              usuario="Reglas")
+    except Exception as e:                  # en Facebook ya está completa y encendida
+        _log(f"Copia {nuevo} lista, pero no se pudo anotar: {type(e).__name__}")
+    return {"estado": "lista", "id": nuevo, "motivo": ""}
+
+
 def _resolver_adset_de_copia(copia: dict, nuevo_ad_id: Optional[str], api) -> Optional[str]:
     try:
         obj = copia.get("ad_object_ids") or {}
@@ -2330,6 +2466,7 @@ def _duplicar(nivel: str, obj_id: str, num_copias: int, presupuesto: float,
                 nuevo_adset_id = _a_dict(nuevo_adset).get("id")
                 if not nuevo_adset_id:
                     raise RuntimeError("No se pudo crear el conjunto nuevo.")
+                db.anotar_origen(nuevo_adset_id, obj_id, "Duplicar")
                 comprobado = _comprobar_copia(api, nuevo_adset_id, numero)
                 avisos = [] if comprobado else [SIN_COMPROBAR.format(numero)]
                 encendido = bool(activar and comprobado)

@@ -482,3 +482,38 @@ def enviar_resumen(estado: dict) -> bool:
     except Exception as e:
         print(f"[flujochat] no se pudo mandar el resumen ({type(e).__name__})", flush=True)
         return False
+
+
+# --------------------------------------------------------------------------- #
+#  Reglas de cada hora: avisos de Telegram y vigilancia (los manda FlujoChat)
+# --------------------------------------------------------------------------- #
+def productos() -> Optional[list]:
+    """Los productos con número en FlujoChat, o None si no se pudo preguntar."""
+    if producto_de_numero("0") is None:
+        return None
+    return sorted({p for _n, p in _NUMEROS["lista"]})
+
+
+def firmar_reglas(cuerpo: bytes, secreto: Optional[str] = None, ahora: Optional[float] = None) -> str:
+    secreto = secreto if secreto is not None else _clave()
+    llave = hmac.new(secreto.encode(), b"flujochat-reglas-v1", hashlib.sha256).digest()
+    ts = int(ahora if ahora is not None else time.time())
+    mac = hmac.new(llave, f"{ts}.{hashlib.sha256(cuerpo).hexdigest()}".encode(), hashlib.sha256)
+    return f"{ts}.{mac.hexdigest()}"
+
+
+def enviar_reglas(datos: dict) -> bool:
+    """{"version", "proxima", "mensajes": [{"clave", "texto"}]} a POST /ads/reglas."""
+    if not config.flujochat_configurado():
+        return False
+    try:
+        cuerpo = json.dumps(datos, ensure_ascii=False).encode("utf-8")
+        r = requests.post(f"{config.FLUJOCHAT_API_URL}/ads/reglas", data=cuerpo, timeout=20,
+                          headers={"content-type": "application/json",
+                                   "x-flujochat-firma": firmar_reglas(cuerpo)})
+        if r.status_code >= 400:
+            print(f"[horarias] FlujoChat no recibió los avisos: HTTP {r.status_code}", flush=True)
+        return r.status_code < 400
+    except Exception as e:
+        print(f"[horarias] no se pudieron mandar los avisos ({type(e).__name__})", flush=True)
+        return False

@@ -183,6 +183,42 @@ def init_db() -> None:
                 copias_ids TEXT, resultado TEXT, hecho_en TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_avisos_adset ON reglas_avisos(adset_id, estado);
+            -- Reglas de cada hora (ver horarias.py). Montos en US$.
+            CREATE TABLE IF NOT EXISTS hr_corridas (
+                hora TEXT PRIMARY KEY,       -- la hora en punto que le tocaba
+                inicio TEXT, fin TEXT,
+                estado TEXT NOT NULL,        -- corriendo | ok | errores | fallo | cortada | perdida
+                proceso TEXT, simulacion INTEGER, tarde INTEGER, resumen TEXT
+            );
+            CREATE TABLE IF NOT EXISTS hr_acciones (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                hora TEXT NOT NULL, creado TEXT NOT NULL, dia TEXT NOT NULL,
+                simulacion INTEGER NOT NULL,
+                regla TEXT NOT NULL,         -- 1 | 2 | 3 | 4 | 4B | '' (lo cambió una persona)
+                accion TEXT NOT NULL,        -- apagar | rescatar | subir | bajar | a_mano
+                adset_id TEXT NOT NULL, nombre TEXT, cuenta TEXT, cuenta_id TEXT,
+                conexion_id INTEGER, producto TEXT, numero TEXT,
+                gasto REAL, conv REAL, ventas INTEGER, ingresos REAL,
+                antes REAL, despues REAL, motivo TEXT,
+                estado TEXT NOT NULL,        -- haciendo | ok | error
+                detalle TEXT, revisada INTEGER NOT NULL DEFAULT 0,
+                UNIQUE (hora, adset_id, accion, simulacion)
+            );
+            CREATE INDEX IF NOT EXISTS idx_hr_dia ON hr_acciones(dia);
+            CREATE TABLE IF NOT EXISTS hr_copias (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                dia TEXT NOT NULL, simulacion INTEGER NOT NULL, origen TEXT NOT NULL,
+                n INTEGER NOT NULL, nombre TEXT NOT NULL, adset_id TEXT,
+                estado TEXT NOT NULL,        -- pendiente | lista | mala | error | cancelada | vencida
+                detalle TEXT, hora TEXT NOT NULL,
+                UNIQUE (dia, origen, n, simulacion)
+            );
+            CREATE TABLE IF NOT EXISTS hr_avisos (
+                clave TEXT PRIMARY KEY, texto TEXT NOT NULL, creado TEXT NOT NULL, enviado TEXT
+            );
+            CREATE TABLE IF NOT EXISTS conjuntos_origen (
+                adset_id TEXT PRIMARY KEY, origen TEXT NOT NULL, creado TEXT NOT NULL, por TEXT
+            );
 
             CREATE INDEX IF NOT EXISTS idx_periodos_ad   ON periodos(ad_id);
             CREATE INDEX IF NOT EXISTS idx_ventas_ad     ON ventas(ad_id);
@@ -750,6 +786,26 @@ def actualizar_aviso_regla(aviso_id: int, campos: dict) -> None:
         conn.execute(f"UPDATE reglas_avisos SET {', '.join(f'{c} = ?' for c in campos)} WHERE id = ?",
                      [*campos.values(), aviso_id])
         conn.commit()
+
+
+# --- Reglas de cada hora (horarias.py) --------------------------------------- #
+def filas(sql: str, args=()) -> list:
+    with _conn() as conn:
+        return [dict(r) for r in conn.execute(sql, list(args))]
+
+
+def ejecutar(sql: str, args=()) -> tuple:
+    """(filas cambiadas, id de la fila creada)."""
+    with _LOCK, _conn() as conn:
+        cur = conn.execute(sql, list(args))
+        conn.commit()
+        return cur.rowcount, cur.lastrowid
+
+
+def anotar_origen(adset_id, origen, por: str) -> None:
+    """De qué conjunto salió una copia creada desde aquí."""
+    ejecutar("INSERT OR IGNORE INTO conjuntos_origen VALUES (?, ?, ?, ?)",
+             [str(adset_id), str(origen), a_texto(ahora()), por])
 
 
 # --- Reglas para crecer (crecer.py) ------------------------------------------ #
