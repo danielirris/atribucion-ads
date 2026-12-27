@@ -58,7 +58,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v194 · 2026-12-27"
+APP_VERSION = "v195 · 2026-12-27"
 
 # Costo por conversación (US$) desde el que la cifra se pinta en rojo.
 TOPE_COSTO_CONV = 0.80
@@ -2626,6 +2626,79 @@ def _confirmar_estado(f, cambiar):
         st.rerun()      # cierra la ventana; el resultado sale en la lista
 
 
+_OTRO_NUMERO = "otro"
+
+
+def _elegir_numero(f, paginas, clave) -> str:
+    """Los números de esa página, o uno escrito a mano. Devuelve solo dígitos ("" si falta)."""
+    guardado = f"dupnums_{clave}"
+    if guardado not in st.session_state:
+        with st.spinner("Buscando los números de la página…"):
+            st.session_state[guardado] = fb.numeros_de_paginas(
+                paginas, f.get("cuenta_id"), f.get("conexion_id"))
+    opciones = st.session_state[guardado]
+    elegido = st.selectbox(
+        "Número de WhatsApp de las copias", [*opciones, _OTRO_NUMERO], index=None,
+        placeholder="Elige un número", key=f"dupnum_{clave}",
+        format_func=lambda n: "Escribir otro número" if n == _OTRO_NUMERO else f"+{n}")
+    if elegido != _OTRO_NUMERO:
+        return elegido or ""
+    numero = fb.solo_digitos(st.text_input(
+        "Número con el código del país", key=f"dupnumt_{clave}", placeholder="+57 300 000 0000",
+        help="Debe estar conectado a la página del anuncio; si no, Facebook rechaza la copia."))
+    if numero and not 10 <= len(numero) <= 15:
+        st.caption("Escríbelo completo, con el código del país.")
+        return ""
+    return numero
+
+
+def _numero_copias(f, nivel, clave) -> tuple:
+    """Muestra con qué WhatsApp quedarán las copias. Devuelve ({conjunto: número}, se puede crear).
+    El número sale del conjunto original en Facebook, nunca del producto de FlujoChat."""
+    obj, guardado = f.get("status_obj_id"), f"dupleido_{clave}"
+    previo = st.session_state.get(guardado)
+    if not previo or time.time() - previo[0] > 300 or previo[1]["error"]:
+        with st.spinner("Leyendo el número de WhatsApp del original…"):
+            previo = (time.time(), fb.leer_numeros(nivel, obj, f.get("conexion_id")))
+        st.session_state[guardado] = previo
+        st.session_state.pop(f"dupnums_{clave}", None)
+    leido = previo[1]
+    if leido["error"]:
+        st.error(f"No se pudo leer el original, así que no se puede duplicar: {leido['error']}")
+        return {}, False
+    conjuntos = leido["conjuntos"]
+    if not conjuntos:
+        st.caption("El original no lleva a WhatsApp: las copias no llevan número.")
+        return {}, True
+    faltan = [c for c in conjuntos if not c["numero"]]
+    if nivel == "ad":                    # se quedan en el conjunto que ya existe
+        st.markdown("Las copias quedan en el mismo conjunto, con su mismo WhatsApp"
+                    + ("." if faltan else f": **+{conjuntos[0]['numero']}**."))
+        return {}, True
+    numeros = {c["id"]: c["numero"] for c in conjuntos if c["numero"]}
+    distintos = list(dict.fromkeys(numeros.values()))
+    if len(distintos) == 1:
+        st.markdown(f"Las copias quedarán con el WhatsApp **+{distintos[0]}**, el del original.")
+    elif distintos:
+        st.markdown("Cada conjunto conserva su WhatsApp:\n" + "\n".join(
+            f"- {_md(c['nombre'])}: **+{c['numero']}**" for c in conjuntos if c["numero"]))
+    if faltan:
+        st.warning("Facebook no dice qué WhatsApp usa " + (
+            "el original" if len(conjuntos) == 1 else
+            ", ".join(f"«{_md(c['nombre'])}»" for c in faltan))
+            + ". Elige con cuál deben quedar las copias.")
+        cambiar = faltan
+    elif st.toggle("Usar otro número", key=f"dupotro_{clave}"):
+        cambiar = conjuntos
+    else:
+        return numeros, True
+    elegido = _elegir_numero(f, {c["page_id"] for c in cambiar}, clave)
+    if not elegido:
+        return numeros, False
+    st.markdown(f"Quedarán con el WhatsApp **+{elegido}**, el que elegiste.")
+    return {**numeros, **{c["id"]: elegido for c in cambiar}}, True
+
+
 def _duplicar_movil(f):
     """Duplicar desde el celular: solo pide lo que sí cambia en Facebook."""
     sub, nivel = f["sub"], f.get("status_nivel", "ad")
@@ -2657,6 +2730,7 @@ def _duplicar_movil(f):
     else:
         st.caption(f"{nota} Quedan en pausa. Los anuncios conservan su publicación, con likes "
                    "y comentarios.")
+    numeros, listo = _numero_copias(f, nivel, f"m_{sub}")
     # La clave cambia con cada uso: un segundo toque mientras se crean las copias ya no
     # corresponde a ningún botón y no duplica otra vez.
     k_res = f"det_dup_{sub}"
@@ -2669,7 +2743,8 @@ def _duplicar_movil(f):
             f"otras {copias}" if n != 1 else "otra copia")
         return sitio.button(f"Crear y encender {que}" if activar
                             else f"Crear {que} en pausa", type="primary",
-                            key=f"det_dupok_{sub}_{numero}", width="stretch")
+                            key=f"det_dupok_{sub}_{numero}", width="stretch",
+                            disabled=not listo)
     if boton(vez):
         st.session_state["det_dup_vez"] = vez + 1
         st.session_state.pop(k_res, None)
@@ -2679,7 +2754,7 @@ def _duplicar_movil(f):
                 nivel, f.get("status_obj_id"), n, float(nativo), activar=bool(activar),
                 conexion_id=f.get("conexion_id"), cuenta_id=f.get("cuenta_id"),
                 cuenta_nombre=f.get("cuenta_nombre"), reutilizar_post=True, dry_run=False,
-                moneda=f.get("moneda"))
+                moneda=f.get("moneda"), numeros=numeros)
         st.session_state[k_res] = _avisos_duplicado(res, nivel, lbl, "al inicio de la página")
         boton(vez + 1)
     for tipo, texto in st.session_state.get(k_res) or []:
@@ -2701,6 +2776,12 @@ def _avisos_duplicado(res, nivel, lbl, donde="arriba a la derecha") -> list:
                 avisos.append(("warning", "No pude leer la publicación del original (creativo "
                                           "especial); las copias quedaron con su propio post."))
         else:
+            numeros = list(dict.fromkeys(n for x in ok for n in x.get("numeros") or []))
+            raros = list(dict.fromkeys(m for x in ok for m in x.get("avisos") or []))
+            if numeros and not raros:
+                avisos.append(("success", "Comprobado en Facebook: quedaron con el WhatsApp "
+                                          + ", ".join(f"+{n}" for n in numeros) + "."))
+            avisos += [("warning", m) for m in raros]
             avisos.append(("info", f"Pulsa **Recargar Facebook** ({donde}) para ver "
                                    "las copias con sus anuncios en la tabla."))
     # El conjunto se creó pero su anuncio no: sin este aviso la copia queda vacía sin que se note.
@@ -2924,12 +3005,13 @@ def _pop_duplicar(f):
                             value=4.0, step=1.0, key=f"dupp_{f['sub']}",
                             help="Se aplica al conjunto nuevo (si la campaña no es CBO).")
     activar = st.toggle("Activar copias de inmediato", value=False, key=f"dupa_{f['sub']}")
+    numeros, listo = _numero_copias(f, nivel, f"d_{f['sub']}")
     reutilizar = True
     dry = st.toggle("Solo comprobar (no crea nada)", value=False,
                     key=f"dupdry_{f['sub']}",
                     help="Facebook revisa la copia y dice si la aceptaría. No se crea nada.")
     if st.button("Duplicar ahora" if not dry else "Comprobar con Facebook", type="primary",
-                 key=f"dupbtn_{f['sub']}", use_container_width=True):
+                 key=f"dupbtn_{f['sub']}", use_container_width=True, disabled=not listo):
         nativo = presu / (f["rate_c"] or 1)
         with st.spinner(f"{'Comprobando con Facebook' if dry else 'Duplicando'} ({lbl})..."):
             res = fb.duplicar_objeto(nivel, obj_id, int(n), float(nativo),
@@ -2937,10 +3019,11 @@ def _pop_duplicar(f):
                                      cuenta_id=f.get("cuenta_id"),
                                      cuenta_nombre=f.get("cuenta_nombre"),
                                      reutilizar_post=bool(reutilizar), dry_run=bool(dry),
-                                     moneda=f.get("moneda"))
+                                     moneda=f.get("moneda"), numeros=numeros)
             revision = fb.revisar_duplicado(
                 nivel, obj_id, float(nativo), conexion_id=f.get("conexion_id"),
-                cuenta_id=f.get("cuenta_id"), moneda=f.get("moneda")) if dry else []
+                cuenta_id=f.get("cuenta_id"), moneda=f.get("moneda"),
+                numeros=numeros) if dry else []
         if dry:
             ok = res.get("exitosas", [])
             if res.get("error_global"):
@@ -6443,6 +6526,15 @@ def _dialog_crecer():
     st.warning("Esto cambia tu cuenta de Facebook ahora y puede gastar más dinero cada día."
                + ("" if a["encender"] or not a["copias"] else
                   " La copia queda apagada: no gasta hasta que la enciendas."))
+    if a["copias"]:
+        with st.spinner("Leyendo el número de WhatsApp del original…"):
+            leido = fb.leer_numeros("adset", a["adset_id"], a["conexion_id"])
+        numero = next((c["numero"] for c in leido["conjuntos"]), "")
+        if numero:
+            st.markdown(f"La copia quedará con el WhatsApp **+{numero}**, el del original.")
+        elif leido["error"] or leido["conjuntos"]:
+            st.warning("No se pudo leer el WhatsApp del original: **no se va a duplicar**. "
+                       "Hazlo con el botón Duplicar del conjunto y elige ahí el número.")
     if st.button("Sí, hacerlo en Facebook", type="primary", key="cr_ok", width="stretch"):
         with st.spinner("Cambiando en Facebook…"):
             r = crecer.hacer(a["id"], usuario=config.APP_USER)

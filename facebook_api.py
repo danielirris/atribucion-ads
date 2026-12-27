@@ -1741,6 +1741,174 @@ def _nombre_base_y_siguiente(api, campaign_id, nombre) -> tuple:
     return base, mayor + 1
 
 
+# --- El número de WhatsApp de las copias (v195) ---
+# Si un conjunto se crea sin número, Facebook pone el predeterminado de la página y la gente
+# le escribe a otro bot. Por eso el número va escrito al crear la copia (después Facebook ya no
+# deja cambiarlo) y se vuelve a leer. Siempre es el del conjunto ORIGEN o el que elija la
+# persona: nunca el del producto de FlujoChat.
+SIN_NUMERO = ("Facebook no dice qué número de WhatsApp usa «{}». Elige con cuál deben quedar "
+              "las copias.")
+
+
+class SinNumero(Exception):
+    """No se sabe con qué número debe quedar la copia: no se crea."""
+
+
+class NumeroDistinto(Exception):
+    """La copia se creó, pero con otro número."""
+
+
+def solo_digitos(numero) -> str:
+    return re.sub(r"\D", "", str(numero or ""))
+
+
+def mismo_numero(a, b) -> bool:
+    """México y Argentina se escriben con o sin el 1 / 9 de celular: es el mismo número."""
+    def llave(n):
+        n = solo_digitos(n)
+        return re.sub(r"^(52)1(?=\d{10}$)|^(54)9(?=\d{10}$)", lambda m: m[1] or m[2], n)
+    return bool(llave(a)) and llave(a) == llave(b)
+
+
+def _usa_whatsapp(src: dict) -> bool:
+    """Si el conjunto manda a WhatsApp. Los viejos no dicen el destino: con página y objetivo de
+    conversaciones se toman como de WhatsApp, para no copiar uno sin saber su número."""
+    destino = str(src.get("destination_type") or "").upper()
+    promo = _a_dict(src.get("promoted_object") or {})
+    if "WHATSAPP" in destino or promo.get("whatsapp_phone_number"):
+        return True
+    return (destino in ("", "UNDEFINED") and bool(promo.get("page_id"))
+            and src.get("optimization_goal") == "CONVERSATIONS")
+
+
+def _numero_de(api, src: dict) -> str:
+    """El número del conjunto, solo dígitos. Vacío si Facebook no lo entrega."""
+    promo = _a_dict(src.get("promoted_object") or {})
+    numero = solo_digitos(promo.get("whatsapp_phone_number"))
+    ident = promo.get("whats_app_business_phone_number_id")
+    if not numero and ident:            # algunos conjuntos solo traen el identificador
+        try:
+            r = api.call("GET", (str(ident),), params={"fields": "display_phone_number"}).json()
+            numero = solo_digitos(r.get("display_phone_number"))
+        except Exception:
+            _log("Facebook no deja leer el número a partir de su identificador.")
+    return numero
+
+
+def _con_numero(src: dict, numero: str, leido: str) -> dict:
+    """El origen con el número escrito. Todo lo demás de promoted_object queda igual."""
+    promo = dict(_a_dict(src.get("promoted_object") or {}))
+    if not mismo_numero(numero, leido):          # eligió otro: el identificador es del anterior
+        promo.pop("whats_app_business_phone_number_id", None)
+    promo["whatsapp_phone_number"] = numero
+    return {**src, "promoted_object": promo}
+
+
+def _preparar_origen(api, src: dict, numeros: dict) -> tuple:
+    """(origen listo para copiar, número esperado). El número es "" si no usa WhatsApp."""
+    if not _usa_whatsapp(src):
+        return src, ""
+    leido = _numero_de(api, src)
+    numero = solo_digitos(numeros.get(str(src.get("id") or ""))) or leido
+    if not numero:
+        raise SinNumero(SIN_NUMERO.format(src.get("name") or "el conjunto"))
+    return _con_numero(src, numero, leido), numero
+
+
+def _numero_de_copia(api, adset_id: str) -> str:
+    """Con qué número quedó la copia. Vacío si Facebook no lo dice."""
+    try:
+        return _numero_de(api, _a_dict(_con_backoff(
+            lambda: AdSet(adset_id, api=api).api_get(fields=["promoted_object"]))))
+    except Exception as e:
+        _log(f"No pude leer el número de la copia {adset_id}: {type(e).__name__}")
+        return ""
+
+
+def _comprobar_copia(api, adset_id: str, esperado: str) -> bool:
+    """True si quedó con el número esperado, False si Facebook no deja comprobarlo. Con otro
+    número lanza el error: la copia queda en pausa y sin anuncios."""
+    if not esperado:
+        return True
+    quedo = _numero_de_copia(api, adset_id)
+    if quedo and not mismo_numero(quedo, esperado):
+        raise NumeroDistinto(f"La copia quedó con el número +{quedo} en vez de +{esperado}. "
+                             f"Está en pausa y sin anuncios (ID {adset_id}). No se crearon más copias.")
+    return bool(quedo)
+
+
+def _origenes(api, nivel: str, obj_id: str) -> list:
+    """Los conjuntos que se van a copiar, con todos sus ajustes."""
+    campos = _ADSET_FIELDS + ["id"]
+    if nivel == "campaign":
+        return [_a_dict(x) for x in Campaign(obj_id, api=api).get_ad_sets(
+            fields=campos, params={"limit": 200})]
+    if nivel == "ad":
+        obj_id = _leer_ad_src(api, obj_id).get("adset_id")
+    src = _a_dict(AdSet(obj_id, api=api).api_get(fields=campos))
+    return [{**src, "id": str(src.get("id") or obj_id)}]
+
+
+def leer_numeros(nivel: str, obj_id: str, conexion_id: Optional[int] = None) -> dict:
+    """Con qué número quedarían las copias, sin crear nada: {"error", "conjuntos": [{"id",
+    "nombre", "page_id", "numero"}]}. Solo trae los conjuntos que mandan a WhatsApp."""
+    api = _api_para_conexion(conexion_id) if SDK_DISPONIBLE else None
+    if api is None or not obj_id:
+        return {"error": "No hay token para la conexión.", "conjuntos": []}
+    try:
+        return {"error": None, "conjuntos": [
+            {"id": str(s.get("id") or ""), "nombre": s.get("name") or "Conjunto",
+             "page_id": str(_a_dict(s.get("promoted_object") or {}).get("page_id") or ""),
+             "numero": _numero_de(api, s)}
+            for s in _origenes(api, nivel, obj_id) if _usa_whatsapp(s)]}
+    except FacebookRequestError as e:
+        return {"error": _fmt_fb_error(e), "conjuntos": []}
+    except Exception as e:
+        return {"error": f"No se pudo leer el original ({type(e).__name__}).", "conjuntos": []}
+
+
+def numeros_de_paginas(paginas, cuenta_id, conexion_id: Optional[int] = None) -> list:
+    """Números para elegir: el de cada página y los que ya usan otros conjuntos de la cuenta con
+    esas mismas páginas."""
+    api = _api_para_conexion(conexion_id) if SDK_DISPONIBLE else None
+    paginas, salida = {p for p in paginas if p}, []
+    if api is None or not paginas:
+        return []
+
+    def sumar(n):
+        n = solo_digitos(n)
+        if n and not any(mismo_numero(n, x) for x in salida):
+            salida.append(n)
+    try:
+        for x in AdAccount(_act_id(cuenta_id), api=api).get_ad_sets(
+                fields=["promoted_object"], params={"limit": 200}):
+            promo = _a_dict(_a_dict(x).get("promoted_object") or {})
+            if str(promo.get("page_id") or "") in paginas:
+                sumar(promo.get("whatsapp_phone_number"))
+    except Exception as e:
+        _log(f"No pude leer los números de otros conjuntos: {type(e).__name__}")
+    for p in paginas:
+        try:
+            sumar(api.call("GET", (p,), params={"fields": "whatsapp_number"}).json()
+                  .get("whatsapp_number"))
+        except Exception:
+            pass                        # el token puede no tener permiso sobre la página
+    return salida
+
+
+def _encender(clase, obj_id: str, api) -> Optional[str]:
+    """Enciende lo recién creado. Devuelve el motivo si Facebook no lo aceptó."""
+    try:
+        _con_backoff(lambda: clase(obj_id, api=api).api_update(params={"status": "ACTIVE"}))
+        return None
+    except FacebookRequestError as e:
+        return f"Quedó en pausa porque Facebook no la encendió: {_fmt_fb_error(e)}"
+
+
+SIN_COMPROBAR = ("Se pidió el número +{}, pero Facebook no deja comprobar con cuál quedó. "
+                 "Queda en pausa: revísalo en Facebook antes de encenderla.")
+
+
 def _crear_adset_manual(api, act: str, src: dict, presupuesto_nat=None,
                         status: str = "PAUSED", sufijo: str = "— copia",
                         dry_run: bool = False, moneda=None, nombre: Optional[str] = None,
@@ -1938,7 +2106,7 @@ _CAMPAIGN_FIELDS = ["name", "objective", "status", "special_ad_categories", "buy
 
 def revisar_duplicado(nivel: str, obj_id: str, presupuesto: float,
                       conexion_id: Optional[int] = None, cuenta_id: Optional[str] = None,
-                      moneda=None) -> list:
+                      moneda=None, numeros: Optional[dict] = None) -> list:
     """Le pregunta a Facebook si aceptaría la copia, SIN crear nada. Devuelve
     [{"que", "ok", "error"}]. Los conjuntos y anuncios se revisan contra la campaña y el
     conjunto originales, porque los nuevos todavía no existen."""
@@ -1961,6 +2129,11 @@ def revisar_duplicado(nivel: str, obj_id: str, presupuesto: float,
             api, act, nombre, adset_id, creative_id, validar=True))
 
     def conjunto(src, adset_id, monto):
+        try:
+            src, _ = _preparar_origen(api, {**src, "id": adset_id}, numeros or {})
+        except SinNumero as e:
+            salida.append({"que": "Número", "ok": False, "error": str(e)})
+            return
         probar(f"Conjunto {src.get('name') or adset_id}", lambda: _crear_adset_manual(
             api, act, src, monto, moneda=moneda, nombre=src.get("name"), validar=True))
         for a in _ads_de_adset(api, adset_id):
@@ -1995,8 +2168,12 @@ def _anotar_duplicado(nivel, obj_id, cuenta_nombre, pedidas, res) -> None:
     motivos += [x.get("error") for x in res.get("fallidas") or []]
     for x in res.get("exitosas") or []:
         motivos += [f"anuncio sin copiar: {m}" for m in x.get("anuncios_fallidos") or []]
+        motivos += x.get("avisos") or []
     motivos = list(dict.fromkeys(str(m) for m in motivos if m))
     texto = f"{ok} de {pedidas} copias creadas"
+    numeros = list(dict.fromkeys(n for x in res.get("exitosas") or [] for n in x.get("numeros") or []))
+    if numeros:
+        texto += ". WhatsApp: " + ", ".join(f"+{n}" for n in numeros)
     if motivos:
         texto += ". Motivo: " + " | ".join(motivos)
         _log(f"⚠ Duplicar {nivel} {obj_id}: {texto}")
@@ -2015,10 +2192,12 @@ def _anotar_duplicado(nivel, obj_id, cuenta_nombre, pedidas, res) -> None:
 def duplicar_objeto(nivel: str, obj_id: str, num_copias: int, presupuesto: float,
                     activar: bool = False, conexion_id: Optional[int] = None,
                     cuenta_id: Optional[str] = None, cuenta_nombre: Optional[str] = None,
-                    reutilizar_post: bool = True, dry_run: bool = False, moneda=None) -> dict:
-    """Duplica (`_duplicar`) y anota el resultado en la bitácora."""
+                    reutilizar_post: bool = True, dry_run: bool = False, moneda=None,
+                    numeros: Optional[dict] = None) -> dict:
+    """Duplica (`_duplicar`) y anota el resultado en la bitácora. `numeros`: el WhatsApp elegido
+    para cada conjunto origen {adset_id: número}; sin él se usa el que tenga el original."""
     res = _duplicar(nivel, obj_id, num_copias, presupuesto, activar, conexion_id, cuenta_id,
-                    cuenta_nombre, reutilizar_post, dry_run, moneda)
+                    cuenta_nombre, reutilizar_post, dry_run, moneda, numeros or {})
     if not dry_run:
         _anotar_duplicado(nivel, obj_id, cuenta_nombre, max(1, min(int(num_copias), 10)), res)
     return res
@@ -2027,12 +2206,14 @@ def duplicar_objeto(nivel: str, obj_id: str, num_copias: int, presupuesto: float
 def _duplicar(nivel: str, obj_id: str, num_copias: int, presupuesto: float,
               activar: bool = False, conexion_id: Optional[int] = None,
               cuenta_id: Optional[str] = None, cuenta_nombre: Optional[str] = None,
-              reutilizar_post: bool = True, dry_run: bool = False, moneda=None) -> dict:
+              reutilizar_post: bool = True, dry_run: bool = False, moneda=None,
+              numeros: Optional[dict] = None) -> dict:
     """Duplica de forma MANUAL (sin /copies) según el NIVEL de la vista:
       - 'ad'       → duplica el ANUNCIO reutilizando el creative (prueba social).
       - 'adset'    → reconstruye el CONJUNTO + recrea sus anuncios (mismos creativos).
       - 'campaign' → reconstruye la CAMPAÑA + sus conjuntos + sus anuncios.
-    Todo en la MISMA cuenta publicitaria y PAUSADO (salvo activar=True).
+    Todo en la MISMA cuenta publicitaria y PAUSADO. Con activar=True se enciende al final,
+    solo si se comprobó que cada conjunto quedó con el número de WhatsApp del original.
     """
     if nivel == "ad":
         return duplicar_anuncio(obj_id, num_copias, presupuesto, activar, conexion_id,
@@ -2053,7 +2234,6 @@ def _duplicar(nivel: str, obj_id: str, num_copias: int, presupuesto: float,
 
     act = _act_id(cuenta_id)
     num_copias = max(1, min(int(num_copias), 10))
-    status = "ACTIVE" if activar else "PAUSED"
     etiqueta = "conjunto" if nivel == "adset" else "campaña"
 
     # Conjuntos: las copias se llaman "Nombre [n]" siguiendo la numeración que ya haya.
@@ -2076,52 +2256,68 @@ def _duplicar(nivel: str, obj_id: str, num_copias: int, presupuesto: float,
                   "cuenta_pais": orig.get("cuenta_pais"),
                   "fecha_creacion": db.a_texto(db.ahora())}
 
+    def copiar_anuncios(src_adset_id, nuevo_id, nombre, camp_id, camp_nombre, es_cbo, encendido):
+        """Recrea los anuncios del origen dentro del conjunto nuevo: (creados, motivos)."""
+        creados, fallos = 0, []
+        st = "ACTIVE" if encendido else "PAUSED"
+        for a in _ads_de_adset(api, src_adset_id):
+            try:
+                nid = _a_dict(_crear_ad_manual(api, act, a["name"], nuevo_id, a["creative_id"],
+                                               st)).get("id")
+                creados += 1
+                db.upsert_anuncio(nid, a["name"], adset_id=nuevo_id, activo=1 if encendido else 0,
+                                  effective_status=st, conexion_id=conexion_id,
+                                  cuenta_id=cuenta_id, cuenta_nombre=cuenta_nombre,
+                                  adset_nombre=nombre, campaign_id=camp_id,
+                                  campaign_nombre=camp_nombre,
+                                  budget_nivel="campaign" if es_cbo else "adset",
+                                  budget_obj_id=camp_id if es_cbo else nuevo_id, **extra_orig)
+                db.abrir_periodo(nid, float(presupuesto))
+            except FacebookRequestError as e:
+                fallos.append(_fmt_fb_error(e))
+        return creados, fallos
+
     for i in range(1, num_copias + 1):
         try:
             if nivel == "adset":
-                src = _a_dict(AdSet(obj_id, api=api).api_get(fields=_ADSET_FIELDS))
-                ads_src = _ads_de_adset(api, obj_id)
+                src, numero = _preparar_origen(api, _origenes(api, nivel, obj_id)[0], numeros or {})
                 nombre_conj = (f"{base_nombre} [{siguiente + i - 1}]" if base_nombre
                                else f"{src.get('name') or 'Conjunto'} — copia {i}")[:390]
+                # Siempre en pausa: se enciende después de comprobar el número.
                 nuevo_adset = _crear_adset_manual(
-                    api, act, src, presupuesto, status, dry_run=dry_run,
+                    api, act, src, presupuesto, "PAUSED", dry_run=dry_run,
                     moneda=moneda, nombre=nombre_conj)
                 if dry_run:
                     resultado["exitosas"].append({"nivel": "adset", "dry_run": nuevo_adset,
-                                                  "anuncios_a_recrear": len(ads_src)})
+                                                  "anuncios_a_recrear": len(_ads_de_adset(api, obj_id))})
                     continue
                 nuevo_adset_id = _a_dict(nuevo_adset).get("id")
                 if not nuevo_adset_id:
                     raise RuntimeError("No se pudo crear el conjunto nuevo.")
+                comprobado = _comprobar_copia(api, nuevo_adset_id, numero)
+                avisos = [] if comprobado else [SIN_COMPROBAR.format(numero)]
+                encendido = bool(activar and comprobado)
+                if encendido:
+                    motivo = _encender(AdSet, nuevo_adset_id, api)
+                    if motivo:
+                        encendido, avisos = False, [motivo]
                 camp_id = src.get("campaign_id")
-                es_cbo = _campaign_es_cbo(api, camp_id)
-                creados, fallos_ad = 0, []
-                for a in ads_src:
-                    try:
-                        nad = _crear_ad_manual(api, act, a['name'],
-                                               nuevo_adset_id, a["creative_id"], status)
-                        nid = _a_dict(nad).get("id")
-                        creados += 1
-                        db.upsert_anuncio(nid, a['name'],
-                                          adset_id=nuevo_adset_id, activo=1 if activar else 0,
-                                          effective_status=status, conexion_id=conexion_id,
-                                          cuenta_id=cuenta_id, cuenta_nombre=cuenta_nombre,
-                                          adset_nombre=nombre_conj, campaign_id=camp_id,
-                                          campaign_nombre=orig.get("campaign_nombre"),
-                                          budget_nivel="campaign" if es_cbo else "adset",
-                                          budget_obj_id=camp_id if es_cbo else nuevo_adset_id,
-                                          **extra_orig)
-                        db.abrir_periodo(nid, float(presupuesto))
-                    except FacebookRequestError as e:
-                        fallos_ad.append(_fmt_fb_error(e))
+                creados, fallos_ad = copiar_anuncios(
+                    obj_id, nuevo_adset_id, nombre_conj, camp_id, orig.get("campaign_nombre"),
+                    _campaign_es_cbo(api, camp_id), encendido)
                 resultado["exitosas"].append({"id": nuevo_adset_id, "nivel": "adset",
                                               "anuncios_creados": creados,
-                                              "anuncios_fallidos": fallos_ad})
+                                              "anuncios_fallidos": fallos_ad, "avisos": avisos,
+                                              "encendida": encendido,
+                                              "numeros": [numero] if numero else []})
                 _log(f"Conjunto duplicado (manual): {nuevo_adset_id} · {creados} anuncios.")
             else:  # campaign
                 c = _a_dict(Campaign(obj_id, api=api).api_get(fields=_CAMPAIGN_FIELDS))
-                cp = _params_campana(c, f"{c.get('name') or 'Campaña'} — copia {i}", status)
+                cp = _params_campana(c, f"{c.get('name') or 'Campaña'} — copia {i}", "PAUSED")
                 es_cbo = bool(c.get("daily_budget") or c.get("lifetime_budget"))
+                # Los números se leen ANTES: si falta uno, no se alcanza a crear la campaña.
+                fuentes = [_preparar_origen(api, x, numeros or {})
+                           for x in _origenes(api, nivel, obj_id)]
                 if dry_run:
                     resultado["exitosas"].append({"nivel": "campaign", "dry_run": cp})
                     continue
@@ -2129,40 +2325,43 @@ def _duplicar(nivel: str, obj_id: str, num_copias: int, presupuesto: float,
                 nueva_camp_id = _a_dict(nueva_camp).get("id")
                 if not nueva_camp_id:
                     raise RuntimeError("No se pudo crear la campaña nueva.")
-                conjuntos, fallos_ad = 0, []
-                for asrc_obj in Campaign(obj_id, api=api).get_ad_sets(fields=_ADSET_FIELDS + ["id"]):
-                    asrc = _a_dict(asrc_obj)
-                    src_adset_id = str(asrc.get("id") or "")
-                    asrc["campaign_id"] = nueva_camp_id   # colgar de la nueva campaña
+                nuevos, avisos, fallos_ad = [], [], []
+                for asrc, numero in fuentes:
                     nombre_as = f"{asrc.get('name') or 'Conjunto'} — copia"[:390]
-                    nuevo_as = _crear_adset_manual(api, act, asrc,
-                                                   None if es_cbo else presupuesto, status,
-                                                   moneda=moneda, nombre=nombre_as)
-                    nuevo_as_id = _a_dict(nuevo_as).get("id")
+                    nuevo_as_id = _a_dict(_crear_adset_manual(
+                        api, act, {**asrc, "campaign_id": nueva_camp_id},
+                        None if es_cbo else presupuesto, "PAUSED",
+                        moneda=moneda, nombre=nombre_as)).get("id")
                     if not nuevo_as_id:
+                        avisos.append(f"Facebook no creó el conjunto «{nombre_as}».")
                         continue
-                    conjuntos += 1
-                    for a in _ads_de_adset(api, src_adset_id):
-                        try:
-                            nad = _crear_ad_manual(api, act, a['name'],
-                                                   nuevo_as_id, a["creative_id"], status)
-                            nid = _a_dict(nad).get("id")
-                            db.upsert_anuncio(nid, a['name'], adset_id=nuevo_as_id,
-                                              activo=1 if activar else 0, effective_status=status,
-                                              conexion_id=conexion_id, cuenta_id=cuenta_id,
-                                              cuenta_nombre=cuenta_nombre,
-                                              adset_nombre=nombre_as, campaign_id=nueva_camp_id,
-                                              campaign_nombre=cp["name"],
-                                              budget_nivel="campaign" if es_cbo else "adset",
-                                              budget_obj_id=nueva_camp_id if es_cbo else nuevo_as_id,
-                                              **extra_orig)
-                            db.abrir_periodo(nid, float(presupuesto))
-                        except FacebookRequestError as e:
-                            fallos_ad.append(_fmt_fb_error(e))
-                resultado["exitosas"].append({"id": nueva_camp_id, "nivel": "campaign",
-                                              "conjuntos_creados": conjuntos,
-                                              "anuncios_fallidos": fallos_ad})
-                _log(f"Campaña duplicada (manual): {nueva_camp_id} · {conjuntos} conjuntos.")
+                    if not _comprobar_copia(api, nuevo_as_id, numero):
+                        avisos.append(SIN_COMPROBAR.format(numero))
+                    nuevos.append((str(asrc.get("id") or ""), nuevo_as_id, nombre_as))
+                # Todavía no hay anuncios: encender aquí no gasta nada.
+                encendido = bool(activar and nuevos and not avisos)
+                if encendido:
+                    pendientes = [(AdSet, x[1]) for x in nuevos] + [(Campaign, nueva_camp_id)]
+                    for clase, ident in pendientes:
+                        motivo = _encender(clase, ident, api)
+                        if motivo:
+                            encendido, avisos = False, avisos + [motivo]
+                            break
+                for src_id, nuevo_as_id, nombre_as in nuevos:
+                    fallos_ad += copiar_anuncios(src_id, nuevo_as_id, nombre_as, nueva_camp_id,
+                                                 cp["name"], es_cbo, encendido)[1]
+                resultado["exitosas"].append({
+                    "id": nueva_camp_id, "nivel": "campaign", "conjuntos_creados": len(nuevos),
+                    "anuncios_fallidos": fallos_ad, "avisos": list(dict.fromkeys(avisos)),
+                    "encendida": encendido,
+                    "numeros": list(dict.fromkeys(n for _, n in fuentes if n))})
+                _log(f"Campaña duplicada (manual): {nueva_camp_id} · {len(nuevos)} conjuntos.")
+        except (SinNumero, NumeroDistinto) as e:
+            # Sin número o con otro: repetirlo daría lo mismo. No se crean más copias.
+            resultado["error_global"] = str(e) + (
+                " La campaña nueva también quedó en pausa."
+                if nivel == "campaign" and isinstance(e, NumeroDistinto) else "")
+            break
         except FacebookRequestError as e:
             resultado["fallidas"].append({"nombre": f"{etiqueta} {i}", "error": _fmt_fb_error(e)})
         except Exception as e:

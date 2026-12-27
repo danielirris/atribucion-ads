@@ -326,10 +326,12 @@ def hacer(accion_id: int, usuario: str = "") -> dict:
                                    moneda=a["moneda"])
             ids = [str(x["id"]) for x in r["exitosas"] if x.get("id")]
             db.actualizar_accion_crecer(accion_id, {"copias_ids": json.dumps(ids)})
-            if ids:
-                n = len(ids)
-                partes.append(f"{n} copia{'s' if n != 1 else ''} "
-                              f"{'encendida' if a['encender'] else 'apagada'}{'s' if n != 1 else ''}.")
+            # Solo se encienden las que se comprobó que quedaron con el WhatsApp del original.
+            for encendidas, que in ((True, "encendida"), (False, "apagada")):
+                n = sum(bool(x.get("encendida")) is encendidas for x in r["exitosas"] if x.get("id"))
+                if n:
+                    partes.append(f"{n} copia{'s' if n != 1 else ''} {que}{'s' if n != 1 else ''}.")
+            partes += list(dict.fromkeys(m for x in r["exitosas"] for m in x.get("avisos") or []))
             motivos = [r["error_global"]] if r["error_global"] else [f["error"] for f in r["fallidas"]]
             motivos += [e for x in r["exitosas"] for e in x.get("anuncios_fallidos") or []]
             if motivos:
