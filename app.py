@@ -40,6 +40,7 @@ import vista_horarias
 import gsheets as gs
 import horarias
 import numeros
+import parejas
 import reglas
 import servicios as servicios_fondo
 import productos as catalogo
@@ -62,7 +63,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v203 · 2026-12-28"
+APP_VERSION = "v204 · 2026-12-28"
 
 # Límites para pintar las filas y para avisar al duplicar. Se cambian en Configuración →
 # Límites y colores; estos son los que trae la app. Montos en US$.
@@ -2875,6 +2876,9 @@ def _elegir_numero(f, paginas, clave, candidatos=()) -> str:
     for n in (*candidatos, *st.session_state[guardado], *conectados):
         if n and not any(fb.mismo_numero(n, x) for x in opciones):
             opciones.append(n)
+    regla = parejas.de(f.get("conexion_id"))
+    if regla:                            # solo los que tienen página oficial en este perfil
+        opciones = [n for n in opciones if any(parejas.mismo(n, p["numero"]) for p in regla["parejas"])]
 
     def etiqueta(n):
         x = next((v for k, v in conectados.items() if fb.mismo_numero(k, n)), None)
@@ -2905,6 +2909,29 @@ def _numero_y_producto(numero) -> str:
 
 
 def _numero_copias(f, nivel, clave) -> tuple:
+    """El número de las copias y, si el Business tiene parejas, la página que le toca a ese número."""
+    elegidos, listo = _numero_de_las_copias(f, nivel, clave)
+    previo = st.session_state.get(f"dupleido_{clave}")
+    conjuntos = previo[1]["conjuntos"] if previo else []
+    con = f.get("conexion_id")
+    if nivel == "ad":                    # el conjunto ya existe: su página no se puede cambiar
+        c = conjuntos[0] if conjuntos else None
+        if c and c["numero"] and parejas.de(con):
+            avisos, puede = fb.paginas_de_copias(conjuntos, {c["id"]: c["numero"]}, con)
+            if puede and any(tipo == "warning" for tipo, _ in avisos):
+                avisos, puede = [("error", "El conjunto usa una página que no es la de su número. Duplica el conjunto "
+                                           "completo: la copia sale en la página correcta.")], False
+            listo = listo and puede
+            for tipo, texto in avisos:
+                getattr(st, tipo)(texto)
+        return elegidos, listo
+    avisos, puede = fb.paginas_de_copias(conjuntos, elegidos, con)
+    for tipo, texto in avisos:
+        getattr(st, tipo)(texto)
+    return elegidos, listo and puede
+
+
+def _numero_de_las_copias(f, nivel, clave) -> tuple:
     """Muestra con qué WhatsApp quedarán las copias. Devuelve ({conjunto: número}, se puede crear).
     El número sale del conjunto original en Facebook, nunca del producto de FlujoChat."""
     obj, guardado = f.get("status_obj_id"), f"dupleido_{clave}"
@@ -4269,6 +4296,39 @@ def _guardar_conexion_probada(alias: str, token: str, app_id: str, app_secret: s
     return True
 
 
+def _parejas_de_conexion(c):
+    """La página de Facebook con la que sale cada número de este Business."""
+    regla = parejas.de(c["id"])
+    n = len(regla.get("parejas", []))
+    with st.expander(f"Página de cada número ({n} pareja{'s' if n != 1 else ''})" if regla
+                     else "Página de cada número (sin definir)"):
+        st.caption("Una pareja por línea. Al duplicar se usa siempre la página del número, y FlujoChat lo respeta al "
+                   "crear campañas. Un número sin pareja no se puede usar. Si la dejas vacía, no hay restricción.")
+        with st.form(f"form_parejas_{c['id']}"):
+            texto = st.text_area("Número → página", value=regla.get("texto", ""), height=140, placeholder=(
+                "3001234567 → Nombre de la página (123456789)\nOtra página (987654321) → sin número"))
+            if st.form_submit_button("Guardar parejas", type="primary"):
+                datos = parejas.leer_texto(texto)
+                faltan = datos["errores"]
+                if texto.strip() and not (datos["parejas"] or datos["vetadas"]):
+                    faltan = faltan or ["No encontré ninguna pareja. Escribe una por línea, con una flecha →."]
+                if not faltan and any(not x["pagina_id"] for x in datos["parejas"] + datos["vetadas"]):
+                    paginas = fb.paginas_de_la_clave(c["id"])
+                    faltan = (["Facebook no contestó qué páginas ve esta clave. Prueba otra vez."] if paginas is None
+                              else parejas.completar(datos, paginas))
+                elif not faltan:
+                    faltan = parejas.completar(datos, [])
+                if faltan:
+                    st.error("No se guardó. " + " ".join(faltan))
+                else:
+                    parejas.guardar(c["id"], texto, datos)
+                    st.success("Guardado. FlujoChat lo recibe en la próxima revisión.")
+        for p in regla.get("parejas", []):
+            st.caption(f"***{p['numero'][-4:]} → {_md(p['pagina'] or p['pagina_id'])} ({p['pagina_id']})")
+        for p in regla.get("vetadas", []):
+            st.caption(f"{_md(p['pagina'] or p['pagina_id'])} ({p['pagina_id']}): no se usa")
+
+
 def seccion_conexiones():
     st.header("Business conectados")
     st.caption("Un registro por cada **Business Manager**, con la **app de Meta que creaste "
@@ -4330,6 +4390,8 @@ def seccion_conexiones():
                                                        e_app_id.strip(), n_secret, c["id"]):
                             time.sleep(1.0)
                             st.rerun()
+
+            _parejas_de_conexion(c)
 
     st.subheader("Conectar un Business")
     with st.form("form_conexion", clear_on_submit=False):

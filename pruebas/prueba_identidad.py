@@ -10,6 +10,7 @@ os.environ["STORAGE_ROOT"] = tempfile.mkdtemp()
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import db                          # noqa: E402
 import facebook_api as fb          # noqa: E402
+import parejas                     # noqa: E402
 import requests                    # noqa: E402
 
 db.init_db()
@@ -42,8 +43,8 @@ def contesta(metodo, ruta, params, clave):
             return 200, {"id": "pbia9"}
         return 200, {"data": [{"id": MUNDO["ident"]}] if MUNDO["ident"] else []}
     assert clave == CLAVE, "la clave de la página solo sirve para su identidad"
-    if ruta == "77":
-        return (200, {"id": "77", "access_token": CLAVE_PAG}) if MUNDO["pagina_ok"] else error(10, "No")
+    if ruta in ("77", "88"):
+        return (200, {"id": ruta, "access_token": CLAVE_PAG}) if MUNDO["pagina_ok"] else error(10, "No")
     if metodo == "POST":
         return 200, {"id": f"n{len(POSTS)}", "success": True}
     if ruta == "s1/ads":
@@ -62,7 +63,9 @@ def contesta(metodo, ruta, params, clave):
         return 200, {"data": []}
     return 200, {"id": ruta, "name": "Conjunto", "campaign_id": "c1", "daily_budget": "500",
                  "destination_type": "WHATSAPP", "targeting": {"geo_locations": {"countries": ["CO"]}},
-                 "promoted_object": {"page_id": "77", "whatsapp_phone_number": "573000004001"}}
+                 "promoted_object": {"page_id": next((c["promoted_object"]["page_id"] for q, c in POSTS if q == "act_1/adsets"
+                                                      and ruta != "s1"), MUNDO.get("pagina", "77")),
+                                     "whatsapp_phone_number": "573000004001"}}
 
 
 class Resp:
@@ -154,6 +157,62 @@ r = copiar()
 caso("Y al repetirla no crea los anuncios otra vez", r["estado"] == "lista" and len(creados()) == 2, (r, creados()))
 bit = json.dumps([dict(x) for x in db.filas("SELECT * FROM bitacora")], default=str)
 caso("Ninguna clave en registros ni en la bitácora", not any(k in t for k in (CLAVE, CLAVE_PAG) for t in REGISTRO + [bit]))
+
+# --- Parejas: cada número con su página oficial
+LISTA = """Pareja oficial número → página para el perfil UNO (solo este):
+3000004001 → Velas Ana (88000)
+3000004002 → velas luz
+Página vieja (77000) → sin número, no usar para anuncios."""
+datos = parejas.leer_texto(LISTA)
+sin = parejas.completar(datos, [{"id": "99", "name": "Velas Luz"}, {"id": "5", "name": "Otra"}])
+caso("Entiende la lista tal cual y busca por nombre la que no trae identificador", not datos["errores"] and not sin
+     and [(p["numero"], p["pagina_id"]) for p in datos["parejas"]] == [("3000004001", "88000"), ("3000004002", "99")]
+     and datos["vetadas"][0]["pagina_id"] == "77000", (datos, sin))
+malos = parejas.leer_texto("300 → X\n3000004001 → A (12345)\n+57 3000004001 → B (12346)")
+caso("Avisa de un número incompleto o repetido", len(malos["errores"]) == 2, malos)
+caso("Avisa si la clave no ve esa página", len(parejas.completar(parejas.leer_texto("3000004009 → Nadie"), [])) == 1)
+datos["parejas"][0]["pagina_id"], datos["vetadas"][0]["pagina_id"] = "88", "77"     # las del Facebook inventado
+parejas.guardar(1, LISTA, datos)
+
+
+def paginas_puestas():
+    return [c["promoted_object"]["page_id"] for q, c in POSTS if q == "act_1/adsets"]
+
+
+mundo(NORMAL); r = duplicar(activar=True)
+spec = creados()[0].get("object_story_spec") or {}
+caso("Original en otra página: conjunto y anuncio salen en la oficial", paginas_puestas() == ["88"] and spec.get("page_id") == "88"
+     and spec.get("instagram_user_id") == "pbia9" and spec["video_data"]["video_id"] == "v1" and "77" not in json.dumps(creados()), (r, creados()))
+caso("Y avisa que empieza sin «me gusta»", any("estaba en otra página" in a for a in r["exitosas"][0]["avisos"]), r)
+OFICIAL = {**NORMAL, "effective_object_story_id": "88_5", "object_story_spec": {**NORMAL["object_story_spec"], "page_id": "88"}}
+mundo(OFICIAL, pagina="88"); r = duplicar()
+caso("Original ya en la oficial: conserva la publicación", paginas_puestas() == ["88"] and creados()[0].get("object_story_id") == "88_5", creados())
+mundo(NORMAL); r = duplicar(numeros={"s1": "573000004009"})
+caso("Un número sin pareja no crea nada", not POSTS and "no tiene una página asignada" in (r["error_global"] or ""), (r, POSTS))
+mundo(NORMAL); r = duplicar("ad", "a0")
+caso("Anuncio suelto en un conjunto con otra página: no se crea y dice qué hacer", not POSTS and "Duplica el conjunto completo" in (r["error_global"] or ""), r)
+mundo(OFICIAL, pagina="88"); r = duplicar("ad", "a0")
+caso("Anuncio suelto en la página oficial: se crea", len(creados()) == 1 and creados()[0].get("object_story_id") == "88_5", r)
+mundo({k: v for k, v in NORMAL.items() if k != "object_story_spec"}); r = duplicar()
+caso("Una publicación ya hecha en otra página no se puede pasar: no crea nada", not POSTS and "no se puede pasar" in (r["error_global"] or ""), r)
+mundo(NORMAL); r = copiar()
+caso("La copia de las reglas también sale en la oficial", r["estado"] == "lista" and paginas_puestas() == ["88"]
+     and creados()[0]["object_story_spec"]["page_id"] == "88", (r, creados()))
+r = copiar()
+caso("Y al repetirla no la duplica", r["estado"] == "lista" and len(creados()) == 1, (r, creados()))
+C = [{"id": "s1", "page_id": "77"}]
+av, puede = fb.paginas_de_copias(C, {"s1": "573000004001"}, 1)
+caso("La ventana avisa el cambio de página antes de crear", puede and av[0][0] == "warning" and "Velas Ana" in av[0][1], av)
+av, puede = fb.paginas_de_copias(C, {"s1": "573000004009"}, 1)
+caso("Y no deja seguir con un número sin pareja", not puede and av[0][0] == "error", av)
+db.ejecutar("INSERT INTO conexiones (id, alias, app_id, app_secret, token, activo) VALUES (2, 'Dos', '1', 's', ?, 1)", [CLAVE])
+mundo(NORMAL); r = fb.duplicar_objeto("adset", "s1", 1, 5.0, conexion_id=2, cuenta_id="act_1", cuenta_nombre="C", moneda="USD")
+caso("Otro perfil sin parejas sigue igual que antes", paginas_puestas() == ["77"] and creados() == [MISMA], (r, creados()))
+fc = parejas.para_flujochat()
+caso("FlujoChat recibe la lista, sin claves", len(fc) == 1 and fc[0]["parejas"][0]["paginaId"] == "88"
+     and CLAVE not in json.dumps(fc) and "texto" not in json.dumps(fc), fc)
+parejas.guardar(1, "", parejas.leer_texto(""))
+caso("Lista vacía: sin restricción", parejas.de(1) == {} and parejas.pagina_de({}, "1") is None)
 
 print(f"\n{sum(BIEN)} de {len(BIEN)}")
 sys.exit(not all(BIEN))

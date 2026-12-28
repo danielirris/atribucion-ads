@@ -1,9 +1,10 @@
 """
-revisar_permisos.py — a qué puede entrar cada clave de Meta guardada (v203)
+revisar_permisos.py — a qué puede entrar cada clave de Meta guardada (v204)
 
 Se corre a mano en la consola del servicio de anuncios:
     python revisar_permisos.py            todas las claves
     python revisar_permisos.py Diana      solo las que lleven ese nombre
+    python revisar_permisos.py Diana --cuenta "CP #5"      solo esa cuenta publicitaria
 
 Solo lee o pregunta con `validate_only`: no crea, no cambia, no prende ni apaga nada. Las claves nunca se
 muestran. Los números de WhatsApp los da FlujoChat, que los lee con la clave de WhatsApp de cada canal: la
@@ -16,30 +17,47 @@ from urllib.parse import quote, unquote
 import config
 import flujochat_source
 import identidad
+import parejas
 V = 'https://graph.facebook.com/v27.0/'
 class Quieto(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a): return None
 RED = urllib.request.build_opener(Quieto)
 # 1. Claves guardadas, sin repetir. La base se abre en solo lectura. Las claves nunca se imprimen.
 db = sqlite3.connect('file:' + quote(config.DB_PATH) + '?mode=ro', uri=True)
-perfiles, conocidos = {}, {}
+perfiles, conocidos, REGLAS = {}, {}, {}
 for i, alias, tok, sec, act in db.execute('select id, alias, token, app_secret, activo from conexiones'):
     if (tok or '').strip():
         x = perfiles.setdefault(tok.strip(), [(sec or config.APP_SECRET or '').strip(), []])
         x[1].append((alias or 'Conexión %s' % i) + ('' if act else ' (apagada)'))
+        try: guardado = db.execute('select valor from config_kv where clave = ?', (parejas.CLAVE,)).fetchone()
+        except sqlite3.Error: guardado = None
+        regla = parejas.de_guardado(guardado and guardado[0], i)
+        if regla: REGLAS[tok.strip()] = regla
 try: conocidos = {a: (n, f) for a, n, f in db.execute('select adset_id, numero, fuente from wa_conjuntos') if n and n != 'no'}
 except sqlite3.Error: pass
 db.close()
 if config.ACCESS_TOKEN: perfiles.setdefault(config.ACCESS_TOKEN.strip(), [(config.APP_SECRET or '').strip(), []])[1].append('del servidor')
-SOLO = ' '.join(sys.argv[1:]).strip().lower()
+ARGS, CUENTA = sys.argv[1:], ''
+if '--cuenta' in ARGS:
+    donde = ARGS.index('--cuenta')
+    ARGS, CUENTA = ARGS[:donde], ' '.join(ARGS[donde + 1:]).strip().lower()
+SOLO = ' '.join(ARGS).strip().lower()
 if SOLO: perfiles = {t: x for t, x in perfiles.items() if any(SOLO in a.lower() for a in x[1])}
 SECRETOS = [s for t, (s2, _) in perfiles.items() for s in (t, s2) if s]
 def tapa(m):
     for s in SECRETOS: m = m.replace(s, '***')
     return re.sub(r'\bEA[A-Za-z0-9]{12,}', '***', m)
 # 2. Meta: leer, o preguntar con validate_only. Cualquier otro envío se detiene aquí.
-ALTO, ESPERA = [], 31
+ALTO, ESPERA, ESPERA_LIMITE = [], 31, 150
+LIMITE = ('[4]', '[4/', '[17]', '[17/', '[32]', '[80000', '[80003', '[80004')      # Meta pide bajar el ritmo
 def pide(t, ruta, cuerpo=None):
+    r = una_vez(t, ruta, cuerpo)
+    for _ in range(2):
+        if not str(r.get('mal')).startswith(LIMITE): break
+        time.sleep(ESPERA_LIMITE)
+        r = una_vez(t, ruta, cuerpo)
+    return r
+def una_vez(t, ruta, cuerpo):
     if ALTO: return {'mal': 'revisión detenida'}
     if cuerpo is not None and cuerpo.get('execution_options') != ['validate_only']: raise SystemExit('ENVÍO SIN validate_only: NO SE HIZO')
     tok, sec = t
@@ -57,7 +75,7 @@ def pide(t, ruta, cuerpo=None):
         return j
     m = ': '.join(x for x in (e.get('error_user_title'), e.get('error_user_msg') or e.get('message')) if x)
     c = str(e.get('code')) + ('/%s' % e['error_subcode'] if e.get('error_subcode') else '')
-    return {'mal': '[%s] %s' % (c, tapa(m)[:260])}
+    return {'mal': '[%s] %s (fbtrace_id %s)' % (c, tapa(m)[:900], e.get('fbtrace_id') or 'no vino')}
 def valida(t, ruta, **c):
     r = pide(t, ruta, dict(c, execution_options=['validate_only']))
     if '[613' in str(r.get('mal')):      # Meta acepta un cambio cada 30 segundos
@@ -84,7 +102,7 @@ BASE = 'fields=id,name,currency,account_status,disable_reason,min_daily_budget,b
 PROMO = 'promoted_object{page_id,whatsapp_phone_number,whats_app_business_phone_number_id,pixel_id,custom_event_type}'
 ENLACE = re.compile(r'(?:phone=|wa\.me/)[+\s]*(\d{8,15})')
 def revisar(t, a, via, paginas, visto):
-    out, act = [], a['id']
+    out, act, regla = [], a['id'], REGLAS.get(t[0]) or {}
     di = lambda k, v: out.append('%s: %s' % (k, v))
     out.append('* %s | %s | %s | %s | %s (motivo %s) | vía %s' % (a.get('name'), act, (a.get('business') or {}).get('name') or 'sin portafolio',
         a.get('currency'), ESTADO.get(a.get('account_status'), a.get('account_status')), a.get('disable_reason') or 0, ' + '.join(dict.fromkeys(via))))
@@ -131,8 +149,8 @@ def revisar(t, a, via, paginas, visto):
         per = ('puede anunciar' if 'ADVERTISE' in (q.get('tasks') or []) else 'SIN permiso de anunciar') if q else 'NO ASIGNADA'
         w = ver(i, 'whatsapp_number')
         wa_pag[i] = num(w.get('whatsapp_number'))
-        r, (ident, mal_ig) = 'sin anuncio para probar', suya(i)
-        if suyos:
+        r, (ident, mal_ig) = 'abajo, por pareja' if regla else 'sin anuncio para probar', suya(i)
+        if suyos and not regla:
             y = suyos[0]
             r = valida(t, act + '/ads', name='Prueba sin crear', adset_id=y['adset_id'], creative=(ident and identidad.creativo(cr(y), ident)) or {'creative_id': cr(y)['id']}, status='PAUSED')
             d_ok.append(r == 'SÍ')
@@ -191,10 +209,12 @@ def revisar(t, a, via, paginas, visto):
         + ', '.join('%d por %s %s' % (c, k[0], k[1]) for k, c in cuenta.items())) if mira else 'sin conjuntos de WhatsApp')
     # c) conjunto a WhatsApp con compras en el pixel
     camps = {c['id']: c for c in camp}
+    if regla: por_pareja(t, act, a, di, regla, sets, ads, camps, numero, suya, vivo)
     c_res = 'no verificable: '
     venta = [s for s in sets if (camps.get(s.get('campaign_id')) or {}).get('objective') == 'OUTCOME_SALES' and promo(s).get('page_id') and s.get('targeting')]
     base = sorted([s for s in venta if promo(s).get('pixel_id')], key=lambda s: (not numero(s)[0], s.get('destination_type') != 'WHATSAPP'))[:1]
-    if base:
+    if regla: pass
+    elif base:
         s, (n, de) = base[0], numero(base[0])
         n = n or wa_pag.get(str(promo(s)['page_id'])) or ''
         if not n: c_res += 'no se conoce ningún número para la página ' + str(promo(s)['page_id'])
@@ -208,7 +228,7 @@ def revisar(t, a, via, paginas, visto):
                 'whatsapp_phone_number': n, 'pixel_id': promo(s)['pixel_id'], 'custom_event_type': 'PURCHASE'}, **cuerpo)
             c_res += ' (página %s, número %s de %s, pixel %s)' % (promo(s)['page_id'], fin4(n), de, promo(s)['pixel_id'])
     else: c_res += 'no hay un conjunto de ventas con página y pixel para tomar de modelo'
-    di('c) crear conjunto a WhatsApp', c_res)
+    if not regla: di('c) crear conjunto a WhatsApp', c_res)
     # f) y g): se envía el MISMO valor que ya tiene, y solo para validar.
     s = next((s for s in sets if int(s.get('daily_budget') or 0) > 0), None)
     k = next((c for c in camp if int(c.get('daily_budget') or 0) > 0 and c.get('status') in ('ACTIVE', 'PAUSED')), None)
@@ -218,6 +238,81 @@ def revisar(t, a, via, paginas, visto):
         s = next((s for s in sets if s.get('status') == st), None)
         di('g) ' + q, valida(t, s['id'], status=st) if s else 'sin conjunto en ese estado para probar')
     return out
+def completo(numero):
+    """El número con código de país: el que conoce FlujoChat; si no, +57 para los celulares de Colombia."""
+    n = next((num(x['numero']) for x in wa_fc or [] if parejas.mismo(x['numero'], numero)), num(numero))
+    return '57' + n if len(n) == 10 and n[0] == '3' else n
+def copia_de(s, cp, a, quita=()):
+    cuerpo = {k: s[k] for k in ('targeting', 'attribution_spec', 'bid_strategy', 'bid_amount') if s.get(k) and k not in quita}
+    if cp.get('daily_budget') or cp.get('lifetime_budget'): cuerpo.pop('bid_strategy', None)
+    else: cuerpo['daily_budget'] = int(s.get('daily_budget') or a.get('min_daily_budget') or 500)
+    return cuerpo
+def por_pareja(t, act, a, di, regla, sets, ads, camps, numero, suya, vivo):
+    """c, d y e con la página oficial de cada número. Todo con validate_only."""
+    promo = lambda s: s.get('promoted_object') or {}
+    ventas = [s for s in sets if (camps.get(s.get('campaign_id')) or {}).get('objective') == 'OUTCOME_SALES'
+              and promo(s).get('pixel_id') and s.get('targeting')]
+    for p in regla['parejas']:
+        n, pag = completo(p['numero']), p['pagina_id']
+        q = '%s → %s' % (fin4(n), p['pagina'] or pag)
+        suyos = [s for s in sets if numero(s)[0] and parejas.mismo(numero(s)[0], n)]
+        # c) el conjunto que crea FlujoChat: ventas a WhatsApp con el pixel de la cuenta
+        s = next((s for s in suyos if s in ventas), ventas[0] if ventas else None)
+        if s: di('c) crear conjunto | ' + q, valida(t, act + '/adsets', name='Prueba sin crear', campaign_id=s['campaign_id'], status='PAUSED',
+            billing_event='IMPRESSIONS', optimization_goal='OFFSITE_CONVERSIONS', destination_type='WHATSAPP',
+            promoted_object={'page_id': pag, 'whatsapp_phone_number': n, 'pixel_id': promo(s)['pixel_id'], 'custom_event_type': 'PURCHASE'},
+            **copia_de(s, camps[s['campaign_id']], a)) + ' (pixel %s)' % promo(s)['pixel_id'])
+        else: di('c) crear conjunto | ' + q, 'no verificable: la cuenta no tiene un conjunto de ventas con pixel para tomar de modelo')
+        # d) un anuncio en la página oficial, dentro de un conjunto que ya la use
+        casa = [s['id'] for s in sets if str(promo(s).get('page_id') or '') == pag]
+        ident, mal = suya(pag)
+        y = next((y for y in sorted(ads, key=lambda y: identidad.pagina(y.get('creative') or {}) != pag)
+                  if identidad.creativo(y.get('creative') or {}, ident or '0', pag)), None)
+        if not casa: r = 'no verificable: ningún conjunto de la cuenta usa esa página todavía'
+        elif not y: r = 'no verificable: la cuenta no tiene un anuncio que sirva de modelo'
+        elif mal: r = 'NO se pudo leer la identidad de Instagram de la página: ' + mal
+        else:
+            c = y['creative']
+            misma = identidad.pagina(c) == pag
+            cre = identidad.creativo(c, ident, pag) if ident else {'creative_id': c['id']} if misma else None
+            r = 'no verificable: la página aún no tiene identidad de Instagram; se crea sola al duplicar' if not cre else valida(
+                t, act + '/ads', name='Prueba sin crear', adset_id=y['adset_id'] if misma and y['adset_id'] in casa else casa[0],
+                creative=cre, status='PAUSED') + ('' if misma else ' (con el contenido de un anuncio de otra página)') + (
+                '' if ident else ' (con la identidad original: la de la página se crea al duplicar)')
+        di('d) crear anuncio | ' + q, r)
+        # e) copiar un conjunto que ya manda a ese número, con sus propios ajustes
+        s = next((s for s in suyos if s.get('targeting') and s.get('campaign_id') in camps), None)
+        if not s: r = 'no verificable: ningún conjunto de la cuenta manda a ese número'
+        else:
+            po = {k: v for k, v in promo(s).items() if k in ('pixel_id', 'custom_event_type')}
+            fijo = dict(name='Prueba sin crear', campaign_id=s['campaign_id'], status='PAUSED', billing_event=s.get('billing_event') or 'IMPRESSIONS',
+                destination_type=s.get('destination_type') or 'WHATSAPP', promoted_object={**po, 'page_id': pag, 'whatsapp_phone_number': n})
+            if s.get('optimization_goal'): fijo['optimization_goal'] = s['optimization_goal']
+            r = valida(t, act + '/adsets', **fijo, **copia_de(s, camps[s['campaign_id']], a))
+            if '1885423' in r:           # igual que al duplicar: Meta ya no acepta ese intervalo en conjuntos nuevos
+                r = valida(t, act + '/adsets', **fijo, **copia_de(s, camps[s['campaign_id']], a, ('attribution_spec',))) + ' (sin el intervalo de atribución viejo)'
+            antes = str(promo(s).get('page_id') or '')
+            r += '' if antes == pag else ' (el original usa otra página: %s)' % (parejas.nombre_de(regla, antes) if antes else 'no se lee')
+        di('e) duplicar conjunto | ' + q, r)
+def whatsapp_de_paginas(t, regla, paginas):
+    print('  --- Página de cada número: qué WhatsApp tiene conectado cada página')
+    for p in regla['parejas'] + [{**v, 'numero': ''} for v in regla['vetadas']]:
+        i, partes = p['pagina_id'], []
+        q = paginas.get(i)
+        k = pide(t, i + '?fields=access_token').get('access_token')
+        leido, mal = '', ''
+        for campo in ('whatsapp_number', 'has_whatsapp_number', 'has_whatsapp_business_number'):
+            r = pide((k, t[1]) if k else t, i + '?fields=' + campo)
+            if r.get('mal'): partes.append('%s: NO %s' % (campo, r['mal']))
+            elif campo == 'whatsapp_number':
+                leido = num(r.get(campo))
+                partes.append('principal: ' + (fin4(leido) if leido else 'Meta no lo dice'))
+            else: partes.append('%s: %s' % ('tiene WhatsApp' if campo == 'has_whatsapp_number' else 'es de WhatsApp Business',
+                {True: 'sí', False: 'NO'}.get(r.get(campo), 'Meta no lo dice')))
+        va = 'no se usa' if not p['numero'] else 'debe ser %s: %s' % (fin4(p['numero']),
+            'no se pudo comprobar' if not leido else 'COINCIDE' if parejas.mismo(leido, p['numero']) else 'el principal es OTRO (puede tener varios: manda la prueba c)')
+        print('  %s (%s) | %s | %s | %s' % (p['pagina'] or i, i, 'NO ASIGNADA a la clave' if not q else 'puede anunciar'
+            if 'ADVERTISE' in (q.get('tasks') or []) else 'SIN permiso de anunciar', ' | '.join(partes), va), flush=True)
 print('\n' * 30)
 # Los números, leídos por FlujoChat con la clave de WhatsApp de cada canal.
 wa_fc = flujochat_source.numeros_conectados()
@@ -261,6 +356,9 @@ for n, (tok, (sec, nombres)) in enumerate(perfiles.items(), 1):
     pag, mal = todo(t, 'me/accounts?fields=id,name,tasks')
     paginas, visto = {str(x['id']): x for x in pag}, {}
     print('  páginas asignadas: ' + (mal or ', '.join('%s%s' % (x.get('name'), '' if 'ADVERTISE' in (x.get('tasks') or []) else ' (sin anunciar)') for x in pag) or 'ninguna'))
+    if REGLAS.get(tok): whatsapp_de_paginas(t, REGLAS[tok], paginas)
+    else: print('  sin parejas de número y página guardadas (Conexiones → Página de cada número): c y d se prueban con lo que ya hay')
+    if CUENTA: vistas = {k: v for k, v in vistas.items() if CUENTA in (v[0].get('name') or '').lower() or CUENTA in k}
     print('  revisando %d cuentas...' % len(vistas), flush=True)
     def una(v):
         try: return revisar(t, v[0], v[1], paginas, visto)

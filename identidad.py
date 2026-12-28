@@ -28,16 +28,31 @@ def se_rearma(cr: dict) -> bool:
         or not publicacion(cr)
 
 
-def creativo(cr: dict, instagram: str) -> dict:
-    """Lo que va en `creative` al crear la copia. Vacío si no se pudo leer el original."""
-    if str(cr.get("instagram_user_id") or "") == str(instagram) and cr.get("id"):
+def _cambiar(dato, viejo: str, nuevo: str):
+    """La misma estructura con el identificador de la página cambiado donde aparezca suelto."""
+    if isinstance(dato, dict):
+        return {k: _cambiar(v, viejo, nuevo) for k, v in dato.items()}
+    if isinstance(dato, list):
+        return [_cambiar(x, viejo, nuevo) for x in dato]
+    return nuevo if str(dato) == viejo else dato
+
+
+def creativo(cr: dict, instagram: str, otra_pagina: str = "") -> dict:
+    """Lo que va en `creative` al crear la copia. Vacío si no se pudo leer el original. Con `otra_pagina`
+    el anuncio se arma de nuevo en esa página: una publicación no se puede pasar de una a otra."""
+    mudar = bool(otra_pagina) and str(otra_pagina) != pagina(cr)
+    if not mudar and str(cr.get("instagram_user_id") or "") == str(instagram) and cr.get("id"):
         return {"creative_id": cr["id"]}
     extra = {"url_tags": cr["url_tags"]} if cr.get("url_tags") else {}
-    if not se_rearma(cr):
+    if not mudar and not se_rearma(cr):
         return {"object_story_id": publicacion(cr), "instagram_user_id": str(instagram), **extra}
     spec = {k: v for k, v in (cr.get("object_story_spec") or {}).items() if k != "instagram_actor_id"}
     if not spec.get("page_id"):
         return {}
+    if mudar:
+        if not any(isinstance(v, dict) for v in spec.values()) and not cr.get("asset_feed_spec"):
+            return {}                    # es una publicación ya hecha: no trae con qué armarla
+        spec = _cambiar(spec, pagina(cr), str(otra_pagina))
     for k, v in spec.items():            # Meta devuelve las dos, pero solo recibe una
         if isinstance(v, dict) and v.get("image_hash"):
             spec[k] = {a: b for a, b in v.items() if a not in ("image_url", "picture")}

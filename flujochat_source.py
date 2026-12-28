@@ -485,6 +485,8 @@ def armar_resumen(estado: dict) -> dict:
                     "cuando": _iso(x["cuando"])} for x in f["faltan"][:50]],
     }} if gasto is not None else {}
     extra.update(_interaccion())
+    import parejas
+    extra["parejas"] = parejas.para_flujochat()
     lista = reglas._ULTIMOS.get("lista")
     if lista is not None:
         extra["anuncios"] = {"cuando": _iso(reglas._ULTIMOS["ahora"]), "lista": lista}
