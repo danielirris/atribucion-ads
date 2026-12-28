@@ -1,5 +1,5 @@
 """
-revisar_permisos.py — a qué puede entrar cada clave de Meta guardada (v202)
+revisar_permisos.py — a qué puede entrar cada clave de Meta guardada (v203)
 
 Se corre a mano en la consola del servicio de anuncios:
     python revisar_permisos.py            todas las claves
@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from urllib.parse import quote, unquote
 import config
 import flujochat_source
+import identidad
 V = 'https://graph.facebook.com/v27.0/'
 class Quieto(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a): return None
@@ -94,7 +95,7 @@ def revisar(t, a, via, paginas, visto):
     di('pago', 'no se ve ' + f['mal'] if f.get('mal') else 'sí' if fd and str(fd) != '0' else 'NO TIENE')
     sets, m1 = todo(t, act + '/adsets?fields=id,name,campaign_id,status,effective_status,daily_budget,billing_event,optimization_goal,bid_strategy,'
         'bid_amount,attribution_spec,destination_type,targeting,' + PROMO, 200, 50)
-    ads, m2 = todo(t, act + '/ads?fields=id,name,adset_id,effective_status,creative{id,effective_object_story_id,object_story_spec,instagram_user_id}', 200, 50)
+    ads, m2 = todo(t, act + '/ads?fields=id,name,adset_id,effective_status,creative{' + identidad.CAMPOS + '}', 200, 50)
     camp, m3 = todo(t, act + '/campaigns?fields=id,objective,daily_budget,lifetime_budget,status,smart_promotion_type', 300)
     for q, m in (('conjuntos', m1), ('anuncios', m2), ('campañas', m3)):
         if m: di('no pude leer ' + q, m)
@@ -114,6 +115,13 @@ def revisar(t, a, via, paginas, visto):
     def ver(i, campos='id,name'):
         if (i, campos) not in visto: visto[i, campos] = pide(t, '%s?fields=%s' % (i, campos))
         return visto[i, campos]
+    def suya(i):
+        """La identidad de Instagram de la página (id, motivo). Solo la lee: si no existe, se crea al duplicar."""
+        if ('ig', i) not in visto:
+            k = pide(t, i + '?fields=access_token').get('access_token')
+            r = pide((k, t[1]) if k else t, i + '/page_backed_instagram_accounts?fields=id')
+            visto['ig', i] = (str(((r.get('data') or [{}])[0]).get('id') or ''), r.get('mal'))
+        return visto['ig', i]
     wa_pag = {}
     # Páginas: permiso y la prueba d) con un anuncio de cada una.
     d_ok = []
@@ -123,14 +131,15 @@ def revisar(t, a, via, paginas, visto):
         per = ('puede anunciar' if 'ADVERTISE' in (q.get('tasks') or []) else 'SIN permiso de anunciar') if q else 'NO ASIGNADA'
         w = ver(i, 'whatsapp_number')
         wa_pag[i] = num(w.get('whatsapp_number'))
-        r = 'sin anuncio para probar'
+        r, (ident, mal_ig) = 'sin anuncio para probar', suya(i)
         if suyos:
             y = suyos[0]
-            r = valida(t, act + '/ads', name='Prueba sin crear', adset_id=y['adset_id'], creative={'creative_id': cr(y)['id']}, status='PAUSED')
+            r = valida(t, act + '/ads', name='Prueba sin crear', adset_id=y['adset_id'], creative=(ident and identidad.creativo(cr(y), ident)) or {'creative_id': cr(y)['id']}, status='PAUSED')
             d_ok.append(r == 'SÍ')
         act_n = sum(map(vivo, suyos))
-        di('página', '%s (%s) | %s | %d anuncios activos | WhatsApp: %s | d) crear anuncio: %s' % (nombre, i, per, act_n,
-            fin4(wa_pag[i]) if wa_pag[i] else 'no se lee' + (' ' + w['mal'][:60] if w.get('mal') else ''), r))
+        di('página', '%s (%s) | %s | %d anuncios activos | WhatsApp: %s | d) crear anuncio: %s | identidad de Instagram: %s' % (nombre, i, per, act_n,
+            fin4(wa_pag[i]) if wa_pag[i] else 'no se lee' + (' ' + w['mal'][:60] if w.get('mal') else ''), r,
+            'la de la página' if ident else 'NO se pudo leer ' + mal_ig if mal_ig else 'no existe; se crea sola al duplicar (d se probó con la original)'))
     # Pixeles e Instagram
     con, mp = todo(t, act + '/adspixels?fields=id,name')
     con = {str(p['id']): p.get('name') for p in con}
@@ -144,7 +153,7 @@ def revisar(t, a, via, paginas, visto):
         if m: faltas.append(m)
         ig.update({str(z['id']): z.get('username') for z in l})
     usa = sorted({str(cr(y)['instagram_user_id']) for y in ads if cr(y).get('instagram_user_id')})
-    for i in usa: di('instagram', '%s | %s' % (ig.get(i) or i, 'autorizado en la cuenta' if i in ig else 'no se sabe ' + faltas[0] if faltas else 'NO aparece en la cuenta'))
+    for i in usa: di('instagram de los originales (las copias no lo usan)', '%s | %s' % (ig.get(i) or i, 'autorizado en la cuenta' if i in ig else 'no se sabe ' + faltas[0] if faltas else 'NO aparece en la cuenta'))
     if not usa: di('instagram', 'los anuncios no traen uno propio; en la cuenta: ' + (', '.join(str(z) for z in ig.values()) or (faltas[0] if faltas else 'ninguno')))
     # a) insights
     r = pide(t, act + '/insights?date_preset=today&fields=spend,impressions,actions')

@@ -33,6 +33,7 @@ from zoneinfo import ZoneInfo
 import config
 import db
 import flujochat_source
+import identidad
 import numeros
 
 # --- Import defensivo del SDK ---
@@ -47,6 +48,7 @@ try:
     from facebook_business.adobjects.adset import AdSet
     from facebook_business.adobjects.campaign import Campaign
     from facebook_business.adobjects.adcreative import AdCreative
+    from facebook_business.adobjects.page import Page
     from facebook_business.exceptions import FacebookRequestError
 except Exception as e:  # pragma: no cover
     SDK_DISPONIBLE = False
@@ -1686,24 +1688,97 @@ def _con_backoff(fn, intentos: int = 3, espera_ini: float = 2.0, puede=None):
 def _leer_ad_src(api, ad_id: str) -> dict:
     """PASO 1 — lee el anuncio origen (nombre, adset, status, creative id + post)."""
     ad = _a_dict(Ad(ad_id, api=api).api_get(
-        fields=["name", "adset_id", "status", "creative{id,effective_object_story_id}"]))
-    cr = _a_dict(ad.get("creative"))
+        fields=["name", "adset_id", "status", f"creative{{{identidad.CAMPOS}}}"]))
+    cr = _creativo_de(ad)
     return {"name": ad.get("name"), "adset_id": ad.get("adset_id"),
-            "status": ad.get("status"), "creative_id": cr.get("id"),
+            "status": ad.get("status"), "creative_id": cr.get("id"), "creativo": cr,
             "post_id": cr.get("effective_object_story_id")}
 
 
-def _crear_ad_manual(api, act: str, name: str, adset_id: str, creative_id: str,
+class SinIdentidad(Exception):
+    """No se pudo usar la identidad de Instagram de la página: la copia no se crea."""
+
+
+_IDENTIDADES: dict = {}     # {página: id de su identidad de Instagram}
+
+
+def _creativo_de(ad: dict) -> dict:
+    """El creativo del anuncio, en diccionarios sueltos (el SDK devuelve objetos por dentro)."""
+    cr = _a_dict(_a_dict(ad).get("creative") or {})
+    return {k: _suelto(v) for k, v in cr.items()}
+
+
+def _suelto(x):
+    if hasattr(x, "export_all_data"):
+        x = x.export_all_data()
+    if isinstance(x, dict):
+        return {k: _suelto(v) for k, v in x.items()}
+    return [_suelto(v) for v in x] if isinstance(x, (list, tuple)) else x
+
+
+def _identidad_de(api, pagina: str, crear: bool) -> str:
+    """El id de Instagram que Meta le da a la página (page-backed). Si no tiene y `crear`, se crea.
+    Vacío si no tiene. Se pide con la clave de la página; si Meta no la entrega, con la de anuncios."""
+    if _IDENTIDADES.get(pagina):
+        return _IDENTIDADES[pagina]
+    ruta = (pagina, "page_backed_instagram_accounts")
+    try:
+        clave = _a_dict(Page(pagina, api=api).api_get(fields=["access_token"])).get("access_token")
+        s = api._session
+        api_pagina = _api_desde(clave, s.app_id, s.app_secret) if clave else api
+    except FacebookRequestError:
+        api_pagina = api
+    try:
+        _contar_llamado()
+        filas = _con_backoff(lambda: api_pagina.call("GET", ruta, params={"fields": "id"}).json()).get("data") or []
+        ident = str(filas[0].get("id") or "") if filas else ""
+        if not ident and crear:
+            ident = str(_con_backoff(lambda: api_pagina.call("POST", ruta).json()).get("id") or "")
+            if not ident:
+                raise SinIdentidad(f"Facebook no creó la identidad de Instagram de la página {pagina}.")
+    except FacebookRequestError as e:
+        if _es_rate_limit(e):
+            raise
+        raise SinIdentidad(f"No se pudo usar la página {pagina} como identidad de Instagram: "
+                           f"{_fmt_fb_error(e)}") from None
+    if ident:
+        _IDENTIDADES[pagina] = ident
+    return ident
+
+
+def _con_identidad(api, cr: dict, crear: bool = True) -> dict:
+    """Lo que se envía en `creative`: la misma página del original y su identidad de Instagram."""
+    pagina = identidad.pagina(cr)
+    if not pagina:
+        raise SinIdentidad("No pude leer la página del anuncio original.")
+    ident = _identidad_de(api, pagina, crear)
+    if not ident:                        # solo al revisar: todavía no existe y no se crea nada
+        return {"creative_id": cr.get("id")}
+    listo = identidad.creativo(cr, ident)
+    if not listo:
+        raise SinIdentidad("No pude leer el contenido del anuncio original.")
+    return listo
+
+
+def _crear_ad_manual(api, act: str, name: str, adset_id: str, creativo: dict,
                      status: str = "PAUSED", dry_run: bool = False, validar: bool = False):
-    """PASO 2 — crea el anuncio duplicado reutilizando el MISMO creative_id
-    (conserva la publicación y su prueba social). NO crea un post nuevo."""
+    """PASO 2 — crea el anuncio duplicado. `creativo` sale de `_con_identidad`: la misma
+    publicación (conserva los «me gusta») con la identidad de Instagram de la página."""
     params = {"name": str(name)[:390], "adset_id": adset_id,
-              "creative": {"creative_id": creative_id}, "status": status}
+              "creative": creativo, "status": status}
     if dry_run:
         return {"dry_run": True, "endpoint": f"{act}/ads", "params": params}
     if validar:
         params["execution_options"] = list(_SOLO_VALIDAR)
     return _con_backoff(lambda: AdAccount(act, api=api).create_ad(params=params))
+
+
+POST_NUEVO = ("«{}» quedó con una publicación nueva, sin los «me gusta» del original: tiene mensaje de "
+              "bienvenida o varias versiones, y así no se pierden.")
+
+
+def _avisos_de_post(ads: list) -> list:
+    return [POST_NUEVO.format(a["name"]) for a in ads if "object_story_spec" in (a.get("listo") or {})]
 
 
 def _campaign_es_cbo(api, campaign_id) -> bool:
@@ -2045,18 +2120,27 @@ def _crear_adset_manual(api, act: str, src: dict, presupuesto_nat=None,
             raise
 
 
-def _ads_de_adset(api, adset_id: str) -> list:
-    """Lista de {name, creative_id} de los anuncios de un conjunto."""
+def _ads_de_adset(api, adset_id: str, estricto: bool = False) -> list:
+    """Lista de {name, creativo} de los anuncios de un conjunto."""
     out = []
     try:
-        for a in AdSet(adset_id, api=api).get_ads(fields=["name", "creative{id}"]):
+        for a in AdSet(adset_id, api=api).get_ads(
+                fields=["name", f"creative{{{identidad.CAMPOS}}}"], params={"limit": 50}):
             ad = _a_dict(a)
-            cid = _a_dict(ad.get("creative")).get("id")
-            if cid:
-                out.append({"name": ad.get("name") or "Anuncio", "creative_id": cid})
+            cr = _creativo_de(ad)
+            if cr.get("id"):
+                out.append({"name": ad.get("name") or "Anuncio", "creativo": cr})
     except Exception as e:
+        if estricto:                     # si no se leen, la copia quedaría vacía
+            raise
         _log(f"No pude listar anuncios del conjunto {adset_id}: {e}")
     return out
+
+
+def _ads_listos(api, adset_id: str) -> list:
+    """Los anuncios del conjunto con lo que se va a enviar. Se arma ANTES de crear la copia: si una
+    página no deja usar su identidad, no queda un conjunto vacío."""
+    return [{**a, "listo": _con_identidad(api, a["creativo"])} for a in _ads_de_adset(api, adset_id, estricto=True)]
 
 
 def duplicar_anuncio(ad_id: str, num_copias: int, presupuesto: float,
@@ -2064,9 +2148,9 @@ def duplicar_anuncio(ad_id: str, num_copias: int, presupuesto: float,
                      cuenta_id: Optional[str] = None,
                      cuenta_nombre: Optional[str] = None,
                      reutilizar_post: bool = True, dry_run: bool = False) -> dict:
-    """Duplica un ANUNCIO N veces de forma MANUAL (sin /copies): crea cada copia
-    reutilizando el MISMO creative_id, así conserva la publicación y su prueba
-    social (likes, comentarios, compartidos). Las copias van al MISMO conjunto y
+    """Duplica un ANUNCIO N veces de forma MANUAL (sin /copies): crea cada copia con la
+    MISMA publicación, así conserva su prueba social (likes, comentarios, compartidos), y con
+    la identidad de Instagram de su página. Las copias van al MISMO conjunto y
     quedan PAUSADAS (salvo activar=True). Misma cuenta publicitaria."""
     resultado = {"exitosas": [], "fallidas": [], "error_global": None,
                  "post_id": None, "post_reutilizado": 0}
@@ -2093,6 +2177,16 @@ def duplicar_anuncio(ad_id: str, num_copias: int, presupuesto: float,
         resultado["error_global"] = "No pude leer el creativo/conjunto del anuncio origen."
         return resultado
 
+    try:
+        listo = _con_identidad(api, src["creativo"], crear=not dry_run)
+    except SinIdentidad as e:
+        resultado["error_global"] = str(e)
+        return resultado
+    except FacebookRequestError as e:
+        resultado["error_global"] = _fmt_fb_error(e)
+        return resultado
+    post_nuevo = _avisos_de_post([{"name": src.get("name") or ad_id, "listo": listo}])
+
     act = _act_id(cuenta_id)
     num_copias = max(1, min(int(num_copias), 10))
     original = db.obtener_anuncio(ad_id)
@@ -2102,14 +2196,14 @@ def duplicar_anuncio(ad_id: str, num_copias: int, presupuesto: float,
     for i in range(1, num_copias + 1):
         nombre_copia = f"{nombre_base} - Copia {i}"
         try:
-            nad = _crear_ad_manual(api, act, nombre_copia, adset_id, creative_id, status, dry_run)
+            nad = _crear_ad_manual(api, act, nombre_copia, adset_id, listo, status, dry_run)
             if dry_run:
                 resultado["exitosas"].append({"nombre": nombre_copia, "dry_run": nad})
                 continue
             nuevo_ad_id = _a_dict(nad).get("id")
             if not nuevo_ad_id:
                 raise RuntimeError("Facebook no devolvió el ad_id de la copia.")
-            resultado["post_reutilizado"] += 1   # mismo creative_id -> mismo post
+            resultado["post_reutilizado"] += 0 if post_nuevo else 1
             db.upsert_anuncio(nuevo_ad_id, nombre_copia, adset_id=adset_id,
                               activo=1 if activar else 0, effective_status=status,
                               conexion_id=conexion_id, cuenta_id=cuenta_id,
@@ -2117,8 +2211,8 @@ def duplicar_anuncio(ad_id: str, num_copias: int, presupuesto: float,
             db.abrir_periodo(nuevo_ad_id, float(presupuesto))
             resultado["exitosas"].append({
                 "ad_id": nuevo_ad_id, "nombre": nombre_copia, "adset_id": adset_id,
-                "creative_id": creative_id, "post_id": src.get("post_id")})
-            _log(f"Copia manual creada: {nombre_copia} ({nuevo_ad_id}), creative {creative_id}.")
+                "creative_id": creative_id, "post_id": src.get("post_id"), "avisos": post_nuevo})
+            _log(f"Copia manual creada: {nombre_copia} ({nuevo_ad_id}).")
         except FacebookRequestError as e:
             resultado["fallidas"].append({"nombre": nombre_copia, "error": _fmt_fb_error(e)})
         except Exception as e:
@@ -2169,7 +2263,7 @@ def copia_exacta(origen_id: str, nombre: str, presupuesto: float, conexion_id, c
     def anuncios(ident):
         _contar_llamado()
         return [_a_dict(a) for a in AdSet(ident, api=api).get_ads(
-            fields=["name", "status", "creative{id}"], params={"limit": 200})]
+            fields=["name", "status", f"creative{{{identidad.CAMPOS}}}"], params={"limit": 50})]
 
     def mala(motivo, **mas):
         cambiar_estado(nuevo, "adset", False, conexion_id)
@@ -2179,6 +2273,8 @@ def copia_exacta(origen_id: str, nombre: str, presupuesto: float, conexion_id, c
         src, numero = _preparar_origen(api, origen, {})
         if _campaign_es_cbo(api, src.get("campaign_id")):
             return {"estado": "mala", "motivo": "El presupuesto está en la campaña, no en el conjunto."}
+        propios = anuncios(origen_id)
+        listos = [_con_identidad(api, _creativo_de(a)) for a in propios]
         if not nuevo:
             nuevo = next((str(x["id"]) for x in map(_a_dict, Campaign(src["campaign_id"], api=api).get_ad_sets(
                 fields=["id", "name"], params={"limit": 500})) if x.get("name") == nombre), None)
@@ -2201,16 +2297,22 @@ def copia_exacta(origen_id: str, nombre: str, presupuesto: float, conexion_id, c
             return mala(f"No quedó igual al original en {', '.join(distinto)}.")
 
         def llave(a):
-            return a.get("name"), str(_a_dict(a.get("creative")).get("id") or "")
-        propios, ya = anuncios(origen_id), [llave(a) for a in anuncios(nuevo)]
+            cr = _creativo_de(a)
+            return a.get("name"), "" if identidad.se_rearma(cr) else identidad.publicacion(cr)
+
+        def hecho(a):
+            """¿Ya está en la copia? Meta puede tardar en decir la publicación: ahí basta el nombre."""
+            nombre_ad, post = llave(a)
+            return next((x for x in ya if x[0] == nombre_ad and (x[1] == post or not x[1] or not post)), None)
+        ya = [llave(a) for a in anuncios(nuevo)]
         if not any(a.get("status") == "ACTIVE" for a in propios):
             return mala("El original no tiene anuncios encendidos.")
-        for a in propios:
-            if llave(a) in ya:
-                ya.remove(llave(a))
+        for a, listo in zip(propios, listos):
+            if (igual := hecho(a)) is not None:
+                ya.remove(igual)
                 continue
             # El que tengas apagado dentro del original también queda apagado en la copia.
-            _crear_ad_manual(api, _act_id(cuenta_id), a.get("name") or "Anuncio", nuevo, llave(a)[1],
+            _crear_ad_manual(api, _act_id(cuenta_id), a.get("name") or "Anuncio", nuevo, listo,
                              "ACTIVE" if a.get("status") == "ACTIVE" else "PAUSED")
         hechos = anuncios(nuevo)
         if len(hechos) < len(propios):
@@ -2222,7 +2324,7 @@ def copia_exacta(origen_id: str, nombre: str, presupuesto: float, conexion_id, c
         encendiendo = False
     except _Tarde:                          # Facebook nunca la encendió
         return {"estado": "tarde", "id": nuevo, "motivo": "Llegaron las 12:00: quedó apagada."}
-    except SinNumero as e:
+    except (SinNumero, SinIdentidad) as e:
         return {"estado": "mala", "id": nuevo, "motivo": str(e)}
     except Exception as e:
         if encendiendo:                     # pudo quedar encendida sin que lo sepamos
@@ -2314,9 +2416,9 @@ def revisar_duplicado(nivel: str, obj_id: str, presupuesto: float,
         except Exception as e:
             salida.append({"que": que, "ok": False, "error": str(e)})
 
-    def anuncio(nombre, adset_id, creative_id):
+    def anuncio(nombre, adset_id, cr):
         probar(f"Anuncio {nombre}", lambda: _crear_ad_manual(
-            api, act, nombre, adset_id, creative_id, validar=True))
+            api, act, nombre, adset_id, _con_identidad(api, cr, crear=False), validar=True))
 
     def conjunto(src, adset_id, monto):
         try:
@@ -2327,12 +2429,12 @@ def revisar_duplicado(nivel: str, obj_id: str, presupuesto: float,
         probar(f"Conjunto {src.get('name') or adset_id}", lambda: _crear_adset_manual(
             api, act, src, monto, moneda=moneda, nombre=src.get("name"), validar=True))
         for a in _ads_de_adset(api, adset_id):
-            anuncio(a["name"], adset_id, a["creative_id"])
+            anuncio(a["name"], adset_id, a["creativo"])
 
     try:
         if nivel == "ad":
             s = _leer_ad_src(api, obj_id)
-            anuncio(s.get("name") or obj_id, s.get("adset_id"), s.get("creative_id"))
+            anuncio(s.get("name") or obj_id, s.get("adset_id"), s.get("creativo") or {})
         elif nivel == "adset":
             conjunto(_a_dict(AdSet(obj_id, api=api).api_get(fields=_ADSET_FIELDS)), obj_id,
                      presupuesto)
@@ -2399,8 +2501,8 @@ def _duplicar(nivel: str, obj_id: str, num_copias: int, presupuesto: float,
               reutilizar_post: bool = True, dry_run: bool = False, moneda=None,
               numeros: Optional[dict] = None) -> dict:
     """Duplica de forma MANUAL (sin /copies) según el NIVEL de la vista:
-      - 'ad'       → duplica el ANUNCIO reutilizando el creative (prueba social).
-      - 'adset'    → reconstruye el CONJUNTO + recrea sus anuncios (mismos creativos).
+      - 'ad'       → duplica el ANUNCIO con la misma publicación (prueba social).
+      - 'adset'    → reconstruye el CONJUNTO + recrea sus anuncios (mismas publicaciones).
       - 'campaign' → reconstruye la CAMPAÑA + sus conjuntos + sus anuncios.
     Todo en la MISMA cuenta publicitaria y PAUSADO. Con activar=True se enciende al final,
     solo si se comprobó que cada conjunto quedó con el número de WhatsApp del original.
@@ -2446,13 +2548,20 @@ def _duplicar(nivel: str, obj_id: str, num_copias: int, presupuesto: float,
                   "cuenta_pais": orig.get("cuenta_pais"),
                   "fecha_creacion": db.a_texto(db.ahora())}
 
+    listos: dict = {}
+
+    def preparar(src_adset_id):
+        if src_adset_id not in listos:
+            listos[src_adset_id] = _ads_listos(api, src_adset_id)
+        return _avisos_de_post(listos[src_adset_id])
+
     def copiar_anuncios(src_adset_id, nuevo_id, nombre, camp_id, camp_nombre, es_cbo, encendido, numero=""):
         """Recrea los anuncios del origen dentro del conjunto nuevo: (creados, motivos)."""
         creados, fallos = 0, []
         st = "ACTIVE" if encendido else "PAUSED"
-        for a in _ads_de_adset(api, src_adset_id):
+        for a in listos[src_adset_id]:
             try:
-                nid = _a_dict(_crear_ad_manual(api, act, a["name"], nuevo_id, a["creative_id"],
+                nid = _a_dict(_crear_ad_manual(api, act, a["name"], nuevo_id, a["listo"],
                                                st)).get("id")
                 creados += 1
                 db.upsert_anuncio(nid, a["name"], adset_id=nuevo_id, activo=1 if encendido else 0,
@@ -2474,6 +2583,7 @@ def _duplicar(nivel: str, obj_id: str, num_copias: int, presupuesto: float,
                 src, numero = _preparar_origen(api, _origenes(api, nivel, obj_id)[0], numeros or {})
                 nombre_conj = (f"{base_nombre} [{siguiente + i - 1}]" if base_nombre
                                else f"{src.get('name') or 'Conjunto'} — copia {i}")[:390]
+                posts_nuevos = [] if dry_run else preparar(obj_id)
                 # Siempre en pausa: se enciende después de comprobar el número.
                 nuevo_adset = _crear_adset_manual(
                     api, act, src, presupuesto, "PAUSED", dry_run=dry_run,
@@ -2499,7 +2609,7 @@ def _duplicar(nivel: str, obj_id: str, num_copias: int, presupuesto: float,
                     _campaign_es_cbo(api, camp_id), encendido, numero if comprobado else "")
                 resultado["exitosas"].append({"id": nuevo_adset_id, "nivel": "adset",
                                               "anuncios_creados": creados,
-                                              "anuncios_fallidos": fallos_ad, "avisos": avisos,
+                                              "anuncios_fallidos": fallos_ad, "avisos": avisos + posts_nuevos,
                                               "encendida": encendido,
                                               "numeros": [numero] if numero else []})
                 _log(f"Conjunto duplicado (manual): {nuevo_adset_id} · {creados} anuncios.")
@@ -2513,6 +2623,7 @@ def _duplicar(nivel: str, obj_id: str, num_copias: int, presupuesto: float,
                 if dry_run:
                     resultado["exitosas"].append({"nivel": "campaign", "dry_run": cp})
                     continue
+                posts_nuevos = [m for x, _ in fuentes for m in preparar(str(x.get("id") or ""))]
                 nueva_camp = _con_backoff(lambda: AdAccount(act, api=api).create_campaign(params=cp))
                 nueva_camp_id = _a_dict(nueva_camp).get("id")
                 if not nueva_camp_id:
@@ -2546,11 +2657,11 @@ def _duplicar(nivel: str, obj_id: str, num_copias: int, presupuesto: float,
                                                  cp["name"], es_cbo, encendido, numero)[1]
                 resultado["exitosas"].append({
                     "id": nueva_camp_id, "nivel": "campaign", "conjuntos_creados": len(nuevos),
-                    "anuncios_fallidos": fallos_ad, "avisos": list(dict.fromkeys(avisos)),
+                    "anuncios_fallidos": fallos_ad, "avisos": list(dict.fromkeys(avisos + posts_nuevos)),
                     "encendida": encendido,
                     "numeros": list(dict.fromkeys(n for _, n in fuentes if n))})
                 _log(f"Campaña duplicada (manual): {nueva_camp_id} · {len(nuevos)} conjuntos.")
-        except (SinNumero, NumeroDistinto) as e:
+        except (SinNumero, NumeroDistinto, SinIdentidad) as e:
             # Sin número o con otro: repetirlo daría lo mismo. No se crean más copias.
             resultado["error_global"] = str(e) + (
                 " La campaña nueva también quedó en pausa."

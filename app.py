@@ -62,7 +62,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v202 · 2026-12-28"
+APP_VERSION = "v203 · 2026-12-28"
 
 # Límites para pintar las filas y para avisar al duplicar. Se cambian en Configuración →
 # Límites y colores; estos son los que trae la app. Montos en US$.
@@ -3188,9 +3188,7 @@ def _avisos_duplicado(res, nivel, lbl, donde="arriba a la derecha") -> list:
             if res.get("post_id") and nrp:
                 avisos.append(("info", f"{nrp} copia(s) usan la misma publicación "
                                        f"({res['post_id']}) → conservan interacciones."))
-            elif not res.get("post_id"):
-                avisos.append(("warning", "No pude leer la publicación del original (creativo "
-                                          "especial); las copias quedaron con su propio post."))
+            avisos += [("warning", m) for m in dict.fromkeys(m for x in ok for m in x.get("avisos") or [])]
         else:
             numeros = list(dict.fromkeys(n for x in ok for n in x.get("numeros") or []))
             raros = list(dict.fromkeys(m for x in ok for m in x.get("avisos") or []))

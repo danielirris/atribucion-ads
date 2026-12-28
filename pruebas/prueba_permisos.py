@@ -24,6 +24,7 @@ CLAVES = {"Diana": "EAAdiana" + "x" * 30, "Otra": "EAAotra" + "x" * 30}
 for alias, tok in CLAVES.items():
     db.ejecutar("INSERT INTO conexiones (alias, app_id, app_secret, token, activo) "
                 "VALUES (?, '1', 'secreto-inventado', ?, 1)", [alias, tok])
+CLAVE_PAG, IDENT = "EAApagina" + "x" * 30, [[{"id": "pbia1"}]]
 VISTOS, ENVIOS, LIMITE = [], [], [1]
 
 
@@ -57,6 +58,11 @@ def meta(req):
                        "creative": {"id": "k1", "effective_object_story_id": "p1_5"}}],
         "act_1/campaigns": [{"id": "c1", "objective": "OUTCOME_SALES", "status": "ACTIVE"}],
         "act_1/adspixels": [{"id": "x1", "name": "Pixel"}]}
+    if p == "p1" and "access_token" in u.query:
+        return {"id": "p1", "access_token": CLAVE_PAG}
+    if p == "p1/page_backed_instagram_accounts":
+        assert tok == CLAVE_PAG
+        return {"data": IDENT[0]}
     if p == "debug_token":
         return {"data": {"type": "SYSTEM_USER", "is_valid": True, "expires_at": 0, "scopes": ["ads_read"]}}
     if p in ("me", "p1", "x1"):
@@ -113,11 +119,17 @@ caso("h) sale con la clave de WhatsApp del canal", "conjunto + clave de WhatsApp
 caso("Muestra id, nombre y estado; el teléfono, tapado", "***4001 | id 9001 | Velas Ana | Velas | CONNECTED" in t and "3000004001" not in t)
 caso("No le pide números de WhatsApp a Meta con la clave de anuncios", not any(
     "whatsapp" in p or "phone_numbers" in p or p == "9001" for p, _ in VISTOS))
-caso("Solo la clave pedida", {tok for _, tok in VISTOS} == {CLAVES["Diana"]} and "Otra" not in t)
-caso("Ninguna clave sale en pantalla", not any(c in t for c in (*CLAVES.values(), "secreto-inventado")))
+caso("Solo la clave pedida", {tok for _, tok in VISTOS} == {CLAVES["Diana"], CLAVE_PAG} and "Otra" not in t)
+caso("Ninguna clave sale en pantalla", not any(c in t for c in (*CLAVES.values(), CLAVE_PAG, "secreto-inventado")))
 caso("Todo lo enviado es solo para validar", len(ENVIOS) >= 5)
+caso("d) se prueba con la identidad de la página", {"object_story_id": "p1_5", "instagram_user_id": "pbia1"}
+     in [b.get("creative") for b in ENVIOS] and "identidad de Instagram: la de la página" in t)
 activar = next(x.strip() for x in t.splitlines() if "g) activar" in x)
 caso("Si Meta pide esperar 30 segundos, espera y repite", DORMIDAS == [31] and activar.endswith("SÍ"), activar)
+IDENT[0] = []
+t = correr(Resp([FILA]), "Diana")
+caso("Sin identidad no la crea: lo dice", "no existe; se crea sola al duplicar" in t
+     and {"creative_id": "k1"} in [b.get("creative") for b in ENVIOS])
 t = correr(Resp([{**FILA, "id": "9002"}]), "Diana")
 caso("Un identificador que no está en FlujoChat no se adivina", "identificador que no está en FlujoChat" in t)
 t = correr(Resp([{"numero": FILA["numero"], "producto": "Velas"}]), "Diana")
@@ -125,7 +137,7 @@ caso("Avisa si falta redesplegar la API", "falta redesplegar su API" in t)
 t = correr(Resp([], 500), "Diana")
 caso("Avisa si FlujoChat no contesta, y sigue con lo demás", "FlujoChat no contestó" in t and "b) crear campaña: SÍ" in t)
 t = correr(Resp([FILA]))
-caso("Sin nombre revisa todas", {tok for _, tok in VISTOS} == set(CLAVES.values()))
+caso("Sin nombre revisa todas", {tok for _, tok in VISTOS} == {*CLAVES.values(), CLAVE_PAG})
 
 print(f"\n{sum(BIEN)} de {len(BIEN)}")
 sys.exit(not all(BIEN))
