@@ -61,7 +61,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v199 · 2026-12-27"
+APP_VERSION = "v200 · 2026-12-28"
 
 # Límites para pintar las filas y para avisar al duplicar. Se cambian en Configuración →
 # Límites y colores; estos son los que trae la app. Montos en US$.
@@ -2220,7 +2220,10 @@ def _limpiar_seleccion(filas):
 
 def _bulk_estado(sel, activar):
     ok, ya_no, err = 0, 0, []
-    for f in sel:
+    aviso = st.empty()
+    for n, f in enumerate(sel, 1):
+        aviso.info(f"{'Activando' if activar else 'Pausando'} {n} de {len(sel)}. Facebook a veces hace "
+                   "esperar 30 segundos entre cambios: no cierres esta página.")
         r = fb.cambiar_estado(f["status_obj_id"], f.get("status_nivel", "ad"),
                               activar, f.get("conexion_id"))
         if r.get("ok"):
@@ -2234,7 +2237,7 @@ def _bulk_estado(sel, activar):
     verbo = "activado(s)" if activar else "pausado(s)"
     st.session_state["_estado_msg"] = ("ok" if ok or (ya_no and not err) else "err",
         f"{ok} {verbo}." + (f" {ya_no} eliminado(s) en Facebook: ya no salen encendidos."
-                            if ya_no else "") + (f" {len(err)} con error." if err else ""))
+                            if ya_no else "") + (f" {len(err)} con error: {horarias.limpio(err[0])}" if err else ""))
 
 
 def _numero_tapado(numero) -> str:

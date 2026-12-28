@@ -24,6 +24,7 @@ import flujochat_source as fc
 CADA = 8                # segundos entre preguntas
 SIN_RUTA = 300          # FlujoChat viejo o sin clave: se pregunta menos
 CON_ERROR = 30
+ESPERA_TANDA = 120      # lo más que se espera a Facebook por todas las órdenes de una tanda
 
 _HILO = None
 _PARAR = threading.Event()
@@ -58,7 +59,7 @@ def _estados_locales(anuncio: dict, nivel: str, encender: bool) -> dict:
             if a.get(columna) == anuncio[columna] and a.get("effective_status") == esperaba}
 
 
-def cumplir(orden: dict) -> dict:
+def cumplir(orden: dict, espera_max: float = fb.RITMO_MAX) -> dict:
     """Hace una orden en Facebook. Devuelve la respuesta para FlujoChat y nunca lanza errores."""
     r = {"id": str(orden.get("id")), "ok": False, "error": None, "estados": []}
     try:
@@ -73,7 +74,7 @@ def cumplir(orden: dict) -> dict:
         obj_id = {"ad": anuncio["ad_id"], "adset": anuncio.get("adset_id"),
                   "campaign": anuncio.get("campaign_id")}[nivel]
         conexion = anuncio.get("conexion_id")
-        hecho = fb.cambiar_estado(obj_id, nivel, encender, conexion)
+        hecho = fb.cambiar_estado(obj_id, nivel, encender, conexion, espera_max)
         if hecho.get("eliminado") and not encender:
             # Ya estaba apagado del todo: es lo que se pidió.
             return {**r, "ok": True, "estados": [{"adId": str(anuncio["ad_id"]), "estado": "OTRO"}]}
@@ -126,8 +127,10 @@ def vuelta() -> float:
         return CON_ERROR
     del _RESPUESTAS[:len(enviadas)]
     ordenes = r.json().get("ordenes") or []
+    limite = time.monotonic() + ESPERA_TANDA
     for orden in ordenes:
-        _RESPUESTAS.append(cumplir(orden))
+        queda = max(0, limite - time.monotonic())
+        _RESPUESTAS.append(cumplir(orden, min(fb.RITMO_MAX, queda)))
     return 0 if ordenes else CADA
 
 

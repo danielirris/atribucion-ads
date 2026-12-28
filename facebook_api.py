@@ -177,6 +177,37 @@ def _dormir(seg: float) -> None:
         _POLLING_STOP.wait(seg)
 
 
+RITMO_MAX = 65              # dos esperas de medio minuto
+SIN_RITMO = ("Facebook solo acepta un cambio cada pocos segundos en esta cuenta y no recibió este. "
+             "Espera un minuto e inténtalo otra vez.")
+
+
+def _espera_de_ritmo(e) -> Optional[int]:
+    """Segundos que hay que esperar si Facebook dice «1 cambio cada N segundos». Los demás límites
+    duran minutos: esperar aquí no sirve, y devuelve None."""
+    try:
+        if int(e.api_error_code()) != 613:
+            return None
+        cada = re.search(r"per (\d+) seconds?", str(e.api_error_message() or ""))
+    except Exception:
+        return None
+    seg = int(cada[1]) + 1 if cada else 0
+    return seg if 0 < seg <= RITMO_MAX else None
+
+
+def _con_ritmo(fn, espera_max: float = RITMO_MAX):
+    """Hace el cambio y, si Facebook pide ir más despacio, espera lo que diga y lo repite."""
+    while True:
+        try:
+            return fn()
+        except FacebookRequestError as e:
+            seg = _espera_de_ritmo(e)
+            if not seg or seg > espera_max or _POLLING_STOP.is_set():
+                raise
+            espera_max -= seg
+            _dormir(seg)
+
+
 def _contar_llamado() -> None:
     with _ESTADO_LOCK:
         ESTADO["llamados_ciclo"] = ESTADO.get("llamados_ciclo", 0) + 1
@@ -1527,10 +1558,11 @@ def actualizar_presupuesto_async(obj_id: str, nivel: str, nuevo_monto: float,
 
 
 def cambiar_estado(obj_id: str, nivel: str, activar: bool,
-                   conexion_id: Optional[int] = None) -> dict:
+                   conexion_id: Optional[int] = None, espera_max: float = RITMO_MAX) -> dict:
     """
     Prende (ACTIVE) o apaga (PAUSED) un anuncio / conjunto / campaña en Facebook.
-    Devuelve {"ok": bool, "error": str|None}.
+    Si Facebook pide ir más despacio, espera hasta `espera_max` segundos en total.
+    Devuelve {"ok": bool, "error": str|None}. "final": ya se esperó; no repetir enseguida.
     """
     if not SDK_DISPONIBLE:
         return {"ok": False, "error": f"SDK no disponible: {SDK_ERROR_IMPORT}"}
@@ -1540,13 +1572,9 @@ def cambiar_estado(obj_id: str, nivel: str, activar: bool,
     if api is None:
         return {"ok": False, "error": "No hay token para la conexión de este anuncio."}
     estado = "ACTIVE" if activar else "PAUSED"
+    clase = {"campaign": Campaign, "adset": AdSet}.get(nivel, Ad)
     try:
-        if nivel == "campaign":
-            Campaign(obj_id, api=api).api_update(params={"status": estado})
-        elif nivel == "adset":
-            AdSet(obj_id, api=api).api_update(params={"status": estado})
-        else:
-            Ad(obj_id, api=api).api_update(params={"status": estado})
+        _con_ritmo(lambda: clase(obj_id, api=api).api_update(params={"status": estado}), espera_max)
         _log(f"{nivel} {obj_id} → {estado}.")
         return {"ok": True, "error": None}
     except FacebookRequestError as e:
@@ -1554,6 +1582,8 @@ def cambiar_estado(obj_id: str, nivel: str, activar: bool,
             db.marcar_eliminado(nivel, obj_id)
             _log(f"{nivel} {obj_id} ya no existe en Facebook.")
             return {"ok": False, "eliminado": True, "error": YA_NO_EXISTE}
+        if _espera_de_ritmo(e):
+            return {"ok": False, "final": True, "error": SIN_RITMO}
         return {"ok": False, "error": _fmt_fb_error(e)}
     except Exception as e:
         return {"ok": False, "error": str(e)}
@@ -1677,8 +1707,13 @@ def _act_id(cuenta_id) -> str:
     return s if s.startswith("act_") else f"act_{s}"
 
 
-def _con_backoff(fn, intentos: int = 3, espera_ini: float = 2.0):
-    """Reintenta fn() con backoff exponencial SOLO en códigos de rate limit."""
+class _Tarde(Exception):
+    """Mientras se esperaba a Facebook se pasó la hora de hacer el cambio."""
+
+
+def _con_backoff(fn, intentos: int = 3, espera_ini: float = 2.0, puede=None):
+    """Reintenta fn() con backoff exponencial SOLO en códigos de rate limit. Si Facebook dice cada
+    cuántos segundos acepta un cambio, espera eso. `puede()`: si todavía es hora de repetirlo."""
     espera = espera_ini
     ultimo = None
     for i in range(intentos):
@@ -1691,8 +1726,10 @@ def _con_backoff(fn, intentos: int = 3, espera_ini: float = 2.0):
             except Exception:
                 code = None
             if code in _RATE_CODES and i < intentos - 1:
-                _dormir(espera)
+                _dormir(_espera_de_ritmo(e) or espera)
                 espera *= 2
+                if puede and not puede():
+                    raise _Tarde() from e
                 continue
             raise
     if ultimo:
@@ -2246,8 +2283,10 @@ def copia_exacta(origen_id: str, nombre: str, presupuesto: float, conexion_id, c
         if not puede():
             return {"estado": "tarde", "id": nuevo, "motivo": "Llegaron las 12:00: quedó apagada."}
         encendiendo = True
-        _con_backoff(lambda: AdSet(nuevo, api=api).api_update(params={"status": "ACTIVE"}))
+        _con_backoff(lambda: AdSet(nuevo, api=api).api_update(params={"status": "ACTIVE"}), puede=puede)
         encendiendo = False
+    except _Tarde:                          # Facebook nunca la encendió
+        return {"estado": "tarde", "id": nuevo, "motivo": "Llegaron las 12:00: quedó apagada."}
     except SinNumero as e:
         return {"estado": "mala", "id": nuevo, "motivo": str(e)}
     except Exception as e:
