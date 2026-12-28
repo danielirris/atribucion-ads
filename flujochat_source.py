@@ -123,8 +123,9 @@ def _sincronizar() -> dict:
         elif v.get("montoUsd") is not None:
             valor, moneda_col = float(v["montoUsd"]), "USD"
         else:
+            # Llegó a una cuenta del negocio, pero no se leyó el monto: es una venta de 0.
+            valor, moneda_col = 0.0, v.get("moneda") or "USD"
             sin_valor += 1
-            continue
         pais = (v.get("pais") or "").strip() or None
         moneda = supabase_source._moneda_de(pais, moneda_col)
         ad_id = (v.get("adId") or "").strip()
@@ -193,6 +194,34 @@ def producto_de_numero(numero: str) -> Optional[str]:
             return None         # el error puede traer la dirección: no se muestra
         _NUMEROS.update(cuando=time.time(), lista=lista)
     return next((p for n, p in _NUMEROS["lista"] if fb.mismo_numero(n, numero)), "")
+
+
+_CHATS = {"cuando": 0.0, "datos": None}
+CHATS_VIEJOS_SEG = 3600
+
+
+def chats_por_anuncio(max_seg: int = 300) -> Optional[dict]:
+    """{ad_id: {número: chats}} de los últimos 7 días, según FlujoChat. None si no contesta (o falta
+    redesplegar su API) y lo último que dijo ya tiene más de una hora. No trae datos de clientes."""
+    edad = time.time() - _CHATS["cuando"]
+    if _CHATS["datos"] is not None and edad <= max_seg:
+        return _CHATS["datos"]
+    try:
+        if not config.flujochat_configurado():
+            return None
+        cuerpo = json.dumps({"chats": True}).encode()
+        r = requests.post(f"{config.FLUJOCHAT_API_URL}/ads/chats", data=cuerpo, timeout=20,
+                          headers={"content-type": "application/json",
+                                   "x-flujochat-firma": firmar_producto(cuerpo)})
+        if r.status_code != 200:
+            raise ValueError
+        datos = {}
+        for x in r.json()["chats"]:
+            datos.setdefault(str(x["anuncio"]), {})[str(x["numero"])] = int(x["chats"])
+    except (requests.RequestException, ValueError, KeyError, TypeError):
+        return _CHATS["datos"] if edad <= CHATS_VIEJOS_SEG else None    # el error puede traer la dirección
+    _CHATS.update(cuando=time.time(), datos=datos)
+    return datos
 
 
 def anuncios_de_producto(producto_id: str) -> dict:

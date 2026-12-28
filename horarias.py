@@ -27,6 +27,7 @@ from datetime import datetime, timedelta
 import db
 import facebook_api as fb
 import flujochat_source
+import numeros
 import reglas
 
 REGLAS = ("1", "2", "3", "4", "4B")
@@ -355,6 +356,11 @@ def _leer_ventas(ahora) -> str:
         f" ({limpio(lec['motivo'])})" if lec["motivo"] else "")
 
 
+# De dónde salió el número: con estos no se crean copias solas (numeros.py).
+SIN_COPIA = {"pagina": "Su número sale de la página y no está comprobado: duplícalo a mano.",
+             "pedido": "Facebook no deja comprobar su número: duplícalo a mano."}
+
+
 def leer_datos(aj: dict, ahora: datetime) -> dict:
     """{"conjuntos", "fallos": [texto], "ventas_ok", "sin_revisar": [{"nombre", "motivo"}],
     "gasto_cuentas", "gasto_productos", "activos": {producto: [adset_id]}, "sin_anuncio"}"""
@@ -369,6 +375,7 @@ def leer_datos(aj: dict, ahora: datetime) -> dict:
     if problema:
         fallos.append(problema)
 
+    numeros.actualizar_seguro()              # con los chats de ahora; Facebook, solo si venció
     hoy, ayer = ahora.date().isoformat(), (ahora.date() - timedelta(days=1)).isoformat()
     elegidas = set(map(str, aj["cuentas"]))
     descarga = fb.descargar_dias(ayer, hoy)
@@ -415,6 +422,7 @@ def leer_datos(aj: dict, ahora: datetime) -> dict:
         if not (activo or nativo or del_dia[hoy]):
             continue
         numero = next((x["whatsapp"] for x in ads if x.get("whatsapp")), "")
+        alerta = a.get("wa_alerta") or ""
         producto = flujochat_source.producto_de_numero(numero) if numero not in ("", "no") else ""
         preguntar = preguntar or producto is None
         tasa = ctx.tasa(moneda)
@@ -426,13 +434,14 @@ def leer_datos(aj: dict, ahora: datetime) -> dict:
             continue
         nombre = a.get("adset_nombre") or a.get("nombre") or ident
         motivo = ("Excluido de las reglas" if ident in no_tocar else
+                  alerta if alerta else
                   "No manda a WhatsApp" if numero == "no" else
-                  "Número sin confirmar" if not numero else
+                  f"Número sin confirmar: {a.get('wa_motivo') or 'Facebook no lo entrega'}" if not numero else
                   "Facebook no entregó su gasto" if cuenta not in leidas else
                   "No se pudo preguntar de qué producto es" if producto is None else
                   "Su número no es de un producto de FlujoChat" if not producto else "")
         # Sin gasto leído el rescate sí puede funcionar: solo necesita la venta.
-        if motivo and not (cuenta not in leidas and producto and ident not in no_tocar):
+        if motivo and not (cuenta not in leidas and producto and ident not in no_tocar and not alerta):
             if activo:
                 sin_revisar.append({"id": ident, "nombre": nombre, "motivo": motivo})
             continue
@@ -442,7 +451,8 @@ def leer_datos(aj: dict, ahora: datetime) -> dict:
         conjuntos.append({
             "id": ident, "nombre": nombre, "cuenta": a.get("cuenta_nombre") or "", "cuenta_id": cuenta,
             "conexion_id": a.get("conexion_id"), "moneda": moneda, "tasa": tasa or 1.0,
-            "producto": producto, "numero": numero, "activo": activo, "leido": cuenta in leidas,
+            "producto": producto, "numero": numero, "activo": activo,
+            "sin_copia": SIN_COPIA.get(a.get("wa_fuente") or "", ""), "leido": cuenta in leidas,
             "ads": ids, "campana_id": a.get("campaign_id"), "cbo": a.get("budget_nivel") == "campaign",
             "gasto": nativo * tasa, "conv": sum(dato(i, hoy, "conv") for i in ids),
             "ventas": len(del_dia[hoy]), "ingresos": sum(ctx.usd(v, moneda) for v in del_dia[hoy]),
@@ -757,7 +767,8 @@ class _Corrida:
                 continue
             if next(x for x in copias_del_dia(self.dia, self.sim) if x["id"] == f["id"])["estado"] != "pendiente":
                 continue                        # la canceló otra copia con el número equivocado
-            r = self.manos.copia(f, c, self.aj)
+            r = ({"estado": "mala", "motivo": c["sin_copia"]} if c.get("sin_copia")
+                 else self.manos.copia(f, c, self.aj))
             motivo = limpio(r.get("motivo"))
             if r["estado"] == "lista":
                 self.cerrar_copia(f, "lista", "")
@@ -770,8 +781,8 @@ class _Corrida:
                 db.ejecutar("UPDATE hr_copias SET estado = 'cancelada', detalle = ? WHERE dia = ? AND "
                             "origen = ? AND simulacion = ? AND estado = 'pendiente'",
                             ["Una copia anterior quedó mal", self.dia, f["origen"], int(self.sim)])
-                self.errores.append(f"«{f['nombre']}» quedó apagada: {motivo}")
-                texto = f"⚠️ Copia apagada: {f['nombre']}\n{motivo}"
+                self.errores.append(f"«{f['nombre']}» {'quedó apagada' if f['adset_id'] else 'no se creó'}: {motivo}")
+                texto = f"⚠️ {'Copia apagada' if f['adset_id'] else 'No se copió'}: {f['nombre']}\n{motivo}"
                 if "esperado" in r:
                     texto = (f"⚠️ Copia con número equivocado: {f['nombre']}\nEsperado: "
                              f"{fin_numero(r['esperado'])}\nQuedó: {fin_numero(r['quedo'])}\n"

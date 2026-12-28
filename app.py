@@ -38,6 +38,7 @@ import supabase_source as supa
 import vista_horarias
 import gsheets as gs
 import horarias
+import numeros
 import reglas
 import servicios as servicios_fondo
 import productos as catalogo
@@ -60,7 +61,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v198 · 2026-12-27"
+APP_VERSION = "v199 · 2026-12-27"
 
 # Límites para pintar las filas y para avisar al duplicar. Se cambian en Configuración →
 # Límites y colores; estos son los que trae la app. Montos en US$.
@@ -1134,7 +1135,10 @@ def _construir_filas(anuncios, nivel, cifras):
     _falta7 = _gasto_diario_cache.quienes_faltan("last_7d")
 
     # Número y origen de cada conjunto: los anuncios copiados dentro de uno no lo traen.
-    _numero_conj = {a.get("adset_id"): a["whatsapp"] for a in anuncios if a.get("whatsapp")}
+    _numero_conj = {a.get("adset_id"): {
+        "numero": a.get("whatsapp") or "", "fuente": a.get("wa_fuente") or "",
+        "motivo": a.get("wa_motivo") or "", "alerta": a.get("wa_alerta") or ""}
+        for a in sorted(anuncios, key=lambda a: bool(a.get("whatsapp")))}
     _copias = {a.get("adset_id") for a in anuncios if a.get("es_copia")}
 
     grupos = {}
@@ -1275,7 +1279,8 @@ def _construir_filas(anuncios, nivel, cifras):
             # datos para acciones (modificar presupuesto / duplicar / prender-apagar)
             "ad_rep": rep["ad_id"], "ad_ids": [x["ad_id"] for x in ads],
             "adset_rep": rep.get("adset_id"), "conjunto": rep.get("adset_nombre"),
-            "whatsapp": sorted({_numero_conj.get(x.get("adset_id")) or "" for x in ads}),
+            "whatsapp": sorted({_numero_conj[x.get("adset_id")]["numero"] for x in ads}),
+            "wa": [_numero_conj[i] for i in dict.fromkeys(x.get("adset_id") for x in ads)],
             "es_copia": any(x.get("adset_id") in _copias for x in ads),
             "conjuntos": len({x.get("adset_id") for x in ads}),
             "conexion_id": rep.get("conexion_id"),
@@ -2233,7 +2238,7 @@ def _bulk_estado(sel, activar):
 
 
 def _numero_tapado(numero) -> str:
-    """+57 300 *** 3077: el país, el comienzo y los 4 últimos."""
+    """+57 300 *** 4001: el país, el comienzo y los 4 últimos."""
     n = fb.solo_digitos(numero)
     m = re.match(r"(521|549|1|34|5[1-8]|50\d|59\d)(?=\d{7})", n)
     pais = {"521": "52", "549": "54"}.get(m[1], m[1]) if m else ""
@@ -2252,25 +2257,53 @@ def _origen_y_numero(f) -> tuple:
     copia = bool(_RE_COPIA.search(str(f["nombre"] if campana or f.get("status_nivel") == "adset"
                                       else f.get("conjunto") or "")) or (f.get("es_copia") and not campana))
     numeros = f.get("whatsapp") or [""]
+    alerta = next((w["alerta"] for w in f.get("wa") or [] if w["alerta"]), "")
+    if alerta:
+        return copia, numeros, f"⚠️ {alerta}"
     if "" in numeros:
         return copia, numeros, "Número sin confirmar"
     que = "Copia" if copia else ("Campaña original" if campana else "Conjunto original")
     if numeros == ["no"]:
         return copia, [], f"{que} · Sin WhatsApp"
     fines = list(dict.fromkeys(n[-4:] for n in numeros if n != "no"))
+    segun = {_SEGUN.get(w["fuente"], "") for w in f.get("wa") or [] if w["numero"] != "no"} or {""}
+    segun = segun.pop() if len(segun) == 1 else ""
+    if segun and not copia:                      # con «según los chats» no cabe el nombre largo
+        que = "Original"
     return copia, numeros, f"{que} · {' y '.join(fines[:2])}" + (
-        f" y {len(fines) - 2} más" if len(fines) > 2 else "")
+        f" y {len(fines) - 2} más" if len(fines) > 2 else "") + segun
+
+
+_SEGUN = {"chats": " · según los chats", "pagina": " · según la página", "pedido": " · sin comprobar"}
+
+
+def _por_que_numero(f) -> str:
+    """El motivo corto cuando el número falta o no está comprobado. "" si no hay nada que decir."""
+    for w in f.get("wa") or []:
+        if w["alerta"]:
+            return ("Los mensajes llegan a un número distinto del que dice el anuncio. Revísalo en "
+                    "Facebook. Las reglas automáticas no tocan este conjunto.")
+        if not w["numero"]:
+            m = w["motivo"] or "Facebook no lo entrega"
+            return m[0].upper() + m[1:] + "."
+    fuentes = {w["fuente"] for w in f.get("wa") or []}
+    if "pagina" in fuentes:
+        return "Es el número de la página. Para duplicarlo tendrás que confirmar el número."
+    if "pedido" in fuentes:
+        return "Es el número que se pidió al copiarlo, pero Facebook no deja comprobarlo."
+    return ""
 
 
 def _linea_origen(f) -> str:
     _, numeros, texto = _origen_y_numero(f)
-    if "" in numeros:
-        return (f'<span class="medio-t" title="Facebook no entregó el número de WhatsApp de este '
-                f'conjunto. Pulsa Recargar Facebook.">{texto}</span>')
+    if "" in numeros or texto.startswith("⚠️"):
+        return (f'<span class="{"pierde-t dist" if texto.startswith("⚠️") else "medio-t"}" '
+                f'title="{_html.escape(_por_que_numero(f))}">{_html.escape(texto)}</span>')
     # En celular se corta «Conjunto original», nunca los 4 dígitos.
     que, _, fin = texto.partition(" · ")
-    return (f'<span class="o1" title="WhatsApp al que llegan los mensajes">{_html.escape(que)}</span>'
-            f'<span class="o2"> · {_html.escape(fin)}</span>')
+    ayuda = _html.escape(_por_que_numero(f) or "WhatsApp al que llegan los mensajes")
+    return (f'<span class="o1" title="{ayuda}">{_html.escape(que)}</span>'
+            f'<span class="o2" title="{ayuda}"> · {_html.escape(fin)}</span>')
 
 
 def _barra_acciones_conjunto(filas):
@@ -2599,7 +2632,13 @@ def _cifras_detalle_html(f) -> str:
         "Activo" if f["activos"] else "Apagado")
     # tabindex: la ventana enfoca lo primero que encuentra. Sin esto enfoca "−35 %" y, si la
     # pantalla es baja, se abre deslizada hasta allí en vez de mostrar las cifras.
-    return (f'<div class="sub det-pie" tabindex="0">{rango} · US$ · {estado}</div>'
+    # En el celular no hay mouse: el motivo del número se lee aquí.
+    por_que = _por_que_numero(f)
+    aviso = ""
+    if por_que:
+        dicho = numeros.explicado(f.get("status_obj_id")) if f.get("status_nivel") == "adset" else []
+        aviso = ('<div class="sub det-num">' + "<br>".join(map(_html.escape, [por_que, *dicho])) + "</div>")
+    return (f'<div class="sub det-pie" tabindex="0">{rango} · US$ · {estado}</div>{aviso}'
             f'<div class="det">{celdas}</div>')
 
 
@@ -2768,14 +2807,16 @@ def _confirmar_estado(f, cambiar):
 _OTRO_NUMERO = "otro"
 
 
-def _elegir_numero(f, paginas, clave) -> str:
-    """Los números de esa página, o uno escrito a mano. Devuelve solo dígitos ("" si falta)."""
+def _elegir_numero(f, paginas, clave, candidatos=()) -> str:
+    """Los números que ya se encontraron, los de esa página o uno escrito a mano. Devuelve solo
+    dígitos ("" si falta)."""
     guardado = f"dupnums_{clave}"
     if guardado not in st.session_state:
         with st.spinner("Buscando los números de la página…"):
             st.session_state[guardado] = fb.numeros_de_paginas(
                 paginas, f.get("cuenta_id"), f.get("conexion_id"))
-    opciones = st.session_state[guardado]
+    opciones = list(candidatos) + [n for n in st.session_state[guardado]
+                                   if not any(fb.mismo_numero(n, c) for c in candidatos)]
     elegido = st.selectbox(
         "Número de WhatsApp de las copias", [*opciones, _OTRO_NUMERO], index=None,
         placeholder="Elige un número", key=f"dupnum_{clave}",
@@ -2792,7 +2833,7 @@ def _elegir_numero(f, paginas, clave) -> str:
 
 
 def _numero_y_producto(numero) -> str:
-    """"+57 300 *** 3077 (Velas)", en Markdown. Dice si FlujoChat no conoce ese número."""
+    """"+57 300 *** 4001 (Velas)", en Markdown. Dice si FlujoChat no conoce ese número."""
     prod = flujochat_source.producto_de_numero(numero)
     detras = (f"({_md(prod)})" if prod else "(ese número no está en ningún producto de FlujoChat)"
               if prod == "" else "(no se pudo preguntar a FlujoChat de qué producto es)")
@@ -2830,17 +2871,25 @@ def _numero_copias(f, nivel, clave) -> tuple:
         st.markdown("Los mensajes llegarán al WhatsApp de cada conjunto:\n" + "\n".join(
             f"- {_md(c['nombre'])}: {_numero_y_producto(c['numero'])}"
             for c in conjuntos if c["numero"]))
+    if len(conjuntos) == 1 and conjuntos[0]["numero"] and conjuntos[0]["fuente"] == "chats":
+        st.caption("Es el número por el que entraron los chats de este anuncio.")
     if faltan:
-        st.warning("Facebook no dice qué WhatsApp usa " + (
-            "el original" if len(conjuntos) == 1 else
-            ", ".join(f"«{_md(c['nombre'])}»" for c in faltan))
-            + ". Elige con cuál deben quedar las copias.")
+        for c in faltan:
+            quien = "El original" if len(conjuntos) == 1 else f"«{_md(c['nombre'])}»"
+            if c["alerta"]:
+                st.error(f"⚠️ {c['alerta']}. Elige con cuál deben quedar las copias.")
+            else:
+                st.warning(f"{quien} no tiene un número confirmado ("
+                           + ("sale de la página" if c["fuente"] == "pagina" else
+                              "es el que se pidió al copiarlo" if c["fuente"] == "pedido" else _md(c["motivo"]))
+                           + "). Elige con cuál deben quedar las copias.")
         cambiar = faltan
     elif st.toggle("Usar otro número", key=f"dupotro_{clave}"):
         cambiar = conjuntos
     else:
         return numeros, True
-    elegido = _elegir_numero(f, {c["page_id"] for c in cambiar}, clave)
+    elegido = _elegir_numero(f, {c["page_id"] for c in cambiar}, clave,
+                             list(dict.fromkeys(n for c in cambiar for n in c["candidatos"])))
     if not elegido:
         return numeros, False
     st.markdown(f"Los mensajes llegarán al que elegiste: {_numero_y_producto(elegido)}")
@@ -2888,20 +2937,19 @@ MAX_COPIAS_LOTE = 50
 
 
 def _numeros_lote(sel) -> dict:
-    """{conjunto: número o ""} de los elegidos; "no" si no manda a WhatsApp. Usa lo ya leído y
-    solo le pregunta a Facebook por los que faltan, una vez."""
+    """{conjunto: (número o "", por qué no)} de los elegidos; "no" si no manda a WhatsApp. Se lee de
+    nuevo al abrir la ventana, una vez por conjunto."""
     leidos = st.session_state.setdefault("_lote_leidos", {})
-    salida = {}
     for f in sel:
-        sub, sabido = f["sub"], (f.get("whatsapp") or [""])[0]
-        if not sabido:
-            if sub not in leidos:
-                r = fb.leer_numeros("adset", f.get("status_obj_id"), f.get("conexion_id"))
-                leidos[sub] = "" if r["error"] else (
-                    r["conjuntos"][0]["numero"] if r["conjuntos"] else "no")
-            sabido = leidos[sub]
-        salida[sub] = sabido
-    return salida
+        if f["sub"] not in leidos:
+            r = fb.leer_numeros("adset", f.get("status_obj_id"), f.get("conexion_id"))
+            c = (r["conjuntos"] or [None])[0]
+            leidos[f["sub"]] = (
+                ("", r["error"]) if r["error"] else ("no", "") if c is None else
+                (c["numero"], c["alerta"] or ("el número sale de la página" if c["fuente"] == "pagina" else
+                                              "el número no está comprobado" if c["fuente"] == "pedido"
+                                              else c["motivo"])))
+    return {f["sub"]: leidos[f["sub"]] for f in sel}
 
 
 def _crear_lote(pedidos, activar, avance) -> None:
@@ -2974,9 +3022,9 @@ def _dialog_lote():
     pedidos, fuera = [], []
     with st.container(key="lote"):
         for f in sel:
-            sub, numero = f["sub"], numeros[f["sub"]]
+            sub, (numero, por_que) = f["sub"], numeros[f["sub"]]
             if not numero:
-                fuera.append(f["nombre"])
+                fuera.append((f["nombre"], por_que))
                 continue
             propio = f.get("budget_nivel") != "campaign"
             with st.container(key=f"lotef_{sub}", border=True):
@@ -2992,8 +3040,8 @@ def _dialog_lote():
                               if propio and f.get("presupuesto") is not None else ""))
             pedidos.append({"f": f, "n": n, "presu": presu, "numero": "" if numero == "no" else numero})
     if fuera:
-        st.warning("Facebook no dice qué WhatsApp usan, así que quedan fuera del lote. Duplícalos "
-                   "uno por uno para elegir el número: " + ", ".join(map(_md, fuera)) + ".")
+        st.warning("Sin un número confirmado, quedan fuera del lote. Duplícalos uno por uno para "
+                   "elegir el número:\n" + "\n".join(f"- {_md(n)}: {_md(m)}" for n, m in fuera))
     if not pedidos:
         return
     copias = sum(p["n"] for p in pedidos)
@@ -3441,6 +3489,8 @@ html body .stApp .st-key-tabla_ads [data-testid="stElementContainer"]:has(.iconb
 [data-testid="stLayoutWrapper"]:has(> .st-key-det_movil),
 .st-key-tabla_ads [data-testid="stElementContainer"]:has(.fm){ display:none; }
 .neutro-t{ color:var(--sub) !important; }
+/* «Número distinto» se lee completo: los dos números son lo importante. */
+.ad-name .sub:has(.dist){ white-space:normal !important; }
 @media (max-width:940px), (min-width:560px) and (max-height:500px) and (orientation:landscape) and (pointer:coarse){
     /* Nota e interruptor "Seleccionar" comparten una línea */
     .st-key-tabla_nota{ min-height:40px; justify-content:center; padding-right:152px; }
@@ -3465,6 +3515,7 @@ html body .stApp .st-key-tabla_ads [data-testid="stElementContainer"]:has(.iconb
     .fm-o .o1{ overflow:hidden; text-overflow:ellipsis; } .fm-o .o2{ flex:none; }
     .fm-o{ display:flex; padding-left:16px; overflow:hidden; text-overflow:ellipsis; white-space:pre; font-size:12px;
         line-height:16px; font-weight:400; font-stretch:80%; color:var(--sub); }
+    .fm:has(.dist){ height:auto; min-height:52px; padding-block:8px; } .fm-o:has(.dist){ white-space:normal; }
     .fm-v{ text-align:right; min-width:0; }
     .st-key-tabla_ads .fm-v .big{ font-size:15px; line-height:20px; font-stretch:85%; }
     .fm-l{ position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
@@ -3530,6 +3581,7 @@ html body .stApp .st-key-tabla_ads [data-testid="stElementContainer"]:has(.iconb
     .st-key-det_movil, .st-key-det_pres, .st-key-det_acciones{ gap:12px !important; }
     .st-key-det_movil [data-testid="stMarkdownContainer"]{ margin-bottom:0 !important; }
     .det-pie{ margin-bottom:8px; outline:none; }
+    .det-num{ white-space:normal !important; overflow-wrap:anywhere; margin-bottom:12px; }
     .det{ display:grid; grid-template-columns:repeat(4, minmax(0,auto)); justify-content:space-between; gap:8px;
         font-variant-numeric:tabular-nums lining-nums; }
     .det > div{ display:flex; flex-direction:column; min-width:0; }

@@ -220,6 +220,12 @@ def init_db() -> None:
                 adset_id TEXT PRIMARY KEY, origen TEXT NOT NULL, creado TEXT NOT NULL, por TEXT
             );
 
+            -- A qué WhatsApp llega cada conjunto y de dónde se supo (numeros.py)
+            CREATE TABLE IF NOT EXISTS wa_conjuntos (
+                adset_id TEXT PRIMARY KEY, numero TEXT, fuente TEXT, motivo TEXT, alerta TEXT,
+                hechos TEXT NOT NULL DEFAULT '{}', cuando TEXT
+            );
+
             CREATE INDEX IF NOT EXISTS idx_periodos_ad   ON periodos(ad_id);
             CREATE INDEX IF NOT EXISTS idx_ventas_ad     ON ventas(ad_id);
             CREATE INDEX IF NOT EXISTS idx_ventas_periodo ON ventas(periodo_id);
@@ -414,12 +420,21 @@ def set_estados(estados: dict) -> None:
 
 
 def obtener_anuncios(solo_activos: bool = False) -> list:
+    """`whatsapp` es el número que encontró numeros.py ("" si ninguno); `wa_crudo`, lo que dijo la lista
+    de Facebook. `wa_fuente`, `wa_motivo` y `wa_alerta` explican de dónde salió."""
     with _conn() as conn:
-        q = "SELECT * FROM anuncios"
+        q = ("SELECT a.*, a.whatsapp AS wa_crudo, w.adset_id AS wa_visto, w.numero AS wa_numero, "
+             "w.fuente AS wa_fuente, w.motivo AS wa_motivo, w.alerta AS wa_alerta "
+             "FROM anuncios a LEFT JOIN wa_conjuntos w ON w.adset_id = a.adset_id")
         if solo_activos:
-            q += " WHERE activo = 1"
-        q += " ORDER BY nombre"
-        return [dict(r) for r in conn.execute(q)]
+            q += " WHERE a.activo = 1"
+        q += " ORDER BY a.nombre"
+        salida = [dict(r) for r in conn.execute(q)]
+    for a in salida:
+        if a.pop("wa_visto"):
+            a["whatsapp"] = a["wa_numero"] or None
+        a.pop("wa_numero")
+    return salida
 
 
 def obtener_anuncio(ad_id: str) -> Optional[dict]:

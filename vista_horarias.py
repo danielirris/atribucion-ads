@@ -262,6 +262,9 @@ def conjuntos() -> None:
         f = vistos.setdefault(c, {
             "id": c, "Excluir": c in protegidos, "Conjunto": a.get("adset_nombre") or a.get("nombre") or c,
             "Producto": producto or "—", "WhatsApp": fb.solo_digitos(numero)[-4:] or "—",
+            "Número según": {"conjunto": "Facebook", "anuncio": "el anuncio", "chats": "los chats",
+                             "pagina": "la página", "pedido": "lo que se pidió"}.get(
+                                 a.get("wa_fuente") or ("conjunto" if numero else ""), "—"),
             "Cuenta": a.get("cuenta_nombre") or "", "_cuenta": str(a.get("cuenta_id") or ""),
             "Encendido": False})
         f["Encendido"] = f["Encendido"] or bool(reglas.es_activo(a))
@@ -283,7 +286,7 @@ def conjuntos() -> None:
     if not filas:
         st.caption("Ningún conjunto coincide con la búsqueda.")
         return
-    columnas = ["Excluir", "Conjunto", "Producto", "WhatsApp", "¿Se revisa?", "Cuenta"]
+    columnas = ["Excluir", "Conjunto", "Producto", "WhatsApp", "Número según", "¿Se revisa?", "Cuenta"]
     editada = st.data_editor(pd.DataFrame(filas)[columnas], hide_index=True, use_container_width=True,
                              disabled=columnas[1:], key=f"hr_ed_{busca}_{len(protegidos)}")
     cambios = {f["id"]: bool(x) for f, x in zip(filas, editada["Excluir"]) if bool(x) != f["Excluir"]}

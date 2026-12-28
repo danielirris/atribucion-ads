@@ -19,6 +19,7 @@ una sola cuenta, se usa esa como conexión implícita (conexion_id = 0).
 
 Nada tumba la app: los errores por conexión/cuenta se acumulan y se muestran.
 """
+import json
 import os
 import re
 import threading
@@ -31,6 +32,7 @@ from zoneinfo import ZoneInfo
 
 import config
 import db
+import numeros
 
 # --- Import defensivo del SDK ---
 SDK_DISPONIBLE = True
@@ -641,6 +643,7 @@ def cargar_todo(abrir_periodos: bool = True) -> dict:
     if cuentas_leidas:      # también si ya no queda ni un anuncio
         # Una cuenta puede llegar por dos conexiones: si una sí la leyó, basta.
         db.marcar_inactivos(ids_vistos, cuentas_sin_leer - cuentas_leidas, conexiones_sin_leer)
+        numeros.actualizar_seguro()
 
     _set_estado(api_ok=(total_ads > 0 or not errores),
                 num_anuncios=total_activos, num_cuentas=total_cuentas,
@@ -1754,7 +1757,7 @@ def _nombre_base_y_siguiente(api, campaign_id, nombre) -> tuple:
 # le escribe a otro bot. Por eso el número va escrito al crear la copia (después Facebook ya no
 # deja cambiarlo) y se vuelve a leer. Siempre es el del conjunto ORIGEN o el que elija la
 # persona: nunca el del producto de FlujoChat.
-SIN_NUMERO = ("Facebook no dice qué número de WhatsApp usa «{}». Elige con cuál deben quedar "
+SIN_NUMERO = ("No se sabe qué número de WhatsApp usa «{}». Elige con cuál deben quedar "
               "las copias.")
 
 
@@ -1781,7 +1784,10 @@ def mismo_numero(a, b) -> bool:
 # Lo que se pide de cada conjunto junto con sus anuncios. Presupuesto, país y WhatsApp vienen aquí
 # mismo, para no hacer un llamado extra por cada conjunto (evita el límite de Facebook).
 _CONJUNTO_BASE = "name,daily_budget,targeting,effective_status"
-_CONJUNTO_NUMERO = _CONJUNTO_BASE + ",destination_type,optimization_goal,promoted_object,source_adset_id"
+_CONJUNTO_SIN_NUMERO = _CONJUNTO_BASE + ",destination_type,optimization_goal,{},source_adset_id"
+# Del más completo al más simple: si Facebook no acepta un campo se prueba con el siguiente.
+_CONJUNTO_PEDIDOS = (_CONJUNTO_SIN_NUMERO.format(numeros.CAMPOS_PROMO),
+                     _CONJUNTO_SIN_NUMERO.format("promoted_object"), _CONJUNTO_BASE)
 
 
 def _leer_anuncios(api, act_id: str) -> list:
@@ -1793,15 +1799,17 @@ def _leer_anuncios(api, act_id: str) -> list:
                     "limit": 500},
             fields=["id", "name", "adset_id", "campaign_id", "effective_status", "created_time",
                     "campaign{name,effective_status}", f"adset{{{conjunto}}}"]))
-    try:
-        return pedir(_CONJUNTO_NUMERO)
-    except FacebookRequestError as e:
-        if e.api_error_code() != 100:
-            raise
-        # Facebook no aceptó un campo: el número saldrá «sin confirmar», pero la lista carga.
-        _log("Facebook no entregó el WhatsApp de los conjuntos; se cargó la lista sin él.")
-        _contar_llamado()
-        return pedir(_CONJUNTO_BASE)
+    for i, campos in enumerate(_CONJUNTO_PEDIDOS):
+        try:
+            return pedir(campos)
+        except FacebookRequestError as e:
+            if e.api_error_code() != 100 or i == len(_CONJUNTO_PEDIDOS) - 1:
+                raise
+            # La lista carga igual: numeros.py busca el WhatsApp conjunto por conjunto.
+            _log(f"Facebook no aceptó un campo de los conjuntos (forma {i + 1}): "
+                 f"{numeros.limpio(_fmt_fb_error(e))}")
+            _contar_llamado()
+    return []
 
 
 _NUMERO_DE_IDENT = {}       # identificador de Facebook → número: se pregunta una sola vez
@@ -1855,33 +1863,62 @@ def _con_numero(src: dict, numero: str, leido: str) -> dict:
     return {**src, "promoted_object": promo}
 
 
-def _preparar_origen(api, src: dict, numeros: dict) -> tuple:
+def _preparar_origen(api, src: dict, elegidos: dict) -> tuple:
     """(origen listo para copiar, número esperado). El número es "" si no usa WhatsApp."""
-    if not _usa_whatsapp(src):
-        return src, ""
-    leido = _numero_de(api, src)
-    numero = solo_digitos(numeros.get(str(src.get("id") or ""))) or leido
-    if not numero:
-        raise SinNumero(SIN_NUMERO.format(src.get("name") or "el conjunto"))
+    ident, leido = str(src.get("id") or ""), _numero_de(api, src)
+    numero = solo_digitos(elegidos.get(ident)) or leido
+    r = None if numero and elegidos.get(ident) else numeros.de_conjunto(api, ident, NUMERO_FRESCO_SEG)
+    if r:
+        if not _usa_whatsapp(src) and not r["usa"]:
+            return src, ""
+        if not r["seguro"]:
+            raise SinNumero(_por_que_sin_numero(src.get("name") or "el conjunto", r))
+        numero = r["numero"]
     return _con_numero(src, numero, leido), numero
 
 
-def _numero_de_copia(api, adset_id: str) -> str:
-    """Con qué número quedó la copia. Vacío si Facebook no lo dice."""
-    try:
-        return _numero_de(api, _a_dict(_con_backoff(
-            lambda: AdSet(adset_id, api=api).api_get(fields=["promoted_object"]))))
-    except Exception as e:
-        _log(f"No pude leer el número de la copia {adset_id}: {type(e).__name__}")
-        return ""
+NUMERO_FRESCO_SEG = 300      # lo que se acaba de leer para la ventana sirve para crear las copias
 
 
-def _comprobar_copia(api, adset_id: str, esperado: str) -> bool:
+def _por_que_sin_numero(nombre: str, r: dict) -> str:
+    if r["alerta"]:
+        return f"{r['alerta']} en «{nombre}». Elige con cuál deben quedar las copias."
+    if r["numero"]:
+        return (f"El número de «{nombre}» ({r['numero'][-4:]}) sale "
+                + ("de la página" if r["fuente"] == "pagina" else "de lo que se pidió al copiarlo")
+                + " y no está comprobado. Duplícalo a mano y elige el número.")
+    return SIN_NUMERO.format(nombre) + f" Motivo: {r['motivo']}."
+
+
+def _numero_de_copia(api, adset_id: str, esperado: str = "", pagina_id="") -> str:
+    """Con qué número quedó la copia. Vacío si no se puede saber. Una copia recién creada no tiene
+    anuncios ni chats: se mira el conjunto y, si calla, si la página usa ese mismo número."""
+    for campos in (numeros.CAMPOS_PROMO, "promoted_object"):
+        try:
+            quedo = _numero_de(api, _a_dict(_con_backoff(
+                lambda: AdSet(adset_id, api=api).api_get(fields=[campos]))))
+            if quedo:
+                return quedo
+        except Exception as e:
+            _log(f"No pude leer el número de la copia {adset_id}: {type(e).__name__}")
+    return esperado if numeros.copia_confirmada_por_pagina(api, pagina_id, esperado) else ""
+
+
+def _pagina_de(src: dict) -> str:
+    """La página del conjunto. Si Facebook no la dice, la que se encontró en sus anuncios."""
+    f = db.filas("SELECT hechos FROM wa_conjuntos WHERE adset_id = ?", [str(src.get("id") or "")])
+    return str(_a_dict(src.get("promoted_object") or {}).get("page_id")
+               or (json.loads(f[0]["hechos"]).get("pagina_id") if f else "") or "")
+
+
+def _comprobar_copia(api, adset_id: str, esperado: str, src: dict) -> bool:
     """True si quedó con el número esperado, False si Facebook no deja comprobarlo. Con otro
     número lanza el error: la copia queda en pausa y sin anuncios."""
     if not esperado:
         return True
-    quedo = _numero_de_copia(api, adset_id)
+    quedo = _numero_de_copia(api, adset_id, esperado, _pagina_de(src))
+    if not quedo:
+        numeros.anotar_pedido(adset_id, esperado, _pagina_de(src))
     if quedo and not mismo_numero(quedo, esperado):
         raise NumeroDistinto(f"La copia quedó con el número +{quedo} en vez de +{esperado}. "
                              f"Está en pausa y sin anuncios (ID {adset_id}). No se crearon más copias.")
@@ -1902,16 +1939,23 @@ def _origenes(api, nivel: str, obj_id: str) -> list:
 
 def leer_numeros(nivel: str, obj_id: str, conexion_id: Optional[int] = None) -> dict:
     """Con qué número quedarían las copias, sin crear nada: {"error", "conjuntos": [{"id",
-    "nombre", "page_id", "numero"}]}. Solo trae los conjuntos que mandan a WhatsApp."""
+    "nombre", "page_id", "numero", "fuente", "motivo", "alerta", "candidatos"}]}. Solo trae los
+    conjuntos que mandan a WhatsApp. `numero` queda vacío si no es seguro: la persona elige."""
     api = _api_para_conexion(conexion_id) if SDK_DISPONIBLE else None
     if api is None or not obj_id:
         return {"error": "No hay token para la conexión.", "conjuntos": []}
     try:
-        return {"error": None, "conjuntos": [
-            {"id": str(s.get("id") or ""), "nombre": s.get("name") or "Conjunto",
-             "page_id": str(_a_dict(s.get("promoted_object") or {}).get("page_id") or ""),
-             "numero": _numero_de(api, s)}
-            for s in _origenes(api, nivel, obj_id) if _usa_whatsapp(s)]}
+        salida = []
+        for s in _origenes(api, nivel, obj_id):
+            r = numeros.de_conjunto(api, s.get("id"))
+            if _usa_whatsapp(s) or r["usa"]:
+                salida.append({
+                    "id": str(s.get("id") or ""), "nombre": s.get("name") or "Conjunto",
+                    "page_id": str(_a_dict(s.get("promoted_object") or {}).get("page_id")
+                                   or r["pagina_id"]),
+                    "numero": r["numero"] if r["seguro"] else "",
+                    **{k: r[k] for k in ("fuente", "motivo", "alerta", "candidatos")}})
+        return {"error": None, "conjuntos": salida}
     except FacebookRequestError as e:
         return {"error": _fmt_fb_error(e), "conjuntos": []}
     except Exception as e:
@@ -2174,8 +2218,9 @@ def copia_exacta(origen_id: str, nombre: str, presupuesto: float, conexion_id, c
             al_crear(nuevo)
         copia = _a_dict(_con_backoff(lambda: AdSet(nuevo, api=api).api_get(fields=_ADSET_FIELDS)))
         if numero:
-            quedo = _numero_de(api, copia)
+            quedo = _numero_de(api, copia) or _numero_de_copia(api, nuevo, numero, _pagina_de(origen))
             if not quedo:
+                numeros.anotar_pedido(nuevo, numero, _pagina_de(origen))
                 return mala("Facebook no deja comprobar con qué número quedó.")
             if not mismo_numero(quedo, numero):
                 return mala("Quedó con otro número de WhatsApp.", esperado=numero, quedo=quedo)
@@ -2467,7 +2512,7 @@ def _duplicar(nivel: str, obj_id: str, num_copias: int, presupuesto: float,
                 if not nuevo_adset_id:
                     raise RuntimeError("No se pudo crear el conjunto nuevo.")
                 db.anotar_origen(nuevo_adset_id, obj_id, "Duplicar")
-                comprobado = _comprobar_copia(api, nuevo_adset_id, numero)
+                comprobado = _comprobar_copia(api, nuevo_adset_id, numero, src)
                 avisos = [] if comprobado else [SIN_COMPROBAR.format(numero)]
                 encendido = bool(activar and comprobado)
                 if encendido:
@@ -2477,7 +2522,7 @@ def _duplicar(nivel: str, obj_id: str, num_copias: int, presupuesto: float,
                 camp_id = src.get("campaign_id")
                 creados, fallos_ad = copiar_anuncios(
                     obj_id, nuevo_adset_id, nombre_conj, camp_id, orig.get("campaign_nombre"),
-                    _campaign_es_cbo(api, camp_id), encendido, numero)
+                    _campaign_es_cbo(api, camp_id), encendido, numero if comprobado else "")
                 resultado["exitosas"].append({"id": nuevo_adset_id, "nivel": "adset",
                                               "anuncios_creados": creados,
                                               "anuncios_fallidos": fallos_ad, "avisos": avisos,
@@ -2508,9 +2553,11 @@ def _duplicar(nivel: str, obj_id: str, num_copias: int, presupuesto: float,
                     if not nuevo_as_id:
                         avisos.append(f"Facebook no creó el conjunto «{nombre_as}».")
                         continue
-                    if not _comprobar_copia(api, nuevo_as_id, numero):
+                    comprobado = _comprobar_copia(api, nuevo_as_id, numero, asrc)
+                    if not comprobado:
                         avisos.append(SIN_COMPROBAR.format(numero))
-                    nuevos.append((str(asrc.get("id") or ""), nuevo_as_id, nombre_as, numero))
+                    nuevos.append((str(asrc.get("id") or ""), nuevo_as_id, nombre_as,
+                                   numero if comprobado else ""))
                 # Todavía no hay anuncios: encender aquí no gasta nada.
                 encendido = bool(activar and nuevos and not avisos)
                 if encendido:
