@@ -20,6 +20,7 @@ import config
 import db
 import facebook_api as fb
 import flujochat_source as fc
+import foto
 
 CADA = 8                # segundos entre preguntas
 SIN_RUTA = 300          # FlujoChat viejo o sin clave: se pregunta menos
@@ -126,7 +127,11 @@ def vuelta() -> float:
         print(f"[ordenes] FlujoChat respondió {r.status_code}", flush=True)
         return CON_ERROR
     del _RESPUESTAS[:len(enviadas)]
-    ordenes = r.json().get("ordenes") or []
+    respuesta = r.json()
+    if respuesta.get("foto"):             # alguien pulsó «Actualizar ahora» en FlujoChat
+        threading.Thread(target=foto.tomar, kwargs={"a_fondo": True}, name="foto-pedida",
+                         daemon=True).start()
+    ordenes = respuesta.get("ordenes") or []
     limite = time.monotonic() + ESPERA_TANDA
     for orden in ordenes:
         queda = max(0, limite - time.monotonic())

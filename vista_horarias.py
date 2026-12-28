@@ -325,7 +325,7 @@ def _fila(a, hora, regla, que, nombre, resultado, motivo) -> dict:
     return {"_hora": hora, "Día": f"{cuando:%d/%m/%Y}", "Hora": h.hora_txt(cuando),
             "Regla": f"{regla} · {h.NOMBRES[regla]}" if regla else "Tú", "Qué hizo": que, "Conjunto": nombre,
             "Resultado": resultado, "Producto": a["producto"], "WhatsApp": a["numero"], "Cuenta": a["cuenta"],
-            "Gasto": r(a["gasto"]), "Conversaciones": r(a["conv"], 0), "Costo por conversación": r(h.costo_conv(a)),
+            "Gasto": r(a["gasto"]), "Conversaciones (Meta)": r(a["conv"], 0), "Costo por conversación": r(h.costo_conv(a)),
             "Ventas": a["ventas"], "Ingresos": r(a["ingresos"]), "ROAS": r(h.roas(a)), "Motivo": motivo}
 
 

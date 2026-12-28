@@ -947,7 +947,7 @@ _CAMPOS_HORA = ["ad_id", "adset_id", "campaign_id", "spend", "impressions", "cli
 _HORAS = {}                    # act_id → {día de la cuenta: {"ts", "filas"}}
 _HORAS_LOCKS = {}
 _HORAS_LOCK = threading.Lock()
-HORAS_RECIENTE_SEG = 240       # ayer y hoy cambian: se comparten solo entre descargas seguidas
+HORAS_RECIENTE_SEG = 240       # ayer y hoy cambian (la foto los pide siempre)
 HORAS_SEMANA_SEG = 2 * 3600    # la última semana aún puede recibir conversaciones atrasadas
 HORAS_VIEJO_SEG = 12 * 3600
 DIAS_SUELTOS = 8               # si faltan más días que estos, es más rápido pedir el total
@@ -1060,7 +1060,7 @@ def _leer_dias(cuenta, desde: str, hasta: str) -> dict:
 
 
 def olvidar_recientes() -> None:
-    """La próxima lectura vuelve a pedir a Facebook la última semana ("Actualizar cifras")."""
+    """La próxima lectura vuelve a pedir a Facebook la última semana ("Actualizar ahora")."""
     desde = (db.ahora().date() - timedelta(days=DIAS_SUELTOS)).isoformat()
     with _HORAS_LOCK:
         guardados = list(_HORAS.values())
@@ -1068,19 +1068,6 @@ def olvidar_recientes() -> None:
         for d, e in list(g.items()):
             if d >= desde:
                 e["ts"] = 0
-
-
-def calentar_dias() -> None:
-    """Deja guardados los últimos 31 días de cada cuenta: así, cambiar las fechas solo suma lo
-    que ya está. No lo hace si Facebook está cerca de su límite."""
-    with _ESTADO_LOCK:
-        uso = ESTADO.get("uso_api") or 0
-    if uso >= UMBRAL_USO or _throttled_reciente():
-        return
-    hoy = db.ahora().date()
-    desde, hasta = (hoy - timedelta(days=30)).isoformat(), hoy.isoformat()
-    _descargar_por_cuenta(lambda cuenta, cta: bool(_filas_locales(cuenta, cta, desde, hasta,
-                                                                  por_dia="todos")), "cifras")
 
 
 def _filas_locales(cuenta, cta, desde: str, hasta: str, por_dia="",
@@ -1245,57 +1232,16 @@ def _serie_por_hora(obj, zona: str, desde: str, hasta: str) -> list:
     return [{"date": d, "spend": g} for d, g in sorted(dias.items())]
 
 
-def descargar_gasto_diario(date_preset: str = "last_7d") -> dict:
-    """Gasto por DÍA y por anuncio, separado por cuenta (para el mini gráfico por fila).
-    Una sola llamada de insights por cuenta (level=ad, time_increment=1). Los datos de
-    cada cuenta son {ad_id: {"YYYY-MM-DD": spend_nativo}}.
-
-    El gasto viene en la moneda de la cuenta; el llamador lo pasa a USD."""
+def descargar_filas(desde: str, hasta: str) -> dict:
+    """La materia prima de la foto (foto.py): una fila por anuncio y día (o por hora, en cuentas de
+    otra zona) entre dos días LOCALES. SOLO LECTURA. Los datos de cada cuenta son
+    {"moneda", "filas": [{"dia", "ad_id", "adset_id", "campaign_id", "spend", "conv", …}]}."""
     def leer(cuenta, cta):
-        resultado: dict = {}
-        fechas = _fechas(date_preset)
-        horas = _filas_locales(cuenta, cta, *fechas, por_dia="si") if fechas else None
-        if horas is not None:
-            for f in horas:
-                d = resultado.setdefault(f["ad_id"], {})
-                d[f["dia"]] = d.get(f["dia"], 0.0) + f["spend"]
-            return resultado
-        for row in cuenta.get_insights(
-                params={"level": "ad", "limit": 500, "time_increment": 1,
-                        **_params_rango(date_preset, None)},
-                fields=["ad_id", "spend"]):
-            ad_id = row.get("ad_id")
-            dia = row.get("date_start")
-            if ad_id and dia:
-                resultado.setdefault(str(ad_id), {})[dia] = _to_float(row.get("spend"))
-        return resultado
-    return _descargar_por_cuenta(leer, "gasto diario")
-
-
-def descargar_dias(desde: str, hasta: str) -> dict:
-    """Gasto y conversaciones por DÍA y por anuncio entre dos fechas (incluidas), separado
-    por cuenta. Lo usan las reglas. SOLO LECTURA: una consulta de insights por cuenta.
-    Los datos de cada cuenta son {ad_id: {"YYYY-MM-DD": {"gasto": nativo, "conv": n}}}."""
-    def leer(cuenta, cta):
-        resultado: dict = {}
-        horas = _filas_locales(cuenta, cta, desde, hasta, reciente=60)   # las reglas deciden con esto
-        if horas is not None:
-            for f in horas:
-                d = resultado.setdefault(f["ad_id"], {}).setdefault(
-                    f["dia"], {"gasto": 0.0, "conv": 0.0})
-                d["gasto"] += f["spend"]
-                d["conv"] += f["conv"]
-            return resultado
-        for row in cuenta.get_insights(
-                params={"level": "ad", "limit": 500, "time_increment": 1,
-                        "time_range": {"since": desde, "until": hasta}},
-                fields=["ad_id", "spend", "actions"]):
-            ad_id, dia = row.get("ad_id"), row.get("date_start")
-            if ad_id and dia:
-                resultado.setdefault(str(ad_id), {})[dia] = {
-                    "gasto": _to_float(row.get("spend")), "conv": _conversaciones(row)}
-        return resultado
-    return _descargar_por_cuenta(leer, "reglas")
+        filas = _filas_locales(cuenta, cta, desde, hasta, por_dia="todos", reciente=0)
+        if filas is None:            # Facebook no dio sus horas: quedan los días de la cuenta
+            filas = [f for dia in _leer_dias(cuenta, desde, hasta).values() for f in dia]
+        return {"moneda": cta.get("moneda"), "filas": filas}
+    return _descargar_por_cuenta(leer, "foto")
 
 
 def descargar_interaccion(desde: str, hasta: str) -> dict:

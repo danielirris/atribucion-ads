@@ -27,6 +27,7 @@ from datetime import datetime, timedelta
 import db
 import facebook_api as fb
 import flujochat_source
+import foto
 import numeros
 import reglas
 
@@ -378,12 +379,13 @@ def leer_datos(aj: dict, ahora: datetime) -> dict:
     numeros.actualizar_seguro()              # con los chats de ahora; Facebook, solo si venció
     hoy, ayer = ahora.date().isoformat(), (ahora.date() - timedelta(days=1)).isoformat()
     elegidas = set(map(str, aj["cuentas"]))
-    descarga = fb.descargar_dias(ayer, hoy)
-    leidas = {str(act) for _c, act in descarga["partes"]}
-    if elegidas - leidas:                    # un tropiezo se intenta otra vez
+    # Una foto recién tomada: con estos mismos números quedan todas las pantallas. Una cuenta que no
+    # respondió trae los de antes, y con esos no se decide.
+    descarga = foto.para_reglas(foto.tomar(), ayer, hoy)
+    if elegidas - descarga["frescas"]:       # un tropiezo se intenta otra vez
         fb._dormir(5)
-        descarga = fb.descargar_dias(ayer, hoy)
-        leidas = {str(act) for _c, act in descarga["partes"]}
+        descarga = foto.para_reglas(foto.tomar(max_edad=0), ayer, hoy)
+    leidas = descarga["frescas"]
     ctx = reglas._Contexto(ahora, descarga)
     nombres = {str(a.get("cuenta_id")): a.get("cuenta_nombre") for a in ctx.anuncios}
     motivos = {str(f["act"]): f["motivo"] for f in descarga["fallos"] if f["act"]}

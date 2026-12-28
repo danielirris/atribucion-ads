@@ -27,15 +27,27 @@ FALLBACK = {
 }
 
 
+# El dólar con el que se tomó la última foto de Meta (foto.py). Mientras dure esa foto, TODO se
+# convierte con él: si no, dos pantallas abiertas a distinta hora darían cifras distintas.
+_FIJAS = {}
+
+
+def fijar(tasas: dict) -> None:
+    global _FIJAS
+    _FIJAS = dict(tasas)
+
+
 def _hoy() -> str:
     return db.a_texto(db.ahora())[:10]
 
 
-def tasa_a_usd(moneda: Optional[str]) -> float:
-    """Multiplicador para convertir `moneda` -> USD."""
+def tasa_a_usd(moneda: Optional[str], nueva: bool = False) -> float:
+    """Multiplicador para convertir `moneda` -> USD. `nueva`: sin mirar la de la última foto."""
     moneda = (moneda or "USD").upper().strip()
     if moneda in ("USD", ""):
         return 1.0
+    if not nueva and moneda in _FIJAS:
+        return _FIJAS[moneda]
 
     # 1) Override manual (si el usuario fijó una tasa).
     man = db.get_config(f"fx_manual_{moneda}")

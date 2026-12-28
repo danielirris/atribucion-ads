@@ -7,6 +7,7 @@ import threading
 
 import db
 import facebook_api as fb
+import foto
 import horarias
 import ordenes
 import reglas
@@ -19,6 +20,7 @@ def iniciar() -> None:
         db.init_db()
         fb.inicializar_api()
         fb.iniciar_polling()      # hilo de polling de Facebook + sync de ventas (Sheets/Supabase)
+        foto.iniciar()            # la única lectura del gasto de Meta, cada 15 minutos
         reglas.iniciar()          # revisa las reglas; solo cambia algo en Facebook si se encendió su automático
         horarias.iniciar()        # las reglas de cada hora en punto (empiezan en simulación)
         ordenes.iniciar()         # encender y apagar lo que una persona pidió desde FlujoChat

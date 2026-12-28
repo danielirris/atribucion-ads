@@ -19,6 +19,7 @@ Una regla: {"id", "nombre", "activa", "periodo", "espera_h", "cuentas": [ids], "
 """
 import json
 import threading
+import time
 import unicodedata
 import uuid
 from collections import Counter, defaultdict
@@ -27,12 +28,13 @@ from datetime import datetime, timedelta
 import db
 import desde_cambio
 import facebook_api as fb
+import foto
 import fx
 
 # campo: (nombre, cómo se lee en la frase, tipo). Los montos van en US$.
 CAMPOS = {
     "gasto": ("Gasto", "gastó", "usd"),
-    "conv": ("Conversaciones", "trajo", "conv"),
+    "conv": ("Conversaciones (Meta)", "trajo", "conv"),
     "costo_conv": ("Costo por conversación", "pagó por conversación", "usd"),
     "ventas": ("Ventas", "tuvo", "ventas"),
     "roas": ("ROAS", "tuvo un ROAS de", "x"),
@@ -334,7 +336,7 @@ class _Contexto:
         self.por_id = {str(a["ad_id"]): a for a in self.anuncios}
         self.gasto = fb.unir_partes(descarga["partes"], dict)
         # Solo sirven las cuentas que RESPONDIERON. Que una no salga en la lista no es "gastó 0".
-        self.cuentas_ok = {str(act) for _con, act in descarga["partes"]}
+        self.cuentas_ok = {str(act) for act in descarga["frescas"]}
         # La cuenta y la moneda de cada anuncio con gasto, aunque ya no esté en la lista.
         moneda_cuenta = {str(a.get("cuenta_id")): a.get("cuenta_moneda") for a in self.anuncios
                          if a.get("cuenta_id") and a.get("cuenta_moneda")}
@@ -765,11 +767,11 @@ def _revisar(estado) -> None:
     if fb._freno_general_reciente():      # el límite de una sola cuenta no frena a las demás
         estado["error"] = "Facebook pidió ir más despacio: se revisa en la próxima vuelta."
         return
-    descarga = fb.descargar_dias((ahora.date() - timedelta(days=DIAS_ATRAS)).isoformat(),
-                                 ahora.date().isoformat())
+    f = foto.tomar()                      # una recién tomada: la misma que verán las pantallas
+    descarga = _de_la_foto(f, ahora)
     estado["cuentas_sin_dato"] = [{"nombre": f["nombre"], "motivo": f["motivo"]}
                                   for f in descarga["fallos"]]
-    if not descarga["partes"]:
+    if not descarga["frescas"]:
         estado["error"] = "Facebook no entregó el gasto de ninguna cuenta."
         return
     ctx = _Contexto(ahora, descarga)
@@ -781,14 +783,7 @@ def _revisar(estado) -> None:
                  db.avisos_reglas(desde=ahora - timedelta(days=30)))
     nuevos, apagados, fallos = _guardar_avisos(ev["senalados"], abiertos, ahora,
                                                aj.get("apagar_auto") and not relevadas)
-    try:                                  # solo para mostrarla: si falla, la revisión sigue
-        ctx.desde = _desde_ultimo_cambio(ctx)
-    except Exception as e:
-        ctx.desde = {}
-        print(f"[reglas] no se pudo medir desde el último cambio ({type(e).__name__})", flush=True)
-    for c in ev["conjuntos"]:
-        c["desde_cambio"] = desde_cambio.sumar(ctx.desde.get(i) for i in c["ad_ids"])
-    _ULTIMOS.update(ahora=ahora, conjuntos=ev["conjuntos"], totales=totales_por_dia(ctx))
+    _anotar(ctx, ev, f, con_acumulado=True)
     try:                                  # subir y duplicar los que venden: aparte del apagado
         import crecer
         estado["crecer"] = {} if relevadas else crecer.revisar(
@@ -796,21 +791,6 @@ def _revisar(estado) -> None:
     except Exception as e:
         estado["crecer"] = {"error": type(e).__name__}
         print(f"[crecer] la revisión falló ({type(e).__name__})", flush=True)
-    import flujochat_source
-    try:                                  # solo para FlujoChat: si falla, la revisión sigue
-        _ULTIMOS["gasto"] = flujochat_source._gasto_anuncios(ctx)
-    except Exception as e:
-        _ULTIMOS.pop("gasto", None)
-        print(f"[flujochat] no se pudo armar el gasto ({type(e).__name__})", flush=True)
-    try:
-        _ULTIMOS["lista"] = flujochat_source._lista_anuncios(ctx)
-    except Exception as e:
-        _ULTIMOS.pop("lista", None)
-        print(f"[flujochat] no se pudo armar la lista ({type(e).__name__})", flush=True)
-    try:
-        flujochat_source.actualizar_interaccion(ctx)
-    except Exception as e:
-        print(f"[flujochat] no se pudo leer la interacción ({type(e).__name__})", flush=True)
 
     montos = [m for m in (ctx.usd(v, (ctx.por_id.get(v["ad_id"]) or {}).get("cuenta_moneda"))
                           for v in ctx.ventas) if m > 0]
@@ -825,9 +805,60 @@ def _revisar(estado) -> None:
         dudas_conv=[{"nombre": cuentas.get(k) or k, "motivo": v} for k, v in ev["dudas_conv"].items()])
 
 
-def _desde_ultimo_cambio(ctx) -> dict:
-    """Ventas y gasto de cada anuncio desde su último cambio de presupuesto (desde_cambio.py)."""
-    acumulado = fb.descargar_gasto_lifetime()
+def _de_la_foto(f, ahora) -> dict:
+    return foto.para_reglas(f, (ahora.date() - timedelta(days=DIAS_ATRAS)).isoformat(),
+                            ahora.date().isoformat())
+
+
+def _anotar(ctx, ev, f, con_acumulado=False) -> None:
+    """Deja en _ULTIMOS las cifras de la foto `f`: las leen «Probar regla» y FlujoChat. Todo junto,
+    para que nadie vea la mitad de una foto y la mitad de otra."""
+    import flujochat_source
+    try:                                  # solo para mostrarla: si falla, lo demás sigue
+        ctx.desde = _desde_ultimo_cambio(ctx, con_acumulado)
+    except Exception as e:
+        ctx.desde = {}
+        print(f"[reglas] no se pudo medir desde el último cambio ({type(e).__name__})", flush=True)
+    for c in ev["conjuntos"]:
+        c["desde_cambio"] = desde_cambio.sumar(ctx.desde.get(i) for i in c["ad_ids"])
+    nuevo = {"ahora": ctx.ahora, "conjuntos": ev["conjuntos"], "totales": totales_por_dia(ctx, f),
+             "foto": f, "gasto": None, "lista": None}
+    for clave, armar in (("gasto", lambda: flujochat_source._gasto_anuncios(ctx, f)),
+                         ("lista", lambda: flujochat_source._lista_anuncios(ctx))):
+        try:
+            nuevo[clave] = armar()
+        except Exception as e:
+            print(f"[flujochat] no se pudo armar: {clave} ({type(e).__name__})", flush=True)
+    _ULTIMOS.update(nuevo)
+
+
+def poner_al_dia(f) -> None:
+    """Con cada foto nueva: vuelve a sacar las cifras de los conjuntos y las manda a FlujoChat. No
+    revisa reglas ni cambia nada en Facebook."""
+    import flujochat_source
+    ahora, aj = db.ahora(), ajustes()
+    ctx = _Contexto(ahora, _de_la_foto(f, ahora))
+    salud = salud_ventas(ctx.ventas, set(ctx.por_id), ctx.fuente, ahora, aj["cobertura_min"])
+    ev = evaluar(ctx, [], aj, salud, db.avisos_reglas("siguiendo"),
+                 db.avisos_reglas(desde=ahora - timedelta(days=30)))
+    _anotar(ctx, ev, f)
+    flujochat_source.enviar_resumen(ultima_revision())
+    try:                                  # cada 3 horas, después de mandar lo importante
+        flujochat_source.actualizar_interaccion(ctx)
+    except Exception as e:
+        print(f"[flujochat] no se pudo leer la interacción ({type(e).__name__})", flush=True)
+
+
+ACUMULADO_SEG = 50 * 60
+_ACUMULADO = {"ts": 0.0, "datos": None}
+
+
+def _desde_ultimo_cambio(ctx, nuevo=True) -> dict:
+    """Ventas y gasto de cada anuncio desde su último cambio de presupuesto (desde_cambio.py). El
+    acumulado de Facebook se vuelve a pedir en cada revisión, no con cada foto."""
+    if nuevo or not _ACUMULADO["datos"] or time.time() - _ACUMULADO["ts"] > ACUMULADO_SEG:
+        _ACUMULADO.update(ts=time.time(), datos=fb.descargar_gasto_lifetime())
+    acumulado = _ACUMULADO["datos"]
     cuentas = {str(act) for _con, act in acumulado["partes"]}
     return desde_cambio.calcular(
         ctx.anuncios, fb.unir_partes(acumulado["partes"], dict),
@@ -840,19 +871,18 @@ def _desde_ultimo_cambio(ctx) -> dict:
         ctx.ahora, ctx.fuente, completar=True)
 
 
-def totales_por_dia(ctx) -> dict:
-    """{día: {gasto, conv, ventas, ingresos}} en US$ de TODOS los anuncios, encendidos y
-    apagados, y las ventas sin anuncio: lo mismo que suma el cuadro del Dashboard."""
+def totales_por_dia(ctx, f) -> dict:
+    """{día: {gasto, conv, ventas, ingresos}} en US$ de TODO lo que gastó en la foto `f` y de TODAS
+    las ventas, tengan anuncio conocido o no: lo mismo que suma el cuadro del Dashboard."""
+    n_dias = (ctx.hoy - datetime.fromisoformat(f["desde"]).date()).days
     dias = {(ctx.hoy - timedelta(days=n)).isoformat():
-            {"gasto": 0.0, "conv": 0.0, "ventas": 0, "ingresos": 0.0} for n in range(DIAS_ATRAS + 1)}
-    for i, a in ctx.por_id.items():
-        for d, f in ctx.gasto.get(i, {}).items():
-            if d in dias:
-                dias[d]["gasto"] += float(f.get("gasto") or 0) * ctx.tasa(a.get("cuenta_moneda"))
-                dias[d]["conv"] += float(f.get("conv") or 0)
+            {"gasto": 0.0, "conv": 0.0, "ventas": 0, "ingresos": 0.0} for n in range(n_dias + 1)}
+    for d, t in foto.totales(f).items():
+        if d in dias:
+            dias[d].update(t)
     for v in ctx.ventas:
         a = ctx.por_id.get(v["ad_id"])
-        if v["hora"][:10] in dias and (a or not v["ad_id"]):
+        if v["hora"][:10] in dias:
             dias[v["hora"][:10]]["ventas"] += 1
             dias[v["hora"][:10]]["ingresos"] += ctx.usd(v, a and (a.get("cuenta_moneda") or "USD"))
     return dias

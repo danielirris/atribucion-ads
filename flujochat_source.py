@@ -108,7 +108,6 @@ def sincronizar() -> dict:
 
 
 def _sincronizar() -> dict:
-    import supabase_source   # _moneda_de: país → moneda, la misma regla que Supabase
     ventas, completo = _todas()
     ya = db.ventas_por_ext(HOJA)
     insertadas = actualizadas = quitadas = sin_valor = sin_periodo = 0
@@ -118,16 +117,11 @@ def _sincronizar() -> dict:
             if ext_id in ya:
                 quitadas += db.borrar_venta_ext(HOJA, ext_id)
             continue
-        if v.get("monto") is not None and v.get("moneda"):
-            valor, moneda_col = float(v["monto"]), v["moneda"]
-        elif v.get("montoUsd") is not None:
-            valor, moneda_col = float(v["montoUsd"]), "USD"
-        else:
-            # Llegó a una cuenta del negocio, pero no se leyó el monto: es una venta de 0.
-            valor, moneda_col = 0.0, v.get("moneda") or "USD"
-            sin_valor += 1
+        # Los dólares que FlujoChat guardó con la venta, no los de hoy: así los ingresos son los
+        # mismos en todas las pantallas. Sin monto leído, es una venta de 0 (allá también).
+        valor, moneda = float(v.get("montoUsd") or 0), "USD"
+        sin_valor += v.get("montoUsd") is None
         pais = (v.get("pais") or "").strip() or None
-        moneda = supabase_source._moneda_de(pais, moneda_col)
         ad_id = (v.get("adId") or "").strip()
         guardado = ya.get(ext_id)
         if guardado:
@@ -282,30 +276,27 @@ def _corto(txt, n) -> str:
     return txt if len(txt) <= n else txt[: n - 1] + "…"
 
 
-MAX_ANUNCIOS = 1200
+MAX_ANUNCIOS = 2000
 
 
-def _gasto_anuncios(ctx) -> list:
-    """El gasto por día de CADA anuncio que gastó, encendido o apagado: con el ad_id FlujoChat
-    sabe a qué producto llegó la gente y le suma su gasto."""
+def _gasto_anuncios(ctx, f) -> list:
+    """Gasto y conversaciones por día de CADA anuncio de la foto `f`, encendido o apagado: con el
+    ad_id FlujoChat sabe a qué producto llegó la gente y le suma lo suyo."""
+    import foto
     filas = []
-    for ad_id, por_dia in ctx.gasto.items():
-        dias = {d: float(f.get("gasto") or 0) for d, f in por_dia.items() if f.get("gasto")}
+    for act, parte, ad_id, anuncio in foto.anuncios(f):
+        dias = {d: m for d, m in anuncio["dias"].items() if m["usd"] or m["conv"]}
         if not dias:
             continue
         a = ctx.por_id.get(str(ad_id)) or {}
-        moneda = (a.get("cuenta_moneda") or ctx.monedas_gasto.get(str(ad_id)) or "").upper()
-        if not moneda:
-            continue        # sin moneda no se puede pasar a dólares: mejor no inventar
-        tasa = ctx.tasa(moneda)
         filas.append({
             "adId": str(ad_id), "nombre": _corto(a.get("nombre"), 200),
-            "campanaId": str(a.get("campaign_id") or ""),
+            "campanaId": str(a.get("campaign_id") or anuncio["campaign_id"]),
             "campana": _corto(a.get("campaign_nombre"), 200),
-            "cuentaId": str(a.get("cuenta_id") or ctx.cuenta_gasto.get(str(ad_id)) or ""),
-            "cuenta": _corto(a.get("cuenta_nombre"), 200), "moneda": moneda,
-            "dias": [{"dia": d, "gasto": round(g, 2), "usd": round(g * tasa, 4)}
-                     for d, g in sorted(dias.items())]})
+            "cuentaId": act, "cuenta": _corto(a.get("cuenta_nombre") or parte["nombre"], 200),
+            "moneda": parte["moneda"],
+            "dias": [{"dia": d, "gasto": round(m["spend"], 2), "usd": m["usd"],
+                      "conv": round(m["conv"])} for d, m in sorted(dias.items())]})
     filas.sort(key=lambda f: -sum(d["usd"] for d in f["dias"]))
     return filas[:MAX_ANUNCIOS]
 
@@ -459,8 +450,14 @@ def armar_resumen(estado: dict) -> dict:
 
     # Solo lo que se descargó completo: si la última revisión falló, va el de la anterior.
     gasto = reglas._ULTIMOS.get("gasto")
-    extra = {"gasto": {"cuando": _iso(reglas._ULTIMOS["ahora"]), "hoy": hoy.isoformat(),
-                       "anuncios": gasto}} if gasto is not None else {}
+    f = reglas._ULTIMOS.get("foto") or {}
+    extra = {"gasto": {
+        "cuando": _iso(f["cuando"] or f["intento"]), "intento": _iso(f["intento"]),
+        "desde": f["desde"], "hoy": f["hoy"], "anuncios": gasto,
+        "tasas": {m: t for m, t in f["tasas"].items() if m != "USD"},
+        "faltan": [{"nombre": _corto(x["nombre"], 200), "motivo": _corto(x["motivo"], 300),
+                    "cuando": _iso(x["cuando"])} for x in f["faltan"][:50]],
+    }} if gasto is not None else {}
     extra.update(_interaccion())
     lista = reglas._ULTIMOS.get("lista")
     if lista is not None:

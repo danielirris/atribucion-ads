@@ -33,6 +33,7 @@ import calculos
 import crecer
 import facebook_api as fb
 import flujochat_source
+import foto
 import excel_watcher as watcher
 import supabase_source as supa
 import vista_horarias
@@ -61,7 +62,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v200 · 2026-12-28"
+APP_VERSION = "v201 · 2026-12-28"
 
 # Límites para pintar las filas y para avisar al duplicar. Se cambian en Configuración →
 # Límites y colores; estos son los que trae la app. Montos en US$.
@@ -329,7 +330,7 @@ class _CacheFB:
     otra vez el gasto de TODAS las cuentas de todos los Business, y la pantalla
     quedaba gris (parecía que los botones no funcionaban). Ahora, si el dato está
     vencido se devuelve el último al instante y se refresca en un hilo aparte; solo
-    la primera carga (o tras "Actualizar cifras"/"Recargar") espera a Facebook.
+    la primera carga (o tras "Recargar Facebook") espera a Facebook.
 
     Los datos se guardan POR CUENTA. Si una cuenta falla, conserva sus últimos datos
     buenos (antes quedaban vacíos: el gasto desaparecía y la ganancia salía inflada) y
@@ -491,6 +492,51 @@ class _CacheFB:
                     e["forzar"] = next(alm["turno"])
 
 
+class _DeFoto:
+    """Lo mismo que _CacheFB, pero de la única foto de Meta (foto.py), que es la que también usan
+    las reglas, Telegram y FlujoChat. `leer(foto, desde, hasta)` saca las cifras. Las fechas que no
+    caben en la foto (más de 31 días atrás) se piden aparte con `otra`."""
+
+    def __init__(self, leer, fechas, otra):
+        self.leer, self.fechas, self.otra = leer, fechas, otra
+
+    def _rango(self, args):
+        r = self.fechas(*args)
+        return r if r and foto.cubre(*r) else None
+
+    def falta(self, args):
+        r = self._rango(args)
+        return not foto.hay(r[0]) if r else self.otra.falta(args)
+
+    def _cargar(self, args):
+        r = self._rango(args)
+        return foto.actual(r[0]) if r else self.otra._cargar(args)
+
+    def __call__(self, *args):
+        r = self._rango(args)
+        return self.leer(foto.actual(r[0]), *r) if r else self.otra(*args)
+
+    def estado(self, *args):
+        return foto.estado() if self._rango(args) else self.otra.estado(*args)
+
+    def quienes_faltan(self, *args):
+        if not self._rango(args):
+            return self.otra.quienes_faltan(*args)
+        sin = foto.estado()[1]
+        con_dato = {str(act) for _c, act in foto.actual()["partes"]}
+
+        def falta(a):
+            act = str(a.get("cuenta_id") or "")
+            return act not in con_dato and any(
+                x.get("todo") or x["act"] == act
+                or (x["act"] is None and str(x["con"]) == str(a.get("conexion_id") or 0))
+                for x in sin)
+        return falta if sin else (lambda a: False)
+
+    def clear(self, solo_fallidas=False):
+        self.otra.clear(solo_fallidas)
+
+
 def _nombres(items, maximo=4) -> str:
     """Nombres de cuentas sin repetir, listos para Markdown: "A, B y 2 más"."""
     vistos = list(dict.fromkeys(re.sub(r"([\\\\`*_\[\]$~<>])", r"\\\1", str(x["nombre"])) for x in items))
@@ -507,7 +553,19 @@ def _por_motivo(items) -> str:
     return " ".join(f"**{_nombres(v)}:** {m}." for m, v in grupos.items())
 
 
-def _aviso_fb(llamadas, si_falta, reintento="Pulsa **Actualizar cifras** para reintentar.") -> str:
+def _hora12(dt) -> str:
+    """10:15 AM, igual que en FlujoChat."""
+    return f"{dt.hour % 12 or 12}:{dt:%M} {'AM' if dt.hour < 12 else 'PM'}"
+
+
+def _actualizar_ahora(todo=False):
+    """Toma otra foto de Meta. La usan todas las pantallas, las reglas, Telegram y FlujoChat."""
+    foto.tomar(a_fondo=True, max_edad=0 if todo else foto.MIN_SEG)
+    _gasto_lifetime_cache.clear(solo_fallidas=not todo)
+    _gasto_pais_cache.clear()
+
+
+def _aviso_fb(llamadas, si_falta, reintento="Pulsa **Actualizar ahora** para reintentar.") -> str:
     """Aviso (Markdown) si Facebook no entregó algo de `llamadas` [(caché, args)]: qué cuentas
     usan datos anteriores y de qué hora, a cuáles no se les conoce el gasto, por qué, y qué
     hacer. `si_falta`: qué pasa en pantalla con las que no tienen datos. "" si todo está bien."""
@@ -520,11 +578,11 @@ def _aviso_fb(llamadas, si_falta, reintento="Pulsa **Actualizar cifras** para re
         return ""
     ahora, txt = db.ahora(), []
     if sin_datos:
-        txt.append(f"**No se conoce el gasto de {_nombres(sin_datos)}.** Facebook no respondió y no "
+        txt.append(f"**Falta la cuenta {_nombres(sin_datos)}.** Facebook no respondió y no "
                    f"hay datos guardados que sirvan para estas fechas. {si_falta}")
     if atrasadas:
         mas_vieja = min(x["cuando"] for x in atrasadas)
-        hora = mas_vieja.strftime("%H:%M" if mas_vieja.date() == ahora.date() else "%d/%m %H:%M")
+        hora = ("" if mas_vieja.date() == ahora.date() else mas_vieja.strftime("%d/%m ")) + _hora12(mas_vieja)
         desde = "desde las" if len({x["cuando"] for x in atrasadas}) > 1 else "de las"
         txt.append(f"**Los datos de {_nombres(atrasadas)} son {desde} {hora}** "
                    f"({_fmt_hace(mas_vieja, ahora)}). Facebook no entregó unos más nuevos.")
@@ -554,12 +612,13 @@ def _insights_fb(date_preset: str, nivel: str = "ad", since: str = "", until: st
     return d
 
 
-# Gasto diario por anuncio (mini gráfico de cada fila) y gasto acumulado (lifetime,
-# para "gasto desde el último cambio"). Misma frescura que los insights.
-_insights_cache = _CacheFB("insights", _insights_fb, INSIGHTS_TTL)
-_gasto_diario_cache = _CacheFB("gasto_diario",
-                               lambda date_preset="last_7d": fb.descargar_gasto_diario(date_preset),
-                               INSIGHTS_TTL, otro_dia=True)
+# Cifras por anuncio y gasto por día: salen de la foto. El acumulado de siempre (para "gasto desde
+# el último cambio") y los rangos de más de 31 días se piden aparte.
+_insights_cache = _DeFoto(
+    foto.metricas,
+    lambda preset, nivel="ad", since="", until="": (since, until) if since and until else fb._fechas(preset),
+    _CacheFB("insights", _insights_fb, INSIGHTS_TTL))
+_gasto_diario_cache = _DeFoto(foto.gasto_diario, fb._fechas, None)      # nunca pasa de 30 días
 _gasto_lifetime_cache = _CacheFB("gasto_lifetime", lambda: fb.descargar_gasto_lifetime(),
                                  INSIGHTS_TTL, otro_dia=True)
 
@@ -615,10 +674,7 @@ def _recargar_facebook():
         except Exception:
             _huerf = 0
         try:
-            _insights_cache.clear()
-            _gasto_diario_cache.clear()
-            _gasto_lifetime_cache.clear()
-            _gasto_pais_cache.clear(solo_fallidas=True)
+            _actualizar_ahora(todo=True)
         except Exception:
             pass
     if r["num_anuncios"]:
@@ -1482,7 +1538,6 @@ def _preparar_hoy():
     if _hay_conexion_fb():
         def tarea():
             _precalentar_fb(_llamadas_dashboard("today", "", ""))
-            fb.calentar_dias()       # los demás días, para que cambiar de fechas sea inmediato
         threading.Thread(target=tarea, daemon=True).start()
     return True
 
@@ -1706,6 +1761,16 @@ def seccion_vista_general():
     # El cuadro de totales suma encendidos Y apagados: un anuncio que apagaste hoy también
     # gastó y vendió hoy. "Estado" solo elige qué filas se ven en la tabla.
     totales = cifras.por_cuenta(anuncios)
+    # Sin filtros, el total es TODO lo que gastó: también los anuncios que ya no salen en la lista.
+    # Es la misma suma que hacen FlujoChat, las reglas y Telegram.
+    acota = bool(suyo or business_sel or cuentas_sel or campanas_sel or productos_sel
+                 or pais_sel != "Todos" or q or st.session_state.get("f_solo_vig"))
+    conocidos = {str(a["ad_id"]) for a in todos}
+    if not acota:
+        fuera = [m for i, m in insights.items() if str(i) not in conocidos and m.get("usd")]
+        if fuera:
+            totales.append({"gasto": sum(m["usd"] for m in fuera), "ingresos": 0.0, "num": 0,
+                            "conv": sum(m["conversaciones"] for m in fuera), "sin_gasto": False})
     # Utilidad desde el último cambio: la suma de los encendidos, cada uno desde el suyo.
     por_ad = cifras.desde(anuncios) if anuncios else {}
     desde = [por_ad[str(a["ad_id"])] for a in anuncios if _es_activo(a) and str(a["ad_id"]) in por_ad]
@@ -1717,44 +1782,29 @@ def seccion_vista_general():
         for f in filas:
             f["producto"] = de_anuncio[f["ad_rep"]]
 
-    # Ventas realmente SIN ad_id (POST ID vacío), SIEMPRE dentro del rango de fechas
-    # (ventas_agg ya viene filtrado por cutoff/hasta). Se suman al total. Las ventas
-    # con un ID que no coincide con ningún anuncio (huérfanas) NO se cuentan aquí:
-    # esas se explican en el "Cuadre de ventas" para no inflar el número.
+    # Las ventas sin anuncio conocido (llegaron sin ID, o el suyo ya no está en la lista) también
+    # suman en el total. No se sabe de qué campaña, cuenta o país son: con un filtro de esos no
+    # cuentan, porque inflarían su ganancia. Con solo Business, cuentan las fuentes de ese Business.
     sin_adid = None
-    # Las ventas "sin ad id" NO se pueden atribuir a una campaña/anuncio/cuenta concreta.
-    # Si hay un filtro que acota por debajo del Business (campaña, producto, cuenta, país,
-    # búsqueda o vigilancia), NO se suman al total (si no, inflan la ganancia como si
-    # fueran de ese filtro). Con solo Business (o sin filtro) sí se incluyen.
-    _filtro_acota = bool(suyo or cuentas_sel or campanas_sel or productos_sel
-                         or (pais_sel != "Todos") or q or st.session_state.get("f_solo_vig"))
-    if fuente != "meta" and not _filtro_acota:
-        moneda_v = db.get_config("moneda_ventas", "auto")
-        if moneda_v and moneda_v != "auto":
-            rate_sa = fx.tasa_a_usd(moneda_v)
-        else:
-            from collections import Counter
+    if fuente != "meta" and (not acota or business_sel and not (
+            suyo or cuentas_sel or campanas_sel or productos_sel or pais_sel != "Todos" or q
+            or st.session_state.get("f_solo_vig"))):
+        from collections import Counter
+        moneda_v = db.get_config("moneda_ventas", "auto") or "auto"
+        if moneda_v == "auto":
             monc = Counter((a.get("cuenta_moneda") or "USD") for a in todos)
-            rate_sa = fx.tasa_a_usd(monc.most_common(1)[0][0] if monc else "USD")
-        # Ventas SIN ad_id por fuente -> se atribuyen al Business de su fuente. Si hay
-        # filtro de Business activo, solo cuentan las fuentes de ESE Business.
-        sin_por_fuente = db.ventas_sin_adid_por_fuente(cutoff, hasta_dt)
-        mapa_biz = _business_por_fuente()
-        _fb_moneda = (moneda_v if (moneda_v and moneda_v != "auto")
-                      else (monc.most_common(1)[0][0] if monc else "USD"))
-        sa_num, sa_ing_usd = 0, 0.0
-        for fnt, d in sin_por_fuente.items():
-            if business_sel:
-                bizs = mapa_biz.get(fnt) or []
-                if not (set(bizs) & set(business_sel)):
-                    continue   # ninguna de sus Business está en el filtro
-            sa_num += int(d.get("num") or 0)
-            # Cada venta sin ad_id se convierte con SU moneda (por país); las de moneda
-            # desconocida ('?') usan el respaldo _fb_moneda.
-            for mon, val in (d.get("por_moneda") or {}).items():
-                sa_ing_usd += val * fx.tasa_a_usd(_fb_moneda if mon == "?" else mon)
+            moneda_v = monc.most_common(1)[0][0] if monc else "USD"
+        if business_sel:
+            mapa_biz = _business_por_fuente()
+            sueltas = [d for fnt, d in db.ventas_sin_adid_por_fuente(cutoff, hasta_dt).items()
+                       if set(mapa_biz.get(fnt) or []) & set(business_sel)]
+        else:
+            sueltas = [d for i, d in ventas_agg.items() if str(i or "").strip() not in conocidos]
+        sa_num = sum(int(d.get("num") or d.get("num_ventas") or 0) for d in sueltas)
         if sa_num:
-            sin_adid = {"num": sa_num, "ingreso_usd": sa_ing_usd}
+            sin_adid = {"num": sa_num, "ingreso_usd": sum(
+                val * fx.tasa_a_usd(moneda_v if mon == "?" else mon)
+                for d in sueltas for mon, val in (d.get("por_moneda") or {}).items())}
 
     # Si Facebook falló, se dice ANTES de las cifras: de eso dependen las decisiones.
     aviso = _aviso_fb([(_insights_cache, (date_preset, "ad", since, until))],
@@ -1770,7 +1820,7 @@ def seccion_vista_general():
     if since:       # calendario: las fechas elegidas (hasta_dt es el día siguiente al último)
         fechas = " a ".join(dict.fromkeys(
             d.strftime("%d/%m/%Y") for d in (cutoff, hasta_dt - timedelta(days=1))))
-    _render_totales(totales, sin_adid, fechas, desde=desde, con_filtros=bool(_filtro_acota or business_sel))
+    _render_totales(totales, sin_adid, fechas, desde=desde, con_filtros=acota)
 
     if suyo:
         st.caption("Aquí cuentan las ventas que llegaron por sus anuncios. Las que llegaron sin "
@@ -1907,7 +1957,7 @@ def _cuadre_ventas(todos, ventas_agg, filas, rango_lbl, cutoff=None, hasta=None)
     for ad_id, v in ventas_agg.items():
         n = int(v.get("num_ventas") or 0)
         aid = str(ad_id).strip()
-        if aid.lower() in ("", "nan", "none"):
+        if aid.lower() in ("", "nan", "none", "(sin anuncio)"):
             sin_id += n
         elif aid not in ids_conocidos:
             huerfanas += n
@@ -1920,13 +1970,13 @@ def _cuadre_ventas(todos, ventas_agg, filas, rango_lbl, cutoff=None, hasta=None)
             f"**{total_rango}** venta(s) registradas en la base para **«{rango_lbl}»** "
             "(solo esta fecha). Se reparten así:\n\n"
             f"- **{mostradas}** se muestran en la tabla (anuncios visibles).\n"
-            f"- **{sin_id}** sin AD ID (fila vacía) — sí van en el total.\n"
+            f"- **{sin_id}** sin anuncio — sí van en el total.\n"
             f"- **{ocultas}** ocultas en la tabla por filtros (Estado/Producto/País/Cuenta/Buscar). "
             "Las que oculta **Estado** sí suman en el cuadro de totales. Para ver todas, "
             "pon **Estado = Todos** y quita los demás filtros.\n"
             f"- **{huerfanas}** huérfanas: su ID no coincide con ningún anuncio cargado "
             "(el anuncio es de una cuenta/token que no está conectado, o fue borrado). "
-            "Conecta/recarga esa cuenta para atribuirlas.")
+            "También van en el total. Conecta/recarga esa cuenta para atribuirlas.")
         if huerf_detalle:
             st.caption("IDs huérfanos (más ventas primero):")
             st.dataframe(
@@ -2066,7 +2116,8 @@ def _render_totales(filas, sin_adid, rango, con_filtros=False, desde=()):
                  ayuda="En 1,00x los ingresos igualan al gasto")
         + _celda("Costo por venta", v_cv, m_cv)
         + _celda("Costo por conversación", v_cc, m_cc,
-                 otra=("Cantidad de conversaciones", v_conv))
+                 ayuda="Gasto de Meta ÷ Conversaciones (Meta)",
+                 otra=("Conversaciones (Meta)", v_conv))
         + _celda("Utilidad desde el último cambio", v_ud, m_ud, cls_ud,
                  ayuda="Anuncios encendidos: ingresos menos gasto, cada uno desde su último "
                        "cambio de presupuesto. No depende de la fecha elegida"))
@@ -2079,7 +2130,7 @@ def _render_totales(filas, sin_adid, rango, con_filtros=False, desde=()):
     if sa_num:
         st.markdown(
             f'<div class="caja-m" title="Sí están incluidas en el total; no se pudieron '
-            f'atribuir a un anuncio (fila sin POST ID o ID que no coincide).">'
+            f'atribuir a un anuncio (llegaron sin ID, o su anuncio ya no está en la lista).">'
             f'El total incluye {sa_num} venta(s) sin ID de anuncio · {_usd(sa_ing)}'
             f'</div>', unsafe_allow_html=True)
 
@@ -2424,10 +2475,10 @@ def _render_lista_nativa(filas, nivel):
     name_w = 5.6 if st.session_state.get("f_ancho_nombre") else 3.6
     GRID_W = [name_w, .95, .8, .9, .85, .6, .9, .95, .9, .8, 1.0, 1.05, 1.25]
     ayudas = {"Presupuesto": "Presupuesto diario", "Gasto": "Importe gastado",
-              "Costo/conv.": "Costo por conversación. En rojo si pasa de " + _usd(_limites()["conv"]),
+              "Costo/conv.": "Costo por conversación: gasto ÷ Conversaciones (Meta). En rojo si pasa de " + _usd(_limites()["conv"]),
               "CPM": "Costo por mil impresiones; debajo, el CTR",
               "Costo/venta": "Costo por venta", "Ganancia": "Ingresos menos gasto",
-              "Conv.": "Conversaciones",
+              "Conv.": "Conversaciones (Meta)",
               "ROAS": ("Ingresos ÷ gasto. La línea de debajo marca el equilibrio (1,00x): "
                        "a la izquierda pierde, a la derecha gana."),
               "Último cambio": ("Cuánto hace del último cambio de presupuesto. "
@@ -3196,7 +3247,7 @@ def _detalle_info(f):
             "Compras (Meta)": (int(f["compras_meta"]) if f.get("compras_meta") is not None else "—"),
             "Valor compras (Meta, USD)": (_usd((f.get("compras_valor_meta") or 0) * rate)
                                           if f.get("compras_valor_meta") is not None else "—"),
-            "Conversaciones": int(f["conv"]) if f["conv"] is not None else "—",
+            "Conversaciones (Meta)": int(f["conv"]) if f["conv"] is not None else "—",
             "Ventas (tus fuentes)": f["num"],
             "Ingresos (tus fuentes, USD)": _usd(f["ingresos"]),
         }
@@ -3213,8 +3264,13 @@ def _detalle_grafica(f):
     ndias, preset = _rangos[_sel]
     dias = [(ahora - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(ndias - 1, -1, -1)]
     rate = f.get("rate_c") or 1.0
-    serie = fb.serie_diaria(f.get("status_obj_id"), f.get("status_nivel", "ad"),
-                            f.get("conexion_id"), date_preset=preset)
+    rango = fb._fechas(preset)
+    if foto.cubre(*rango):
+        serie = (None if f.get("sin_gasto") else
+                 foto.serie(foto.actual(rango[0]), f.get("status_obj_id"), f.get("status_nivel", "ad"), *rango))
+    else:
+        serie = fb.serie_diaria(f.get("status_obj_id"), f.get("status_nivel", "ad"),
+                                f.get("conexion_id"), date_preset=preset)
     sin_respuesta = serie is None      # Facebook falló: no es lo mismo que "gastó 0"
     gasto_por_dia = {s["date"]: s["spend"] * rate for s in (serie or []) if s.get("date")}
     vd = db.ventas_diarias(f["ad_ids"], ahora - timedelta(days=ndias))
@@ -4177,10 +4233,8 @@ def _gate_password():
 #  Sección — Conexiones (multi-Business / tokens)
 # --------------------------------------------------------------------------- #
 def _limpiar_cache_insights():
-    try:
-        _insights_cache.clear()
-    except Exception:
-        pass
+    """Cambiaron las conexiones: la foto se vuelve a tomar por detrás."""
+    threading.Thread(target=foto.tomar, kwargs={"a_fondo": True, "max_edad": 0}, daemon=True).start()
 
 
 def _guardar_conexion_probada(alias: str, token: str, app_id: str, app_secret: str,
@@ -5651,9 +5705,11 @@ def _panel_moneda():
     cc1, cc2 = st.columns(2)
     if cc1.button("Fijar tipo de cambio manual") and m_manual.strip() and t_manual > 0:
         db.set_config(f"fx_manual_{m_manual.strip().upper()}", str(t_manual))
+        foto.tomar(max_edad=0)       # todas las pantallas pasan al nuevo cambio a la vez
         st.success(f"Tipo de cambio manual fijado: 1 {m_manual.strip().upper()} = {t_manual:.5f} USD.")
     if cc2.button("Quitar manual (volver a automático)") and m_manual.strip():
         db.set_config(f"fx_manual_{m_manual.strip().upper()}", "")
+        foto.tomar(max_edad=0)
         st.success("Se quitó el tipo de cambio manual; vuelve al automático.")
 
 
@@ -6062,6 +6118,7 @@ def pagina_graficos():
     # ---------- Series diarias (gasto USD e ingresos USD) ----------
     dias = [(medianoche - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(ndias - 1, -1, -1)]
     gd = _gasto_diario_cache(preset)   # {ad_id: {dia: spend_nat}}; {} si no hay conexión
+    monedas_foto = {str(i): p["moneda"] for _a, p, i, _x in foto.anuncios(foto.actual())}
     _rate_cache = {}
 
     def _rc(m):
@@ -6073,7 +6130,7 @@ def pagina_graficos():
     for aid, serie in (gd or {}).items():
         if suyo and str(aid) not in ids:
             continue
-        r = _rc(ad_mon.get(aid, "USD"))
+        r = _rc(ad_mon.get(aid) or monedas_foto.get(str(aid)))
         for d, sp in serie.items():
             if d in gasto_dia:
                 gasto_dia[d] += (sp or 0.0) * r
@@ -6127,7 +6184,7 @@ def pagina_graficos():
         ins = {k: m for k, m in ins.items() if str(k) in ids}
     aviso = _aviso_fb([(_gasto_diario_cache, (preset,)), (_insights_cache, (preset, "ad", "", ""))],
                       "No se suma aquí, así que la ganancia sale **más alta de lo real**.",
-                      "Pulsa **Actualizar cifras** en el Dashboard para reintentar.") if _hay_conexion_fb() else ""
+                      "Pulsa **Actualizar ahora** en el Dashboard para reintentar.") if _hay_conexion_fb() else ""
     if aviso:
         sitio_aviso.warning(aviso)
     impresiones = sum((m.get("impressions") or 0) for m in ins.values())
@@ -6139,7 +6196,7 @@ def pagina_graficos():
     st.subheader("De conversación a venta")
     pct = (ventas_rango / conversaciones * 100.0) if conversaciones > 0 else 0.0
     m1, m2, m3 = st.columns(3)
-    m1.metric("Conversaciones", f"{int(conversaciones):,}".replace(",", "."))
+    m1.metric("Conversaciones (Meta)", f"{int(conversaciones):,}".replace(",", "."))
     m2.metric("Ventas", f"{int(ventas_rango):,}".replace(",", "."))
     m3.metric("Terminan en venta", _pct(pct, 1))
     st.caption("El Dashboard muestra este porcentaje debajo de Ventas, para el rango elegido allí")
@@ -6148,7 +6205,7 @@ def pagina_graficos():
     st.subheader("Embudo")
     # Lista con barras finas: cada paso, su cantidad y su parte de las impresiones.
     pasos = [("Impresiones", impresiones), ("Clics", clics),
-             ("Conversaciones", conversaciones), ("Ventas", ventas_rango)]
+             ("Conversaciones (Meta)", conversaciones), ("Ventas", ventas_rango)]
     filas_emb = ""
     for nombre, n in pasos:
         parte = (n / impresiones * 100.0) if impresiones > 0 else 0.0
@@ -6183,7 +6240,7 @@ def pagina_productos():
     insights = _insights_cache(date_preset, "ad", since, until)
     aviso = _aviso_fb([(_insights_cache, (date_preset, "ad", since, until))],
                       "No se suma aquí, así que la ganancia sale **más alta de lo real**.",
-                      "Pulsa **Actualizar cifras** en el Dashboard para reintentar.") if _hay_conexion_fb() else ""
+                      "Pulsa **Actualizar ahora** en el Dashboard para reintentar.") if _hay_conexion_fb() else ""
     if aviso:
         st.warning(aviso)
 
@@ -6243,6 +6300,9 @@ def pagina_productos():
             gasto_prod[P] += sp
         else:
             gasto_otros += sp
+
+    conocidos = {str(a["ad_id"]) for a in todos}      # los que ya no salen en la lista también gastaron
+    gasto_otros += sum(m.get("usd") or 0 for i, m in insights.items() if str(i) not in conocidos)
 
     # Ventas/ingresos por producto (columna 'producto' de las ventas) -> USD por moneda.
     ing_prod = {P: 0.0 for P in productos}
@@ -6700,7 +6760,7 @@ def _dialog_regla():
         malos = reglas.problemas(r)
         if any(c["campo"] in ("costo_conv", "costo_venta", "roas") for c in r["condiciones"]):
             st.caption("Si no hay conversaciones, ventas o gasto, ese costo o el ROAS no se puede "
-                       "calcular y la regla no se cumple. Para ese caso, usa «Conversaciones "
+                       "calcular y la regla no se cumple. Para ese caso, usa «Conversaciones (Meta) "
                        "igual a 0» o «Ventas igual a 0».")
         if malos == ["Ponle un nombre."] or not malos:
             st.markdown(f'<div class="rg-vista"><b>{_html.escape(reglas.frase(r))}</b>'
@@ -7373,6 +7433,22 @@ def _timer_actualizacion():
     st.markdown(f'<div class="estado-linea">{"".join(partes)}</div>', unsafe_allow_html=True)
 
 
+def _linea_foto():
+    """«Datos de Meta de las 10:15 AM» y el dólar usado: lo mismo que dicen las demás pantallas."""
+    if not _hay_conexion_fb():
+        return
+    f = foto.actual()
+    cuando = f["cuando"]
+    if cuando:
+        dia = "" if cuando.date() == db.ahora().date() else f" del {cuando:%d/%m}"
+        txt = f"Datos de Meta de las {_hora12(cuando)}{dia}"
+        st.session_state["_foto_vista"] = db.a_texto(cuando)
+    else:
+        txt = "Meta todavía no ha entregado datos"
+    tasas = [f"1 USD = {_num(1 / t)} {m}" for m, t in sorted(f["tasas"].items()) if m != "USD" and t]
+    st.caption(" · ".join([txt, *tasas]))
+
+
 @st.fragment(run_every=30)
 def _boton_datos_nuevos():
     """«Ver datos nuevos», arriba: solo sale cuando llegaron anuncios o ventas."""
@@ -7386,7 +7462,8 @@ def _boton_datos_nuevos():
     # quiera, sin interrumpir lo que esté haciendo. (Reproducido y verificado: los ticks
     # del fragmento NO cierran el diálogo; solo el st.rerun() completo lo cerraba.)
     vent_cambio = db.get_config("ventas_cambio", "") or ""
-    firma = f"{ult}|{vent_cambio}"
+    f = foto._FOTO                 # sin esperar a Facebook
+    firma = f"{ult}|{vent_cambio}|{db.a_texto(f['cuando']) if f and f['cuando'] else ''}"
     prev = st.session_state.get("_ult_sync_visto")
     if prev is None:
         st.session_state["_ult_sync_visto"] = firma
@@ -7468,23 +7545,19 @@ def pagina_dashboard():
                           "en el Administrador de Anuncios y quieres que aparezca aquí. La app "
                           "también lo hace sola cada 30 min."):
             _recargar_facebook()
-        if b2.button("Actualizar cifras", icon=":material/refresh:", use_container_width=True, type="secondary",
-                     help="RÁPIDO: refresca solo el gasto/CPM/conversaciones y recalcula la "
-                          "tabla, SIN volver a descubrir cuentas ni re-listar anuncios. Úsalo "
-                          "para ver cifras al día sin la espera del Recargar completo."):
-            try:
-                _insights_cache.clear()
-                _gasto_diario_cache.clear()
-                _gasto_lifetime_cache.clear(solo_fallidas=True)
-                _gasto_pais_cache.clear(solo_fallidas=True)
-            except Exception:
-                pass
+        if b2.button("Actualizar ahora", icon=":material/refresh:", use_container_width=True, type="secondary",
+                     help="Pide a Meta el gasto y las conversaciones de este momento. Con esos "
+                          "números quedan todas las pantallas, también las de FlujoChat, las reglas "
+                          "y Telegram. Solos se actualizan cada 15 minutos."):
+            with st.spinner("Pidiendo los datos a Meta…"):
+                _actualizar_ahora()
             st.rerun()
     izq, der = st.columns([3, 2], vertical_alignment="bottom")
     with izq:
         _botones_rango()
     with der:
         _selector_equivalente()
+    _linea_foto()
     _boton_datos_nuevos()
 
     seccion_vista_general()
