@@ -32,6 +32,7 @@ from zoneinfo import ZoneInfo
 
 import config
 import db
+import flujochat_source
 import numeros
 
 # --- Import defensivo del SDK ---
@@ -643,7 +644,7 @@ def cargar_todo(abrir_periodos: bool = True) -> dict:
                     campaign_id=campaign_id, campaign_nombre=campaign_nombre,
                     adset_nombre=adset_nombre,
                     budget_nivel=budget_nivel, budget_obj_id=budget_obj_id,
-                    whatsapp=_whatsapp_del_listado(api, aset),
+                    whatsapp=_whatsapp_del_listado(aset),
                     es_copia=1 if str(aset.get("source_adset_id") or "0") != "0" else None,
                 )
                 ids_vistos.append(ad_id)
@@ -1795,20 +1796,10 @@ def _leer_anuncios(api, act_id: str) -> list:
     return []
 
 
-_NUMERO_DE_IDENT = {}       # identificador de Facebook → número: se pregunta una sola vez
-
-
-def _whatsapp_del_listado(api, aset: dict) -> Optional[str]:
+def _whatsapp_del_listado(aset: dict) -> Optional[str]:
     """Solo dígitos; "no" si el conjunto no manda a WhatsApp; None si Facebook no lo dijo."""
     if _usa_whatsapp(aset):
-        promo = _a_dict(aset.get("promoted_object") or {})
-        numero, ident = solo_digitos(promo.get("whatsapp_phone_number")), promo.get(
-            "whats_app_business_phone_number_id")
-        if numero or not ident:
-            return numero or None
-        if ident not in _NUMERO_DE_IDENT:
-            _NUMERO_DE_IDENT[ident] = _numero_de(api, aset)
-        return _NUMERO_DE_IDENT[ident] or None
+        return _numero_de(aset) or None
     return "no" if aset.get("destination_type") or aset.get("promoted_object") else None
 
 
@@ -1823,17 +1814,15 @@ def _usa_whatsapp(src: dict) -> bool:
             and src.get("optimization_goal") == "CONVERSATIONS")
 
 
-def _numero_de(api, src: dict) -> str:
-    """El número del conjunto, solo dígitos. Vacío si Facebook no lo entrega."""
+def _numero_de(src: dict) -> str:
+    """El número del conjunto, solo dígitos. Vacío si Facebook no lo entrega. Algunos conjuntos solo
+    traen el identificador: se busca entre los números que FlujoChat lee con la clave de WhatsApp de
+    cada canal. La clave de anuncios no sirve: su app no tiene `whatsapp_business_management`."""
     promo = _a_dict(src.get("promoted_object") or {})
     numero = solo_digitos(promo.get("whatsapp_phone_number"))
     ident = promo.get("whats_app_business_phone_number_id")
-    if not numero and ident:            # algunos conjuntos solo traen el identificador
-        try:
-            r = api.call("GET", (str(ident),), params={"fields": "display_phone_number"}).json()
-            numero = solo_digitos(r.get("display_phone_number"))
-        except Exception:
-            _log("Facebook no deja leer el número a partir de su identificador.")
+    if not numero and ident:
+        numero = flujochat_source.numero_de_identificador(ident) or ""
     return numero
 
 
@@ -1848,7 +1837,7 @@ def _con_numero(src: dict, numero: str, leido: str) -> dict:
 
 def _preparar_origen(api, src: dict, elegidos: dict) -> tuple:
     """(origen listo para copiar, número esperado). El número es "" si no usa WhatsApp."""
-    ident, leido = str(src.get("id") or ""), _numero_de(api, src)
+    ident, leido = str(src.get("id") or ""), _numero_de(src)
     numero = solo_digitos(elegidos.get(ident)) or leido
     r = None if numero and elegidos.get(ident) else numeros.de_conjunto(api, ident, NUMERO_FRESCO_SEG)
     if r:
@@ -1878,7 +1867,7 @@ def _numero_de_copia(api, adset_id: str, esperado: str = "", pagina_id="") -> st
     anuncios ni chats: se mira el conjunto y, si calla, si la página usa ese mismo número."""
     for campos in (numeros.CAMPOS_PROMO, "promoted_object"):
         try:
-            quedo = _numero_de(api, _a_dict(_con_backoff(
+            quedo = _numero_de(_a_dict(_con_backoff(
                 lambda: AdSet(adset_id, api=api).api_get(fields=[campos]))))
             if quedo:
                 return quedo
@@ -2201,7 +2190,7 @@ def copia_exacta(origen_id: str, nombre: str, presupuesto: float, conexion_id, c
             al_crear(nuevo)
         copia = _a_dict(_con_backoff(lambda: AdSet(nuevo, api=api).api_get(fields=_ADSET_FIELDS)))
         if numero:
-            quedo = _numero_de(api, copia) or _numero_de_copia(api, nuevo, numero, _pagina_de(origen))
+            quedo = _numero_de(copia) or _numero_de_copia(api, nuevo, numero, _pagina_de(origen))
             if not quedo:
                 numeros.anotar_pedido(nuevo, numero, _pagina_de(origen))
                 return mala("Facebook no deja comprobar con qué número quedó.")

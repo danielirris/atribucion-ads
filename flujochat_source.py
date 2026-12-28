@@ -166,28 +166,54 @@ def firmar_producto(cuerpo: bytes, secreto: Optional[str] = None,
 
 
 NUMEROS_SEG = 300
-_NUMEROS = {"cuando": 0.0, "lista": None}
+NUMEROS_FALLA_SEG = 60       # si no contesta no se insiste con cada conjunto
+_NUMEROS = {"cuando": 0.0, "lista": None, "fallo": 0.0}
+
+
+def numeros_conectados() -> Optional[list]:
+    """Los WhatsApp conectados en FlujoChat: [{"numero", "producto", "id", "nombre", "estado", "error"}],
+    o None si no se pudo preguntar (falta redesplegar la API, no contesta…). FlujoChat lee cada uno en
+    Meta con la clave de WhatsApp de su canal; aquí solo llega el resultado, nunca una clave."""
+    ya = time.time()
+    if _NUMEROS["lista"] is not None and ya - _NUMEROS["cuando"] <= NUMEROS_SEG:
+        return _NUMEROS["lista"]
+    if ya - _NUMEROS["fallo"] < NUMEROS_FALLA_SEG or not config.flujochat_configurado():
+        return None
+    try:
+        cuerpo = json.dumps({"numeros": True}).encode()
+        r = requests.post(f"{config.FLUJOCHAT_API_URL}/ads/numeros", data=cuerpo, timeout=20,
+                          headers={"content-type": "application/json",
+                                   "x-flujochat-firma": firmar_producto(cuerpo)})
+        if r.status_code != 200:
+            raise ValueError
+        lista = [{"numero": str(x["numero"]), "producto": str(x["producto"]),
+                  **{k: str(x.get(k) or "") for k in ("id", "nombre", "estado", "error")}}
+                 for x in r.json()["numeros"]]
+    except (requests.RequestException, ValueError, KeyError, TypeError):
+        _NUMEROS["fallo"] = ya  # el error puede traer la dirección: no se muestra
+        return None
+    _NUMEROS.update(cuando=ya, lista=lista)
+    return lista
 
 
 def producto_de_numero(numero: str) -> Optional[str]:
     """Qué producto de FlujoChat atiende ese WhatsApp: su nombre, "" si ninguno, o None si no se
-    pudo preguntar (falta redesplegar la API, no contesta…)."""
+    pudo preguntar."""
     import facebook_api as fb
-    if _NUMEROS["lista"] is None or time.time() - _NUMEROS["cuando"] > NUMEROS_SEG:
-        if not config.flujochat_configurado():
-            return None
-        try:
-            cuerpo = json.dumps({"numeros": True}).encode()
-            r = requests.post(f"{config.FLUJOCHAT_API_URL}/ads/numeros", data=cuerpo, timeout=10,
-                              headers={"content-type": "application/json",
-                                       "x-flujochat-firma": firmar_producto(cuerpo)})
-            if r.status_code != 200:
-                return None
-            lista = [(str(x["numero"]), str(x["producto"])) for x in r.json()["numeros"]]
-        except (requests.RequestException, ValueError, KeyError, TypeError):
-            return None         # el error puede traer la dirección: no se muestra
-        _NUMEROS.update(cuando=time.time(), lista=lista)
-    return next((p for n, p in _NUMEROS["lista"] if fb.mismo_numero(n, numero)), "")
+    lista = numeros_conectados()
+    if lista is None:
+        return None
+    return next((x["producto"] for x in lista if fb.mismo_numero(x["numero"], numero)), "")
+
+
+def numero_de_identificador(ident) -> Optional[str]:
+    """El número (solo dígitos) de un `phone_number_id` de Meta: "" si no es de ningún producto de
+    FlujoChat, None si no se pudo preguntar."""
+    lista = numeros_conectados()
+    if lista is None:
+        return None
+    return next(("".join(c for c in x["numero"] if c.isdigit()) for x in lista
+                 if x["id"] and x["id"] == str(ident)), "")
 
 
 _CHATS = {"cuando": 0.0, "datos": None}
@@ -517,7 +543,7 @@ def productos() -> Optional[list]:
     """Los productos con número en FlujoChat, o None si no se pudo preguntar."""
     if producto_de_numero("0") is None:
         return None
-    return sorted({p for _n, p in _NUMEROS["lista"]})
+    return sorted({x["producto"] for x in _NUMEROS["lista"]})
 
 
 def firmar_reglas(cuerpo: bytes, secreto: Optional[str] = None, ahora: Optional[float] = None) -> str:

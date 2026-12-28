@@ -62,7 +62,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v201 · 2026-12-28"
+APP_VERSION = "v202 · 2026-12-28"
 
 # Límites para pintar las filas y para avisar al duplicar. Se cambian en Configuración →
 # Límites y colores; estos son los que trae la app. Montos en US$.
@@ -2869,12 +2869,22 @@ def _elegir_numero(f, paginas, clave, candidatos=()) -> str:
         with st.spinner("Buscando los números de la página…"):
             st.session_state[guardado] = fb.numeros_de_paginas(
                 paginas, f.get("cuenta_id"), f.get("conexion_id"))
-    opciones = list(candidatos) + [n for n in st.session_state[guardado]
-                                   if not any(fb.mismo_numero(n, c) for c in candidatos)]
+    # Al final, los conectados en FlujoChat: sirven aunque Facebook no diga el de la página.
+    conectados = {fb.solo_digitos(x["numero"]): x for x in flujochat_source.numeros_conectados() or []}
+    opciones = []
+    for n in (*candidatos, *st.session_state[guardado], *conectados):
+        if n and not any(fb.mismo_numero(n, x) for x in opciones):
+            opciones.append(n)
+
+    def etiqueta(n):
+        x = next((v for k, v in conectados.items() if fb.mismo_numero(k, n)), None)
+        estado = " · sin conexión en WhatsApp" if x and x["estado"] not in ("", "CONNECTED") else ""
+        return f"+{n}" + (f" · {x['nombre'] or x['producto']} ({x['producto']}){estado}" if x else "")
     elegido = st.selectbox(
         "Número de WhatsApp de las copias", [*opciones, _OTRO_NUMERO], index=None,
         placeholder="Elige un número", key=f"dupnum_{clave}",
-        format_func=lambda n: "Escribir otro número" if n == _OTRO_NUMERO else f"+{n}")
+        format_func=lambda n: "Escribir otro número" if n == _OTRO_NUMERO else etiqueta(n),
+        help="Debe estar conectado a la página del anuncio; si no, Facebook rechaza la copia.")
     if elegido != _OTRO_NUMERO:
         return elegido or ""
     numero = fb.solo_digitos(st.text_input(

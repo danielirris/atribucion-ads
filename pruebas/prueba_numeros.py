@@ -139,6 +139,33 @@ numeros.anotar_pedido("s", B); numeros.actualizar(); r = ver()["s"]; CHATS[0] = 
 caso("Copia sin comprobar: lo dice, y avisa si los chats llegan a otro", r[:2] == (B, "pedido") and "pedido 4002 / chats 4001" in ver()["s"][2], ver()["s"])
 caso("Explica qué dijo cada lugar", True, " | ".join(numeros.explicar(json.loads(db.filas("SELECT hechos FROM wa_conjuntos")[0]["hechos"]))))
 
+# Solo el identificador: lo traduce FlujoChat con la clave de WhatsApp del canal, nunca la de anuncios.
+fs.config.FLUJOCHAT_API_URL, os.environ["FLUJOCHAT_SSO_SECRET"] = "https://api.ejemplo.test", "s" * 48
+class Resp:
+    def __init__(self, estado, filas): self.status_code, self.filas = estado, filas
+    def json(self): return {"numeros": self.filas}
+FILA = {"numero": "+57 300 000 4002", "producto": "Velas", "id": "9002", "nombre": "Velas Ana", "estado": "CONNECTED", "error": None}
+RESP, VECES = [Resp(200, [FILA])], []
+fs.requests.post = lambda url, **k: VECES.append((url, k)) or RESP[0]
+def olvida(): fs._NUMEROS.update(cuando=0.0, lista=None, fallo=0.0)
+solo_id = {"page_id": "7001", "whats_app_business_phone_number_id": "9002"}
+olvida(); r = mundo({}, s=dict(promo=solo_id))["s"]
+caso("Solo el identificador: FlujoChat dice el número", r == (B, "conjunto", ""), r)
+caso("No le pregunta el número a Facebook", not any(p.startswith("9002") for p in PEDIDOS), PEDIDOS)
+caso("Pregunta una vez, firmado y sin claves de Meta", len(VECES) == 1 and VECES[0][0].endswith("/ads/numeros")
+     and "EAA" not in str(VECES) and VECES[0][1]["headers"]["x-flujochat-firma"], len(VECES))
+caso("También en la lista de anuncios", fb._whatsapp_del_listado({"destination_type": "WHATSAPP", "promoted_object": solo_id}) == B)
+r = numeros.de_conjunto(api, "s")
+caso("Al duplicar: es seguro, no hay que elegir", r["seguro"] and r["numero"] == B, r["fuente"])
+r = mundo({}, s=dict(promo={**solo_id, "whats_app_business_phone_number_id": "9999"}))["s"]
+caso("Identificador que no está en FlujoChat: lo dice", r[0] is None and "no está conectado en FlujoChat" in r[2], r)
+viejo = {k: FILA[k] for k in ("numero", "producto")}
+olvida(); RESP[0] = Resp(200, [viejo])
+caso("Con la API de FlujoChat sin redesplegar sigue diciendo el producto", fs.producto_de_numero(B) == "Velas" and fs.numero_de_identificador("9002") == "")
+olvida(); RESP[0] = Resp(500, []); VECES.clear()
+r = mundo({}, s=dict(promo=solo_id), t=dict(promo=solo_id), u=dict(promo=solo_id))["s"]
+caso("FlujoChat caído: lo dice y no insiste con cada conjunto", "FlujoChat no contestó" in r[2] and len(VECES) == 1, (r, len(VECES)))
+
 # Ventas: una sin monto legible cuenta como venta de 0, y un dudoso no cuenta hasta aprobarlo.
 venta = {"id": "v1", "hora": "2026-12-27T14:00:00Z", "adId": "ad-s", "pais": "CO", "monto": None, "montoUsd": None,
          "moneda": None, "producto": "Velas"}

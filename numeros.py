@@ -2,7 +2,8 @@
 numeros.py — a qué WhatsApp llegan los mensajes de cada conjunto (v199)
 
 Facebook casi nunca dice el número del conjunto. Se busca en este orden y se usa el primero:
-  1. conjunto  su `promoted_object`, pedido campo por campo
+  1. conjunto  su `promoted_object`, pedido campo por campo. Si solo trae el identificador del número,
+               FlujoChat dice cuál es (lo lee con la clave de WhatsApp del canal)
   2. anuncio   el botón o el enlace de WhatsApp del creativo
   3. chats     por qué número entraron sus chats de 7 días en FlujoChat, si todos fueron por el mismo
   4. pagina    el número de la página, si no se le conoce otro
@@ -146,6 +147,13 @@ def _error(e, que: str) -> dict:
     return {"numero": "", "error": corto, "detalle": f"{corto} ({texto})"}
 
 
+def _sin_identificador() -> dict:
+    """Facebook dio el identificador del número, pero FlujoChat no sabe cuál es."""
+    corto = ("FlujoChat no contestó" if flujochat_source.numeros_conectados() is None
+             else "su número no está conectado en FlujoChat")
+    return {"error": corto, "detalle": f"Facebook solo dio el identificador: {corto}"}
+
+
 def _en_creativo(x) -> list:
     """Los números de WhatsApp escritos en un creativo: en el botón o en cualquier enlace."""
     if isinstance(x, dict):
@@ -166,9 +174,11 @@ def _leer_facebook(api, adset_id: str, h: dict) -> bool:
             src = fb._a_dict(fb.AdSet(adset_id, api=api).api_get(
                 fields=["destination_type", "optimization_goal", CAMPOS_PROMO]))
             promo = fb._a_dict(src.get("promoted_object") or {})
-            n = fb._numero_de(api, src)
+            n = fb._numero_de(src)
             h["conjunto"] = {"numero": n or ("" if fb._usa_whatsapp(src) or not (
                 src.get("destination_type") or promo) else "no"), "error": ""}
+            if not n and promo.get("whats_app_business_phone_number_id"):
+                h["conjunto"].update(_sin_identificador())
             h["pagina_id"] = str(promo.get("page_id") or h.get("pagina_id") or "")
         except Exception as e:
             h["conjunto"] = _error(e, "la cuenta")
