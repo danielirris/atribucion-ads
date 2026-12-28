@@ -336,7 +336,8 @@ def _api_desde(token: str, app_id: Optional[str], app_secret: Optional[str]):
     """Crea una instancia FacebookAdsApi aislada (no toca el default global)."""
     session = FacebookSession(
         app_id=app_id or config.APP_ID or None,
-        app_secret=app_secret or config.APP_SECRET or None,
+        # El App Secret del entorno solo sirve para su propia app: con otra, Facebook rechaza la clave.
+        app_secret=app_secret or (config.APP_SECRET if app_id in (None, "", config.APP_ID) else "") or None,
         access_token=token,
     )
     return FacebookAdsApi(session)

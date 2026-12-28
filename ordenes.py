@@ -21,6 +21,7 @@ import db
 import facebook_api as fb
 import flujochat_source as fc
 import foto
+import perfiles
 
 CADA = 8                # segundos entre preguntas
 SIN_RUTA = 300          # FlujoChat viejo o sin clave: se pregunta menos
@@ -110,7 +111,8 @@ def vuelta() -> float:
     if not config.flujochat_configurado():
         return SIN_RUTA
     enviadas = _RESPUESTAS[:50]
-    cuerpo = json.dumps({"resultados": enviadas}, ensure_ascii=False).encode("utf-8")
+    claves = perfiles.RESPUESTAS[:50]
+    cuerpo = json.dumps({"resultados": enviadas, "claves": claves}, ensure_ascii=False).encode("utf-8")
     try:
         r = requests.post(f"{config.FLUJOCHAT_API_URL}/ads/ordenes", data=cuerpo, timeout=20,
                           headers={"content-type": "application/json",
@@ -123,11 +125,17 @@ def vuelta() -> float:
     if r.status_code == 400:
         # No las entendió: repetirlas no sirve. FlujoChat dirá que no se confirmó el cambio.
         del _RESPUESTAS[:len(enviadas)]
+        del perfiles.RESPUESTAS[:len(claves)]
     if r.status_code >= 400:
         print(f"[ordenes] FlujoChat respondió {r.status_code}", flush=True)
         return CON_ERROR
     del _RESPUESTAS[:len(enviadas)]
+    del perfiles.RESPUESTAS[:len(claves)]
     respuesta = r.json()
+    if respuesta.get("perfiles"):         # alguien pulsó «Traer las claves» en Ajustes → Meta
+        perfiles.mandar()
+    if respuesta.get("claves"):           # y pegó allá una clave nueva
+        perfiles.recibir(respuesta["claves"])
     if respuesta.get("foto"):             # alguien pulsó «Actualizar ahora» en FlujoChat
         threading.Thread(target=foto.tomar, kwargs={"a_fondo": True}, name="foto-pedida",
                          daemon=True).start()

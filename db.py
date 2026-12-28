@@ -253,6 +253,8 @@ def init_db() -> None:
     _asegurar_columna("anuncios", "whatsapp", "TEXT")
     _asegurar_columna("anuncios", "es_copia", "INTEGER")
     _asegurar_columna("ventas", "ext_id", "TEXT")
+    # El perfil de FlujoChat (Ajustes → Meta) que mandó esta conexión.
+    _asegurar_columna("conexiones", "perfil_id", "TEXT")
     _asegurar_columna("ventas", "producto", "TEXT")
     _asegurar_columna("ventas", "pais", "TEXT")
     # Moneda de CADA venta (VES, PEN, COP, CLP…). Permite convertir a USD con la tasa
@@ -334,6 +336,14 @@ def agregar_conexion(alias: str, token: str, app_id: Optional[str] = None,
         )
         conn.commit()
         return cur.lastrowid
+
+
+def conexion_de_perfil(perfil: str, conexion_id: Optional[int] = None) -> Optional[dict]:
+    """La conexión de un perfil de FlujoChat: por su número o, si se creó desde allá, por el perfil."""
+    with _conn() as conn:
+        r = conn.execute("SELECT * FROM conexiones WHERE id = ? OR perfil_id = ? ORDER BY id = ? DESC",
+                         (conexion_id, perfil, conexion_id)).fetchone()
+        return dict(r) if r else None
 
 
 def obtener_conexiones(solo_activas: bool = False) -> list:
