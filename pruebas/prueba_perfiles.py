@@ -105,7 +105,7 @@ ver("nada en los registros", not any(x in salida.getvalue() for x in ("EAA", SEC
 config.APP_ID, config.APP_SECRET = "1", "del-entorno"
 visto = []
 fb.FacebookSession = lambda **k: visto.append(k["app_secret"])
-fb.FacebookAdsApi = lambda s: s
+fb._Api = lambda s: s
 for app in ("1", None, "66"):
     fb._api_desde("t", app, None)
 ver("el App Secret del entorno solo va con su app", visto == ["del-entorno", "del-entorno", None])

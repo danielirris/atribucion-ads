@@ -13,7 +13,7 @@ import json
 import re
 import sqlite3
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional
 
 import config
@@ -224,6 +224,15 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS wa_conjuntos (
                 adset_id TEXT PRIMARY KEY, numero TEXT, fuente TEXT, motivo TEXT, alerta TEXT,
                 hechos TEXT NOT NULL DEFAULT '{}', cuando TEXT
+            );
+
+            -- Cuántas solicitudes se le hicieron a Facebook cada día, por tipo (ver facebook_api._Api).
+            CREATE TABLE IF NOT EXISTS solicitudes_fb (
+                dia TEXT NOT NULL, tipo TEXT NOT NULL,
+                n INTEGER NOT NULL DEFAULT 0,        -- hechas
+                frenos INTEGER NOT NULL DEFAULT 0,   -- las que Facebook rechazó por ir muy rápido
+                uso_max INTEGER NOT NULL DEFAULT 0,  -- el % de uso más alto que dijo Facebook
+                PRIMARY KEY (dia, tipo)
             );
 
             CREATE INDEX IF NOT EXISTS idx_periodos_ad   ON periodos(ad_id);
@@ -1101,6 +1110,26 @@ def borrar_todas_ventas() -> int:
         cur = conn.execute("DELETE FROM ventas")
         conn.commit()
         return cur.rowcount
+
+
+def sumar_solicitud_fb(tipo: str, freno: bool = False, uso: Optional[int] = None) -> None:
+    """Suma una solicitud a Facebook en el día de hoy."""
+    with _LOCK, _conn() as conn:
+        conn.execute(
+            """INSERT INTO solicitudes_fb (dia, tipo, n, frenos, uso_max) VALUES (?, ?, 1, ?, ?)
+               ON CONFLICT(dia, tipo) DO UPDATE SET n = n + 1, frenos = frenos + excluded.frenos,
+                                                    uso_max = MAX(uso_max, excluded.uso_max)""",
+            (ahora().date().isoformat(), tipo, int(freno), int(uso or 0)))
+        conn.commit()
+
+
+def solicitudes_fb(dias: int = 14) -> list:
+    """[{"dia", "tipo", "n", "frenos", "uso_max"}] de los últimos `dias`, del más nuevo al más viejo."""
+    desde = (ahora().date() - timedelta(days=dias - 1)).isoformat()
+    with _LOCK, _conn() as conn:
+        return [dict(r) for r in conn.execute(
+            "SELECT dia, tipo, n, frenos, uso_max FROM solicitudes_fb WHERE dia >= ? "
+            "ORDER BY dia DESC, tipo", (desde,))]
 
 
 def registrar_bitacora(accion: str, nombre: Optional[str] = None,

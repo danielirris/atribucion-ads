@@ -63,7 +63,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v206 · 2026-12-28"
+APP_VERSION = "v207 · 2026-12-29"
 
 # Límites para pintar las filas y para avisar al duplicar. Se cambian en Configuración →
 # Límites y colores; estos son los que trae la app. Montos en US$.
@@ -2473,8 +2473,8 @@ def _render_lista_nativa(filas, nivel):
                [("Ganancia", "ganancia")], [("ROAS", "roas")], [("Último cambio", "ult_mod")],
                [("Utilidad desde el cambio", "utilidad_mod")], [("7 días", "serie7")]]
     # Ancho de la columna del conjunto/anuncio (ampliable con el toggle).
-    name_w = 5.6 if st.session_state.get("f_ancho_nombre") else 3.6
-    GRID_W = [name_w, .95, .8, .9, .85, .6, .9, .95, .9, .8, 1.0, 1.05, 1.25]
+    name_w = 5.6 if st.session_state.get("f_ancho_nombre") else 3.35
+    GRID_W = [name_w, 1.05, 1.0, .9, 1.0, .6, .9, 1.0, 1.05, .85, 1.05, 1.5, .95]
     ayudas = {"Presupuesto": "Presupuesto diario", "Gasto": "Importe gastado",
               "Costo/conv.": "Costo por conversación: gasto ÷ Conversaciones (Meta). En rojo si pasa de " + _usd(_limites()["conv"]),
               "CPM": "Costo por mil impresiones; debajo, el CTR",
@@ -4564,13 +4564,14 @@ def _inject_flujochat_css():
     @import url('https://fonts.googleapis.com/css2?family=Anton&family=Inter:wght@400;500;600&family=Space+Grotesk:wght@400;500;600&display=swap');
     .stApp :is(p, span, div, label, input, textarea, button, h4, h5, h6, td, th, li, a, small, strong):not([data-testid="stIconMaterial"]):not([class*="material"]){
         font-family:var(--l-texto) !important; font-stretch:normal !important; }
-    html body .stApp.stApp.stApp :is(h1, h2, h3, h1 *, h2 *, h3 *, .caja-v){
+    html body .stApp.stApp.stApp :is(h1, h2, h3, h1 *, h2 *, h3 *){
         font-family:var(--l-titulo) !important; font-stretch:normal !important;
         font-weight:var(--p-titulo) !important; }
-    /* La tabla sigue con una letra angosta: con la de FlujoChat, los títulos se montan entre sí. */
-    html body .stApp.stApp.stApp .st-key-tabla_ads :is(.th, .big, .gcell, .gcell *, .sub, button[kind="tertiary"] p):not(.ad-name *){
+    /* Las cifras van con la letra de los nombres. Los títulos, con una angosta: si no, se montan. */
+    html body .stApp.stApp.stApp .st-key-tabla_ads :is(.th, button[kind="tertiary"] p){
         font-family:'Archivo',sans-serif !important; font-stretch:72% !important; }
-    html body .stApp.stApp.stApp .st-key-tabla_ads .sub:not(.ad-name *){ font-stretch:66% !important; }
+    html body .stApp.stApp.stApp .st-key-tabla_ads .gcell:not(.izq) .big{ font-size:12.5px; letter-spacing:-.03em; }
+    html body .stApp.stApp.stApp .st-key-tabla_ads .gcell:not(.izq) .sub{ font-size:10.5px; letter-spacing:-.03em; }
     .stApp [data-testid="stIconMaterial"]{
         font-family:'Material Symbols Outlined','Material Symbols Rounded','Material Icons' !important; }
 
@@ -7311,6 +7312,30 @@ def pagina_actividad():
     st.title("Bitácora")
     _fila_producto_fc()
     _panel_actividad()
+    if not _producto_fc():       # son de todas las cuentas, no de un producto
+        _panel_solicitudes_fb()
+
+
+def _panel_solicitudes_fb():
+    """Cuántas solicitudes se le hicieron a Facebook cada día, y si frenó alguna."""
+    filas = db.solicitudes_fb()
+    st.subheader("Solicitudes a Facebook")
+    if not filas:
+        st.caption("Se empiezan a contar desde esta versión. Aquí sale cada día.")
+        return
+    dias = {}
+    for f in filas:
+        d = dias.setdefault(f["dia"], {"Día": f"{f['dia'][8:]}/{f['dia'][5:7]}", "Total": 0,
+                                       **dict.fromkeys(fb.TIPOS_SOLICITUD, 0),
+                                       "Frenos": 0, "Uso máximo": 0})
+        d["Total"] += f["n"]
+        d[f["tipo"]] = f["n"]
+        d["Frenos"] += f["frenos"]
+        d["Uso máximo"] = max(d["Uso máximo"], f["uso_max"])
+    st.caption("Últimos 14 días. «Frenos» son las que Facebook rechazó por ir muy rápido. «Uso máximo» "
+               "es lo más cerca que se estuvo del tope, según Facebook. No cuenta los mensajes de WhatsApp.")
+    st.dataframe(pd.DataFrame([{**d, "Uso máximo": f"{d['Uso máximo']} %" if d["Uso máximo"] else "Sin dato"}
+                               for d in dias.values()]), hide_index=True, use_container_width=True)
 
 
 def _panel_actividad():
@@ -7420,6 +7445,8 @@ def _panel_diagnostico_api():
     st.caption(f"Uso API reportado por Facebook: **{uso if uso is not None else '—'}%** · "
                f"Cuentas: {est.get('num_cuentas', 0)} · Conexiones: {est.get('num_conexiones', 0)}")
 
+    _panel_solicitudes_fb()
+
     # Cuentas que llegaron al límite: la app no las consulta hasta la hora que sale aquí.
     espera = fb.cuentas_en_espera()
     if espera:
@@ -7500,6 +7527,9 @@ def _timer_actualizacion():
     dtv = db.a_fecha(vent_check) if vent_check else None
     if dtv:
         partes.append(f"<span>Ventas: {_fmt_hace(dtv, ahora)}</span>")
+    hoy = sum(f["n"] for f in db.solicitudes_fb(1))
+    if hoy:
+        partes.append("<span>Solicitudes a Facebook hoy: " + f"{hoy:,}".replace(",", ".") + "</span>")
     uso = est.get("uso_api")
     if uso:  # solo si es > 0 (0% no aporta y confunde)
         partes.append(f"<span>Uso de la API: {uso}%</span>")

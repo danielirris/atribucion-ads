@@ -333,6 +333,43 @@ def obtener_estado() -> dict:
 # --------------------------------------------------------------------------- #
 #  Construcción de sesiones/API por conexión
 # --------------------------------------------------------------------------- #
+# Todas las solicitudes a Facebook pasan por `_Api.call`: también cada página de una lista larga.
+TIPOS_SOLICITUD = ("Gasto y resultados", "Lista de anuncios", "Presupuestos y datos sueltos", "Cambios")
+
+
+def tipo_solicitud(metodo: str, ruta) -> str:
+    if metodo != "GET":
+        return TIPOS_SOLICITUD[3]
+    partes = ruta if isinstance(ruta, (tuple, list)) else str(ruta).split("?")[0].strip("/").split("/")
+    fin, padre = str(partes[-1]), str(partes[-2]) if len(partes) > 1 else ""
+    if fin == "insights":
+        return TIPOS_SOLICITUD[0]
+    return TIPOS_SOLICITUD[1] if fin == "ads" and padre.startswith("act_") else TIPOS_SOLICITUD[2]
+
+
+def _anotar_solicitud(tipo: str, freno: bool = False, uso: Optional[int] = None) -> None:
+    try:
+        db.sumar_solicitud_fb(tipo, freno, uso)
+    except Exception:          # contar nunca puede dañar la solicitud
+        pass
+
+
+if SDK_DISPONIBLE:
+    class _Api(FacebookAdsApi):
+        def call(self, method, path, *args, **kwargs):
+            tipo = tipo_solicitud(method, path)
+            try:
+                r = super().call(method, path, *args, **kwargs)
+            except FacebookRequestError as e:
+                _anotar_solicitud(tipo, _es_rate_limit(e), _uso_de_error(e))
+                raise
+            except Exception:
+                _anotar_solicitud(tipo)
+                raise
+            _anotar_solicitud(tipo, uso=_uso_de_headers(r.headers()))
+            return r
+
+
 def _api_desde(token: str, app_id: Optional[str], app_secret: Optional[str]):
     """Crea una instancia FacebookAdsApi aislada (no toca el default global)."""
     session = FacebookSession(
@@ -341,7 +378,7 @@ def _api_desde(token: str, app_id: Optional[str], app_secret: Optional[str]):
         app_secret=app_secret or (config.APP_SECRET if app_id in (None, "", config.APP_ID) else "") or None,
         access_token=token,
     )
-    return FacebookAdsApi(session)
+    return _Api(session)
 
 
 def _conexiones_efectivas() -> list:
