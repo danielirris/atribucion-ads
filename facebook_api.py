@@ -35,6 +35,7 @@ import db
 import flujochat_source
 import identidad
 import parejas
+import pixeles
 import numeros
 
 # --- Import defensivo del SDK ---
@@ -1944,7 +1945,8 @@ def _con_numero(src: dict, numero: str, leido: str) -> dict:
 
 def _preparar_origen(api, src: dict, elegidos: dict, conexion_id=None) -> tuple:
     """(origen listo para copiar, número esperado). El número es "" si no usa WhatsApp. Si el perfil
-    tiene parejas, el origen sale con la página oficial de ese número, sin importar la que tuviera."""
+    tiene parejas, el origen sale con la página oficial de ese número, sin importar la que tuviera.
+    El pixel es siempre el del producto de la campaña, no el del original ni el del número."""
     ident, leido = str(src.get("id") or ""), _numero_de(src)
     numero = solo_digitos(elegidos.get(ident)) or leido
     r = None if numero and elegidos.get(ident) else numeros.de_conjunto(api, ident, NUMERO_FRESCO_SEG)
@@ -1958,6 +1960,9 @@ def _preparar_origen(api, src: dict, elegidos: dict, conexion_id=None) -> tuple:
     oficial = parejas.pagina_de(parejas.de(conexion_id), numero)
     if oficial:
         listo["promoted_object"]["page_id"] = oficial["pagina_id"]
+    producto = pixeles.usa_pixel(src) and pixeles.de_conjunto(ident, src.get("campaign_id"))
+    if producto:
+        listo["promoted_object"]["pixel_id"] = producto["pixel"]
     return listo, numero
 
 
@@ -1968,10 +1973,17 @@ def _pagina_oficial(src: dict, numero: str, conexion_id) -> str:
 
 def _oficial_del_conjunto(api, adset_id: str, conexion_id) -> str:
     """Para copiar un anuncio suelto: se queda en su conjunto, y a ese no se le puede cambiar la página.
-    Si no es la oficial de su número, lanza SinPareja."""
-    if not parejas.de(conexion_id):
+    Si no es la oficial de su número, lanza SinPareja; si su pixel no es el del producto, SinPixel."""
+    regla, unido = parejas.de(conexion_id), pixeles.productos() is not None
+    if not regla and not unido:
         return ""
     antes = _origenes(api, "adset", adset_id)[0]
+    producto = unido and _usa_whatsapp(antes) and pixeles.usa_pixel(antes) and pixeles.de_conjunto(
+        adset_id, antes.get("campaign_id"))
+    if producto and str(_a_dict(antes.get("promoted_object") or {}).get("pixel_id") or "") != producto["pixel"]:
+        raise pixeles.SinPixel(OTRO_PIXEL.format(producto["nombre"]))
+    if not regla:
+        return ""
     src, numero = _preparar_origen(api, antes, {}, conexion_id)
     oficial = _pagina_oficial(src, numero, conexion_id)
     if oficial and oficial != _pagina_de(antes):
@@ -1979,6 +1991,39 @@ def _oficial_del_conjunto(api, adset_id: str, conexion_id) -> str:
             f"El conjunto usa otra página y su número va con «{parejas.nombre_de(parejas.de(conexion_id), oficial)}». "
             "No se creó nada. Duplica el conjunto completo: la copia sale en la página correcta.")
     return oficial
+
+
+OTRO_PIXEL = ("El conjunto usa otro pixel, no el de «{}», y a un conjunto hecho no se le puede cambiar. No se creó "
+              "nada. Duplica el conjunto completo: la copia lleva el pixel de su producto.")
+
+
+def pixeles_de_copias(nivel: str, conjuntos: list, numeros_: dict) -> tuple:
+    """Lo que la ventana debe avisar del pixel, antes de crear: ([(tipo, texto)], se puede)."""
+    avisos, puede = [], True
+    for c in conjuntos:
+        if not c.get("usa_pixel"):
+            continue
+        try:
+            p = pixeles.de_conjunto(c["id"], c.get("campaign_id"))
+        except pixeles.SinPixel as e:
+            avisos.append(("error", str(e)))
+            puede = False
+            continue
+        if not p:
+            continue
+        if c["pixel_id"] == p["pixel"]:
+            avisos.append(("caption", f"Pixel: el de «{p['nombre']}», el producto de esta campaña."))
+        elif nivel == "ad":
+            avisos.append(("error", OTRO_PIXEL.format(p["nombre"])))
+            puede = False
+        else:
+            avisos.append(("warning", f"El original usa otro pixel. La copia lleva el de «{p['nombre']}», el producto de "
+                                      "esta campaña."))
+        numero = numeros_.get(c["id"])
+        if numero and p["numeros"] and not any(mismo_numero(numero, n) for n in p["numeros"]):
+            avisos.append(("warning", f"Ese número no es de «{p['nombre']}»: si la gente compra por otro producto, "
+                                      "esas compras no llegan a este pixel."))
+    return list(dict.fromkeys(avisos)), puede
 
 
 def paginas_de_copias(conjuntos: list, numeros_: dict, conexion_id) -> tuple:
@@ -2063,7 +2108,7 @@ def _origenes(api, nivel: str, obj_id: str) -> list:
 
 def leer_numeros(nivel: str, obj_id: str, conexion_id: Optional[int] = None) -> dict:
     """Con qué número quedarían las copias, sin crear nada: {"error", "conjuntos": [{"id",
-    "nombre", "page_id", "numero", "fuente", "motivo", "alerta", "candidatos"}]}. Solo trae los
+    "nombre", "page_id", "campaign_id", "usa_pixel", "pixel_id", "numero", "fuente", "motivo", "alerta", "candidatos"}]}. Solo trae los
     conjuntos que mandan a WhatsApp. `numero` queda vacío si no es seguro: la persona elige."""
     api = _api_para_conexion(conexion_id) if SDK_DISPONIBLE else None
     if api is None or not obj_id:
@@ -2077,6 +2122,8 @@ def leer_numeros(nivel: str, obj_id: str, conexion_id: Optional[int] = None) -> 
                     "id": str(s.get("id") or ""), "nombre": s.get("name") or "Conjunto",
                     "page_id": str(_a_dict(s.get("promoted_object") or {}).get("page_id")
                                    or r["pagina_id"]),
+                    "campaign_id": str(s.get("campaign_id") or ""), "usa_pixel": pixeles.usa_pixel(s),
+                    "pixel_id": str(_a_dict(s.get("promoted_object") or {}).get("pixel_id") or ""),
                     "numero": r["numero"] if r["seguro"] else "",
                     **{k: r[k] for k in ("fuente", "motivo", "alerta", "candidatos")}})
         return {"error": None, "conjuntos": salida}
@@ -2258,7 +2305,7 @@ def duplicar_anuncio(ad_id: str, num_copias: int, presupuesto: float,
     try:
         listo = _con_identidad(api, src["creativo"], crear=not dry_run,
                                oficial=_oficial_del_conjunto(api, adset_id, conexion_id))
-    except (SinIdentidad, SinNumero, parejas.SinPareja) as e:
+    except (SinIdentidad, SinNumero, parejas.SinPareja, pixeles.SinPixel) as e:
         resultado["error_global"] = str(e)
         return resultado
     except FacebookRequestError as e:
@@ -2372,7 +2419,7 @@ def copia_exacta(origen_id: str, nombre: str, presupuesto: float, conexion_id, c
                 return mala("Facebook no deja comprobar con qué número quedó.")
             if not mismo_numero(quedo, numero):
                 return mala("Quedó con otro número de WhatsApp.", esperado=numero, quedo=quedo)
-        distinto = _diferencias(src if oficial else origen, copia)
+        distinto = _diferencias(src, copia)
         if distinto:
             return mala(f"No quedó igual al original en {', '.join(distinto)}.")
 
@@ -2405,7 +2452,9 @@ def copia_exacta(origen_id: str, nombre: str, presupuesto: float, conexion_id, c
         encendiendo = False
     except _Tarde:                          # Facebook nunca la encendió
         return {"estado": "tarde", "id": nuevo, "motivo": "Llegaron las 12:00: quedó apagada."}
-    except (SinNumero, SinIdentidad, parejas.SinPareja) as e:
+    except pixeles.SinRespuesta as e:       # se vuelve a intentar
+        return {"estado": "error", "id": nuevo, "motivo": str(e)}
+    except (SinNumero, SinIdentidad, parejas.SinPareja, pixeles.SinPixel) as e:
         return {"estado": "mala", "id": nuevo, "motivo": str(e)}
     except Exception as e:
         if encendiendo:                     # pudo quedar encendida sin que lo sepamos
@@ -2508,8 +2557,8 @@ def revisar_duplicado(nivel: str, obj_id: str, presupuesto: float,
     def conjunto(src, adset_id, monto):
         try:
             src, numero = _preparar_origen(api, {**src, "id": adset_id}, numeros or {}, conexion_id)
-        except (SinNumero, parejas.SinPareja) as e:
-            salida.append({"que": "Número", "ok": False, "error": str(e)})
+        except (SinNumero, parejas.SinPareja, pixeles.SinPixel) as e:
+            salida.append({"que": "Pixel" if isinstance(e, pixeles.SinPixel) else "Número", "ok": False, "error": str(e)})
             return
         probar(f"Conjunto {src.get('name') or adset_id}", lambda: _crear_adset_manual(
             api, act, src, monto, moneda=moneda, nombre=src.get("name"), validar=True))
@@ -2522,8 +2571,8 @@ def revisar_duplicado(nivel: str, obj_id: str, presupuesto: float,
             try:
                 anuncio(s.get("name") or obj_id, s.get("adset_id"), s.get("creativo") or {},
                         _oficial_del_conjunto(api, s.get("adset_id"), conexion_id))
-            except (SinNumero, parejas.SinPareja) as e:
-                salida.append({"que": "Página", "ok": False, "error": str(e)})
+            except (SinNumero, parejas.SinPareja, pixeles.SinPixel) as e:
+                salida.append({"que": "Pixel" if isinstance(e, pixeles.SinPixel) else "Página", "ok": False, "error": str(e)})
         elif nivel == "adset":
             conjunto(_a_dict(AdSet(obj_id, api=api).api_get(fields=_ADSET_FIELDS)), obj_id,
                      presupuesto)
@@ -2750,7 +2799,7 @@ def _duplicar(nivel: str, obj_id: str, num_copias: int, presupuesto: float,
                     "encendida": encendido,
                     "numeros": list(dict.fromkeys(n for _, n in fuentes if n))})
                 _log(f"Campaña duplicada (manual): {nueva_camp_id} · {len(nuevos)} conjuntos.")
-        except (SinNumero, NumeroDistinto, SinIdentidad, parejas.SinPareja) as e:
+        except (SinNumero, NumeroDistinto, SinIdentidad, parejas.SinPareja, pixeles.SinPixel) as e:
             # Sin número o con otro: repetirlo daría lo mismo. No se crean más copias.
             resultado["error_global"] = str(e) + (
                 " La campaña nueva también quedó en pausa."

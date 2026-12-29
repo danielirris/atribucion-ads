@@ -95,16 +95,27 @@ class Resp:
         return {"numeros": self.filas}
 
 
+PIX = [404, {}]
+
+
+def pedir_fc(url, *a, **k):
+    if not url.endswith("/ads/pixeles"):
+        return RESP[0]
+    x = Resp([], PIX[0]); x.json = lambda: PIX[1]
+    return x
+
+
 FILA = {"numero": "+57 300 000 4001", "producto": "Velas", "id": "9001", "nombre": "Velas Ana", "estado": "CONNECTED"}
 RESP, DORMIDAS = [None], []
 urllib.request.OpenerDirector.open = abre
-fs.requests.post = lambda *a, **k: RESP[0]
+fs.requests.post = pedir_fc
 time.sleep = DORMIDAS.append
 
 
 def correr(respuesta, *args):
     RESP[0] = respuesta
     fs._NUMEROS.update(cuando=0.0, lista=None, fallo=0.0)
+    fs._PIXELES.update(cuando=0.0, datos=None)
     VISTOS.clear(); ENVIOS.clear(); DORMIDAS.clear(); LIMITE[0] = 1
     sys.argv, salida = ["revisar_permisos.py", *args], io.StringIO()
     with contextlib.redirect_stdout(salida):
@@ -120,7 +131,14 @@ def caso(que, ok, x=""):
     print(f"{'✅' if ok else '❌'} {que}" + (f" → {x}" if x else ""))
 
 
+def prod(nombre, pixel, anuncios=(), numeros=("+57 300 000 4001",)):
+    return {"id": nombre, "nombre": nombre, "pixel": pixel, "anuncios": list(anuncios), "numeros": list(numeros)}
+
+
+PIX[:] = [200, {"productos": [prod("Velas", "px-velas", ["a1"])], "parejas": []}]
 t = correr(Resp([FILA]), "diana")
+caso("Sin parejas: c) con el pixel del producto, no el del original", {b["promoted_object"]["pixel_id"] for b in ENVIOS
+     if b.get("promoted_object")} == {"px-velas"} and "pixel de «Velas»: px-velas" in t)
 h = next(x.strip() for x in t.splitlines() if "h) número" in x)
 caso("h) sale con la clave de WhatsApp del canal", "conjunto + clave de WhatsApp ***4001" in h, h)
 caso("Muestra id, nombre y estado; el teléfono, tapado", "***4001 | id 9001 | Velas Ana | Velas | CONNECTED" in t and "3000004001" not in t)
@@ -150,6 +168,12 @@ import parejas                     # noqa: E402
 TXT = "3000004001 → Velas (p1)\n3000004002 → Otra (22222)\nVieja (33333) → sin número"
 D = parejas.leer_texto(TXT)
 D["parejas"][0]["pagina_id"] = "p1"
+PIX[1]["parejas"] = [{"numero": "3000004001", "paginaId": "p1", "pagina": "Velas"}, {"numero": "3000004009", "paginaId": "zz", "pagina": "Ajena"}]
+t = correr(Resp([FILA]), "Diana")
+caso("Sin lista aquí, usa las parejas de FlujoChat, solo las páginas de esa clave", "las de FlujoChat" in t
+     and "e) duplicar conjunto | ***4001 → Velas" in t and "Ajena" not in t)
+PIX[1]["parejas"] = []
+PIX[1]["productos"].append(prod("Origami", "px-ori", [], ("+57 300 000 4002",)))
 ident = db.filas("SELECT id FROM conexiones WHERE alias = 'Diana'", [])[0]["id"]
 parejas.guardar(ident, TXT, D)
 IDENT[0] = [{"id": "pbia1"}]
@@ -161,9 +185,26 @@ caso("Con parejas: c, d y e para el número en su página", all(linea(f"{x} | **
 puestos = [b["promoted_object"] for b in ENVIOS if b.get("promoted_object")]
 caso("Manda la página y el número de la pareja, con código de país", {(x["page_id"], x["whatsapp_phone_number"]) for x in puestos}
      == {("p1", "573000004001"), ("22222", "573000004002")}, puestos)
+def pixel_de(texto):
+    return next((x for x in t.splitlines() if texto in x), "")
+
+
+caso("Cada campaña con el pixel de su producto", {(x["whatsapp_phone_number"], x["pixel_id"]) for x in puestos}
+     == {("573000004001", "px-velas"), ("573000004002", "px-ori")}, puestos)
+caso("e) dice que el original usaba otro pixel", "pixel de «Velas»; el original usa otro" in pixel_de("e) duplicar conjunto | ***4001"))
 caso("La que no se puede probar se dice, no se inventa", "no verificable" in linea("d) crear anuncio | ***4002")
      and "no verificable" in linea("e) duplicar conjunto | ***4002"))
 caso("Dice qué WhatsApp tiene conectado cada página", "COINCIDE" in linea("Velas (p1)") and "no se usa" in linea("Vieja (33333)"))
+PIX[1]["productos"] = [prod("Velas", "px-velas", ["a1"]), prod("Duelo", None)]
+t = correr(Resp([FILA]), "Diana")
+caso("Un número con dos productos: una prueba por producto", "(pixel px-velas)" in pixel_de("c) crear conjunto | ***4001 → Velas (p1) | Velas")
+     and "Duelo no tiene pixel" in pixel_de("c) crear conjunto | ***4001 → Velas (p1) | Duelo"), t[-2500:])
+caso("El aviso es del producto, no del número", "Duelo | NO TIENE PIXEL" in t and "4001 sin pixel" not in t)
+PIX[0] = 500
+t = correr(Resp([FILA]), "Diana")
+caso("FlujoChat no contesta: no usa el pixel del original", not any(b.get("promoted_object") for b in ENVIOS)
+     and "No se pudo saber el pixel" in t)
+PIX[0] = 200
 MAL_D[0] = True
 t = correr(Resp([FILA]), "Diana"); MAL_D[0] = False
 caso("El error sale completo: código, subcódigo y fbtrace_id", all(x in linea("d) crear anuncio | ***4001") for x in ("[100/77]", " fin", "fbtrace_id TRAZA1")))

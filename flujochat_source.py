@@ -216,6 +216,42 @@ def numero_de_identificador(ident) -> Optional[str]:
                  if x["id"] and x["id"] == str(ident)), "")
 
 
+_PIXELES = {"cuando": 0.0, "datos": None}
+
+
+def pixeles_de_productos():
+    """{"productos": [{"id", "nombre", "pixel", "anuncios", "numeros"}], "parejas": [...]}: el pixel que cada
+    producto tiene en su configuración de FlujoChat. None si no están unidos. Si no se puede saber,
+    lanza RuntimeError con el motivo; lo último que dijo sirve una hora."""
+    if not config.flujochat_configurado():
+        return None
+    edad = time.time() - _PIXELES["cuando"]
+    if _PIXELES["datos"] and edad < PRODUCTO_SEG:
+        return _PIXELES["datos"]
+    motivo = "FlujoChat no contestó."
+    try:
+        cuerpo = json.dumps({"pixeles": True}).encode()
+        r = requests.post(f"{config.FLUJOCHAT_API_URL}/ads/pixeles", data=cuerpo, timeout=20,
+                          headers={"content-type": "application/json",
+                                   "x-flujochat-firma": firmar_producto(cuerpo)})
+        if r.status_code == 404:
+            motivo = "Falta redesplegar la API de FlujoChat."
+        elif r.status_code == 200:
+            d = r.json()
+            datos = {"productos": [{"id": str(p["id"]), "nombre": str(p["nombre"]), "pixel": str(p["pixel"] or ""),
+                                    "anuncios": frozenset(map(str, p["anuncios"])), "numeros": list(map(str, p["numeros"]))}
+                                   for p in d["productos"]],
+                     "parejas": [{"numero": str(p["numero"]), "pagina_id": str(p["paginaId"]), "pagina": str(p["pagina"] or "")}
+                                 for p in d.get("parejas") or []]}
+            _PIXELES.update(cuando=time.time(), datos=datos)
+            return datos
+    except (requests.RequestException, ValueError, KeyError, TypeError):
+        pass                 # el error puede traer la dirección: no se muestra
+    if _PIXELES["datos"] and edad < PRODUCTO_VIEJO_SEG:
+        return _PIXELES["datos"]
+    raise RuntimeError(motivo)
+
+
 _CHATS = {"cuando": 0.0, "datos": None}
 CHATS_VIEJOS_SEG = 3600
 

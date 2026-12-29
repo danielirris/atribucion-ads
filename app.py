@@ -63,7 +63,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v205 · 2026-12-28"
+APP_VERSION = "v206 · 2026-12-28"
 
 # Límites para pintar las filas y para avisar al duplicar. Se cambian en Configuración →
 # Límites y colores; estos son los que trae la app. Montos en US$.
@@ -2909,10 +2909,15 @@ def _numero_y_producto(numero) -> str:
 
 
 def _numero_copias(f, nivel, clave) -> tuple:
-    """El número de las copias y, si el Business tiene parejas, la página que le toca a ese número."""
+    """El número de las copias, la página que le toca a ese número (si el Business tiene parejas) y el
+    pixel, que es el del producto de la campaña."""
     elegidos, listo = _numero_de_las_copias(f, nivel, clave)
     previo = st.session_state.get(f"dupleido_{clave}")
     conjuntos = previo[1]["conjuntos"] if previo else []
+    avisos, puede = fb.pixeles_de_copias(nivel, conjuntos, elegidos)
+    listo = listo and puede
+    for tipo, texto in avisos:
+        getattr(st, tipo)(_md(texto))
     con = f.get("conexion_id")
     if nivel == "ad":                    # el conjunto ya existe: su página no se puede cambiar
         c = conjuntos[0] if conjuntos else None

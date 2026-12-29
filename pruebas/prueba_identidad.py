@@ -63,7 +63,10 @@ def contesta(metodo, ruta, params, clave):
         return 200, {"data": []}
     return 200, {"id": ruta, "name": "Conjunto", "campaign_id": "c1", "daily_budget": "500",
                  "destination_type": "WHATSAPP", "targeting": {"geo_locations": {"countries": ["CO"]}},
-                 "promoted_object": {"page_id": next((c["promoted_object"]["page_id"] for q, c in POSTS if q == "act_1/adsets"
+                 **({"optimization_goal": "OFFSITE_CONVERSIONS"} if MUNDO.get("pixel") else {}),
+                 "promoted_object": {**({"pixel_id": next((c["promoted_object"].get("pixel_id") for q, c in POSTS if q == "act_1/adsets"
+                                                           and ruta != "s1"), MUNDO["pixel"])} if MUNDO.get("pixel") else {}),
+                                     "page_id": next((c["promoted_object"]["page_id"] for q, c in POSTS if q == "act_1/adsets"
                                                       and ruta != "s1"), MUNDO.get("pagina", "77")),
                                      "whatsapp_phone_number": "573000004001"}}
 
@@ -213,6 +216,73 @@ caso("FlujoChat recibe la lista, sin claves", len(fc) == 1 and fc[0]["parejas"][
      and CLAVE not in json.dumps(fc) and "texto" not in json.dumps(fc), fc)
 parejas.guardar(1, "", parejas.leer_texto(""))
 caso("Lista vacía: sin restricción", parejas.de(1) == {} and parejas.pagina_de({}, "1") is None)
+
+# --- El pixel es el del producto de la campaña
+import flujochat_source as fs      # noqa: E402
+from unittest import mock          # noqa: E402
+
+os.environ["FLUJOCHAT_SSO_SECRET"], fs.config.FLUJOCHAT_API_URL = "s" * 48, "https://api.ejemplo.test"
+db.upsert_anuncio("a0", "Anuncio 0", adset_id="s1", campaign_id="c1", conexion_id=1)
+FC = [200, []]
+
+
+def prod(nombre, pixel, *anuncios):          # los dos productos atienden el mismo número
+    return {"id": nombre, "nombre": nombre, "pixel": pixel, "anuncios": list(anuncios), "numeros": ["+57 300 000 4001"]}
+
+
+def fc_post(url, **k):
+    x = mock.Mock(status_code=FC[0] if url.endswith("/ads/pixeles") else 404)
+    x.json.return_value = {"productos": FC[1], "parejas": []}
+    return x
+
+
+def flujochat(*productos, estado=200):
+    FC[:] = [estado, list(productos)]
+    fs._PIXELES.update(cuando=0.0, datos=None)
+
+
+def pixeles_puestos():
+    return [c["promoted_object"].get("pixel_id") for q, c in POSTS if q == "act_1/adsets"]
+
+
+fs.requests.post = fc_post
+velas, duelo = prod("Velas", "px-velas", "a0"), prod("Duelo", None, "z1")
+flujochat(velas, duelo)
+mundo(NORMAL, pixel="px-viejo"); r = duplicar()
+caso("La copia lleva el pixel del producto, no el del original", pixeles_puestos() == ["px-velas"] and r["exitosas"], (r, POSTS))
+flujochat(prod("Velas", "px-velas", "z1"), prod("Origami", "px-ori", "a0"))
+mundo(NORMAL, pixel="px-viejo"); duplicar()
+caso("Dos productos en el mismo número: manda el de la campaña", pixeles_puestos() == ["px-ori"], pixeles_puestos())
+mundo(NORMAL, pixel="px-viejo"); r = copiar()
+caso("La copia de las reglas también, y se enciende", r["estado"] == "lista" and pixeles_puestos() == ["px-ori"], r)
+flujochat(prod("Duelo", None, "a0"))
+mundo(NORMAL, pixel="px-viejo"); r = duplicar()
+caso("Producto sin pixel: no crea nada y nombra al producto", not POSTS and "«Duelo» no tiene pixel" in (r["error_global"] or ""), r)
+rev = fb.revisar_duplicado("adset", "s1", 5.0, 1, "act_1", "USD")
+caso("Comprobar lo dice igual", rev == [{"que": "Pixel", "ok": False, "error": r["error_global"]}], rev)
+mundo(NORMAL, pixel="px-viejo"); r = copiar()
+caso("Las reglas tampoco crean", r["estado"] == "mala" and not POSTS, (r, POSTS))
+mundo(NORMAL); r = duplicar()
+caso("Un conjunto que no usa pixel se copia igual que antes", r["exitosas"] and pixeles_puestos() == [None], r)
+flujochat(prod("Velas", "px-velas"))
+mundo(NORMAL, pixel="px-viejo"); r = duplicar()
+caso("No se sabe el producto: no adivina", not POSTS and "todavía no sabe de qué producto" in (r["error_global"] or ""), r)
+flujochat(estado=500)
+mundo(NORMAL, pixel="px-viejo"); r = duplicar()
+caso("FlujoChat no contesta: no crea nada", not POSTS and "FlujoChat no contestó" in (r["error_global"] or ""), r)
+mundo(NORMAL, pixel="px-viejo"); r = copiar()
+caso("Y las reglas lo vuelven a intentar", r["estado"] == "error" and not POSTS, r)
+flujochat(velas)
+mundo(NORMAL, pixel="px-viejo"); r = duplicar("ad", "a0")
+caso("Anuncio suelto en un conjunto con otro pixel: dice qué hacer", not POSTS and "Duplica el conjunto completo" in (r["error_global"] or ""), r)
+mundo(NORMAL, pixel="px-velas"); r = duplicar("ad", "a0")
+caso("Anuncio suelto con el pixel correcto: se crea", len(creados()) == 1, r)
+CO = {"id": "s1", "campaign_id": "c1", "usa_pixel": True, "pixel_id": "px-viejo"}
+av, puede = fb.pixeles_de_copias("adset", [CO], {"s1": "573000004001"})
+caso("La ventana avisa antes", puede and av == [("warning", av[0][1])] and "«Velas»" in av[0][1], av)
+av, puede = fb.pixeles_de_copias("adset", [{**CO, "pixel_id": "px-velas"}], {"s1": "573000004009"})
+caso("Y avisa si el número elegido no es de ese producto", puede and [x[0] for x in av] == ["caption", "warning"], av)
+caso("El identificador del pixel no sale en los avisos", "px-" not in str(av))
 
 print(f"\n{sum(BIEN)} de {len(BIEN)}")
 sys.exit(not all(BIEN))
