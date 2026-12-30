@@ -22,6 +22,7 @@ import facebook_api as fb
 import flujochat_source as fc
 import foto
 import perfiles
+import preparacion
 
 CADA = 8                # segundos entre preguntas
 SIN_RUTA = 300          # FlujoChat viejo o sin clave: se pregunta menos
@@ -136,6 +137,8 @@ def vuelta() -> float:
         perfiles.mandar()
     if respuesta.get("claves"):           # y pegó allá una clave nueva
         perfiles.recibir(respuesta["claves"])
+    if respuesta.get("copias"):           # Claude duplicó un conjunto
+        preparacion.sin_fallar(preparacion.recibir, respuesta["copias"])
     if respuesta.get("foto"):             # alguien pulsó «Actualizar ahora» en FlujoChat
         threading.Thread(target=foto.tomar, kwargs={"a_fondo": True}, name="foto-pedida",
                          daemon=True).start()

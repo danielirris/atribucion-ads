@@ -379,11 +379,15 @@ def _cambio(p) -> dict:
 def _lista_anuncios(ctx) -> list:
     """Todos los anuncios que se conocen, encendidos y apagados, hayan gastado o no. FlujoChat
     muestra en cada producto los suyos. Sale de lo ya guardado: no le pide nada a Facebook."""
-    filas = []
+    import preparacion
+    filas, fichas = [], preparacion.sin_fallar(preparacion.por_id) or {}
     for a in ctx.anuncios:
         estado = str(a.get("effective_status") or "").upper()
         if a.get("activo") != 1 and estado in ("", "ACTIVE"):
             estado = "OTRO"     # ya no sale en la lista de Facebook: archivado o en revisión
+        ficha = fichas.get(str(a["ad_id"]))
+        if ficha and a.get("activo") != 1 and ficha["estado"] in preparacion.PENDIENTES | preparacion.PROBLEMAS:
+            estado = ficha["estado"]        # recién copiado: Facebook lo prepara o lo revisa
         filas.append({
             "adId": str(a["ad_id"]), "nombre": _corto(a.get("nombre"), 200),
             "conjuntoId": str(a.get("adset_id") or ""),

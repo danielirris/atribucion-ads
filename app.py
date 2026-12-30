@@ -41,6 +41,7 @@ import gsheets as gs
 import horarias
 import numeros
 import parejas
+import preparacion
 import reglas
 import servicios as servicios_fondo
 import productos as catalogo
@@ -63,7 +64,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v207 · 2026-12-29"
+APP_VERSION = "v208 · 2026-12-30"
 
 # Límites para pintar las filas y para avisar al duplicar. Se cambian en Configuración →
 # Límites y colores; estos son los que trae la app. Montos en US$.
@@ -1345,6 +1346,8 @@ def _construir_filas(anuncios, nivel, cifras):
             "budget_nivel": rep.get("budget_nivel") or "adset",
             "cuenta_id": rep.get("cuenta_id"), "cuenta_nombre": rep.get("cuenta_nombre"),
             "status_obj_id": status_obj, "status_nivel": nivel,
+            "marca": {"id": str(gkey), "ads": [str(x["ad_id"]) for x in ads], "activos": activos,
+                      "estados": [str(x.get("effective_status") or "") for x in ads]},
         })
     filas.sort(key=lambda f: f["roas"], reverse=True)
     return filas
@@ -1878,6 +1881,8 @@ def seccion_vista_general():
     # (cifras, gráfica, presupuesto, duplicar, encender) sale al tocar la fila.
     with st.container(key="solo_movil"):
         st.toggle("Seleccionar", key="movil_seleccionar")
+    st.session_state["_marcas"] = [f["marca"] for f in filas_pag]
+    _marcas_vivas()
     with st.container(key="tabla_ads"):
         _render_lista_nativa(filas_pag, nivel)
     _controles_pagina(pag, paginas, total)
@@ -2456,6 +2461,127 @@ def _set_vigilancia(ad_ids, activar: bool) -> None:
     db.set_config("vigilados", json.dumps(sorted(v), ensure_ascii=False))
 
 
+def _clase_id(i) -> str:
+    return re.sub(r"[^\w-]", "_", str(i))
+
+
+def _css_texto(t) -> str:
+    """Un texto cualquiera como cadena de CSS: el motivo lo escribe Meta y no puede salirse de ahí."""
+    return "".join(c if c.isalnum() and c.isascii() or c == " " else f"\\{ord(c):x} " for c in str(t))
+
+
+@st.fragment(run_every=30)
+def _marcas_vivas():
+    """Color y etiqueta de las filas que Meta prepara, revisa o rechazó. Va aparte de la tabla para
+    cambiar sola: volver a dibujar la tabla cerraría la ventana que la persona tenga abierta."""
+    try:
+        fichas = preparacion.por_id()
+    except Exception:
+        return
+    reglas_css = []
+    for fila in st.session_state.get("_marcas") or []:
+        m, f = preparacion.marca(fila, fichas), fichas.get(fila["id"])
+        origen = f"Duplicada de: {f['origen']}" if f and f["origen"] else ""
+        if not m and not origen:
+            continue
+        k, texto = f".mk-{_clase_id(fila['id'])}", " · ".join(x for x in (origen, m and m["motivo"]) if x)
+        if m:
+            c = _COLOR_MARCA[m["clase"]]
+            reglas_css.append(
+                f'{k}::before{{content:"{_css_texto(m["texto"])}";--c:{c};}}'
+                f'.st-key-tabla_ads [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] .fm):has({k})'
+                f'{{background:color-mix(in srgb,{c} 14%,transparent) !important;}}')
+        if texto:
+            reglas_css.append(f'{k}::after{{content:"{_css_texto(texto)}";}}')
+        reglas_css.append(f"{k}{{display:block;}} .fm:has({k}){{height:auto;min-height:52px;padding-block:8px;}}")
+    st.markdown(f"<style>{''.join(reglas_css)}</style>", unsafe_allow_html=True)
+
+
+def _de_este_producto():
+    """Con un producto abierto: qué copias son suyas. Una recién hecha todavía no está en la lista de
+    FlujoChat, pero su original o su campaña sí."""
+    p = _producto_fc()
+    if p is None:
+        return None
+    suyos = set(p["ids"])
+    for a in db.obtener_anuncios(solo_activos=False):
+        if str(a["ad_id"]) in p["ids"]:
+            suyos |= {str(a[k]) for k in ("adset_id", "campaign_id") if a.get(k)}
+    return lambda f: any(str(f[k] or "") in suyos for k in ("id", "origen_id", "adset_id", "campaign_id"))
+
+
+@st.fragment(run_every=30)
+def _en_preparacion():
+    """Arriba de la tabla, con cualquier filtro: lo recién creado o duplicado y cómo va en Meta."""
+    try:
+        lineas = preparacion.resumen(_de_este_producto())
+    except Exception as e:
+        print(f"[preparacion] no se pudo mostrar ({type(e).__name__})", flush=True)
+        return
+    if not lineas:
+        return
+    esc, ahora = _html.escape, db.ahora()
+    todas = st.session_state.get("prep_todas")
+    vivas = [x for x in lineas if x["clase"] in _COLOR_MARCA]
+    listas = [x for x in lineas if x["clase"] not in _COLOR_MARCA]
+    visibles = lineas if todas else (vivas[:6] + listas[:max(0, 5 - len(vivas))])
+    html = []
+    for x in visibles:
+        copia = ""
+        if x["es_copia"]:
+            copia = f'<div class="prep-o">Duplicada de: {esc(x["origen"] or "una que ya no está en la lista")}</div>'
+        datos = ", ".join(t for t in (x["que"] + (f' con {x["adentro"]}' if x["adentro"] else ""),
+                                      x["cuenta"], _hace_horas(x["creado"], ahora)) if t)
+        motivo = f'<div class="prep-m">{esc(x["motivo"])}</div>' if x["motivo"] else ""
+        html.append(f'<li class="prep-f" data-c="{x["clase"]}"><span class="prep-e">{esc(x["texto"])}</span>'
+                    f'<div class="prep-t"><div class="prep-n">{esc(x["nombre"])}</div>{copia}'
+                    f'<div class="prep-d">{esc(datos)}</div>{motivo}</div></li>')
+    with st.container(key="en_preparacion"):
+        st.markdown(_PREP_CSS + '<div class="prep-h">Recién creadas en Meta</div>'
+                    '<div class="prep-s">Se actualiza sola. Aquí salen durante 24 horas, aunque queden en pausa.</div>'
+                    f'<ul class="prep">{"".join(html)}</ul>', unsafe_allow_html=True)
+        if len(lineas) > len(visibles) or todas:
+            if st.button("Ver menos" if todas else f"Ver las {len(lineas)}", key="prep_ver", type="tertiary"):
+                st.session_state["prep_todas"] = not todas
+                st.rerun(scope="fragment")
+
+
+_COLOR_MARCA = {"morado": "#7c3aed", "azul": "#2563eb", "rojo": "#dc2626"}
+_PREP_CSS = """<style>
+.prep-h{ font-weight:600; color:var(--txt); }
+.prep-s{ font-size:13px; color:var(--sub); margin-bottom:8px; }
+.stApp ul.prep{ list-style:none; margin:0 !important; padding:0 !important; display:grid; gap:6px; width:100%; }
+.st-key-en_preparacion{ margin-bottom:12px; padding-bottom:16px; } .st-key-en_preparacion [data-testid="stElementContainer"], .st-key-en_preparacion [data-testid="stMarkdown"]{ width:100% !important; }
+.stApp li.prep-f{ --c:var(--sub); display:flex; gap:12px; align-items:flex-start; margin:0 !important; padding:10px 12px;
+    border-radius:10px; max-width:none !important; background:color-mix(in srgb,var(--c) 14%,transparent); }
+.stApp li.prep-f[data-c="morado"]{ --c:#7c3aed; } .stApp li.prep-f[data-c="azul"]{ --c:#2563eb; }
+.stApp li.prep-f[data-c="rojo"]{ --c:#dc2626; } .stApp li.prep-f[data-c="ok"]{ --c:#15803d; }
+.prep-e, .mk::before{ display:inline-block; white-space:nowrap; font-size:12px; line-height:16px; font-weight:600;
+    padding:2px 8px; border-radius:6px; color:#fff; background:var(--c); }
+.prep-e{ flex:0 0 auto; width:150px; text-align:center; }
+li.prep-f[data-c="off"] .prep-e{ color:var(--txt); background:color-mix(in srgb,var(--sub) 22%,transparent); }
+.prep-t{ min-width:0; font-size:13px; line-height:18px; color:var(--sub); }
+.prep-n{ font-size:14px; font-weight:600; color:var(--txt); overflow-wrap:anywhere; }
+.prep-o{ color:var(--txt); overflow-wrap:anywhere; }
+.prep-m{ color:var(--txt); font-weight:500; margin-top:2px; overflow-wrap:anywhere; }
+@media (max-width:640px){ .stApp li.prep-f{ flex-direction:column; gap:6px; } .prep-e{ width:auto; } }
+</style>"""
+
+
+def _aviso_ya_duplicada(obj_id) -> None:
+    """Antes de crear otra copia: las que ya se pidieron en las últimas 24 horas."""
+    try:
+        previas = preparacion.copias_recientes(obj_id)
+    except Exception:
+        return
+    if not previas:
+        return
+    u, n = previas[0], len(previas)
+    cuantas = "" if n == 1 else f" Van {n} copias en las últimas 24 horas."
+    st.warning(f"Ya la duplicaste {_hace_horas(db.a_fecha(u['creado']), db.ahora())}: «{_md(u['nombre'])}» está "
+               f"«{preparacion.etiqueta(u['estado'])[1]}».{cuantas} Si sigues, se crea otra.")
+
+
 def _render_lista_nativa(filas, nivel):
     esc = _html.escape
     ahora = db.ahora()
@@ -2541,6 +2667,8 @@ def _render_lista_nativa(filas, nivel):
         else:
             est_cls, est_txt = "ojo", "Mixto: unos activos y otros apagados"
         origen = _linea_origen(f)
+        # La etiqueta la llena _marcas_vivas, que se actualiza sola.
+        marca = f'<div class="mk mk-{_clase_id(f["sub"])}"></div>'
         aviso = ' · <span class="gana-t">ROAS alto</span>' if f["roas"] and f["roas"] > 5 else ""
         # ¿Está EN VIGILANCIA? (cualquiera de sus ad_ids marcado) → nombre subrayado.
         es_vig = any(str(a) in vigilados for a in f.get("ad_ids", []))
@@ -2551,7 +2679,7 @@ def _render_lista_nativa(filas, nivel):
             f'<div class="ad-name" title="{esc(str(f["nombre"]))}"><span class="pt {est_cls}" title="{est_txt}" role="img" '
             f'aria-label="{est_txt}"></span><div>'
             f'<div class="nm"><span class="n{vig}">{esc(base)}</span><span class="nf">{esc(fin)}</span></div>'
-            f'<div class="sub">{origen}{aviso}</div></div></div>')
+            f'<div class="sub">{origen}{aviso}</div>{marca}</div></div>')
         gasto_cell = raya if sin_gasto else (
             _money_html(f["gasto"]) + ('<div class="sub">Estimado</div>' if f["estimado"] else ""))
         # Mini gráfica de 7 días: ingresos (barras) y gasto (línea).
@@ -2596,7 +2724,7 @@ def _render_lista_nativa(filas, nivel):
         movil_html = (
             f'<div class="fm{" " + color if color else ""}"><div class="fm-i"><div class="fm-n"><span class="pt {est_cls}" title="{est_txt}" '
             f'role="img" aria-label="{est_txt}"></span><span class="fm-t{vig}">{esc(base)}</span>'
-            f'<span class="fm-f">{esc(fin)}</span></div><div class="fm-o">{origen}</div></div>'
+            f'<span class="fm-f">{esc(fin)}</span></div><div class="fm-o">{origen}</div>{marca}</div>'
             f'<div class="fm-v"><span class="fm-l">Gasto: </span>'
             f'<span class="big">{"—" if sin_gasto else _num(f["gasto"])}</span></div>'
             f'<div class="fm-v"><span class="fm-l">ROAS: </span>'
@@ -3126,6 +3254,7 @@ def _dialog_lote():
             with st.container(key=f"lotef_{sub}", border=True):
                 st.markdown(f"**{_md(f['nombre'])}**  \n" + (
                     "No manda a WhatsApp" if numero == "no" else _numero_y_producto(numero)))
+                _aviso_ya_duplicada(f.get("status_obj_id"))
                 with st.container(horizontal=True, gap="small", vertical_alignment="bottom"):
                     n = int(st.number_input("Copias", 1, 10, 1, 1, key=f"loten_{sub}"))
                     presu = (st.number_input("US$ al día por copia", min_value=0.5, value=4.0,
@@ -3168,6 +3297,7 @@ def _duplicar_movil(f):
     if not (fb.SDK_DISPONIBLE and fb._conexiones_efectivas()):
         st.info("Necesitas una conexión de Facebook activa para duplicar.")
         return
+    _aviso_ya_duplicada(f.get("status_obj_id"))
     # El anuncio copiado usa el presupuesto de su conjunto; con presupuesto de campaña, el de
     # la campaña. Solo se pide un monto cuando cada conjunto nuevo tiene el suyo.
     pide_monto = nivel != "ad" and f.get("budget_nivel") != "campaign"
@@ -3203,13 +3333,13 @@ def _duplicar_movil(f):
                 conexion_id=f.get("conexion_id"), cuenta_id=f.get("cuenta_id"),
                 cuenta_nombre=f.get("cuenta_nombre"), reutilizar_post=True, dry_run=False,
                 moneda=f.get("moneda"), numeros=numeros)
-        st.session_state[k_res] = _avisos_duplicado(res, nivel, lbl, "al inicio de la página")
+        st.session_state[k_res] = _avisos_duplicado(res, nivel, lbl)
         boton(vez + 1)
     for tipo, texto in st.session_state.get(k_res) or []:
         getattr(st, tipo)(texto)
 
 
-def _avisos_duplicado(res, nivel, lbl, donde="arriba a la derecha") -> list:
+def _avisos_duplicado(res, nivel, lbl) -> list:
     """Resultado de duplicar como avisos: [("success" | "info" | "warning" | "error", texto)]."""
     avisos = [("error", res["error_global"])] if res.get("error_global") else []
     ok = res.get("exitosas", [])
@@ -3228,8 +3358,8 @@ def _avisos_duplicado(res, nivel, lbl, donde="arriba a la derecha") -> list:
                 avisos.append(("success", "Comprobado en Facebook: quedaron con el WhatsApp "
                                           + ", ".join(_md(_numero_tapado(n)) for n in numeros) + "."))
             avisos += [("warning", m) for m in raros]
-            avisos.append(("info", f"Pulsa **Recargar Facebook** ({donde}) para ver "
-                                   "las copias con sus anuncios en la tabla."))
+            avisos.append(("info", "Ya salen al inicio de la página, en **Recién creadas en Meta**. "
+                                   "Su estado cambia solo; no hace falta recargar."))
     # El conjunto se creó pero su anuncio no: sin este aviso la copia queda vacía sin que se note.
     sin_copiar = [m for x in ok for m in x.get("anuncios_fallidos") or []]
     if sin_copiar:
@@ -3451,6 +3581,7 @@ def _pop_duplicar(f):
         return
     n = st.number_input("Número de copias", min_value=1, max_value=10, value=1, step=1,
                         key=f"dupn_{f['sub']}")
+    _aviso_ya_duplicada(obj_id)
     presu = st.number_input(f"Presupuesto por copia (USD)", min_value=0.0,
                             value=4.0, step=1.0, key=f"dupp_{f['sub']}",
                             help="Se aplica al conjunto nuevo (si la campaña no es CBO).")
@@ -3507,6 +3638,8 @@ def esc_nombre(f):
 # --------------------------------------------------------------------------- #
 _TABLA_CSS = """
 <style>
+.mk{ display:none; margin-top:4px; font-size:12px; line-height:16px; color:var(--txt); white-space:normal; overflow-wrap:anywhere; }
+.mk::before{ margin-right:6px; }
 .st-key-tabla_ads{ font-variant-numeric:tabular-nums lining-nums; }
 .big{ font-family:'Archivo',sans-serif; font-stretch:85%; font-size:14px; line-height:20px;
     font-weight:500; color:var(--txt); white-space:nowrap; }
@@ -7664,6 +7797,7 @@ def pagina_dashboard():
         _selector_equivalente()
     _linea_foto()
     _boton_datos_nuevos()
+    _en_preparacion()
 
     seccion_vista_general()
     st.divider()

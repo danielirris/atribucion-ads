@@ -216,6 +216,14 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS hr_avisos (
                 clave TEXT PRIMARY KEY, texto TEXT NOT NULL, creado TEXT NOT NULL, enviado TEXT
             );
+            -- Lo que Meta prepara, revisa o rechazó, y las copias pedidas (preparacion.py)
+            CREATE TABLE IF NOT EXISTS preparacion (
+                id TEXT PRIMARY KEY,             -- el de Meta, o 'pend:…' mientras no lo da
+                nivel TEXT NOT NULL, nombre TEXT, estado TEXT NOT NULL, motivo TEXT, fallo TEXT,
+                origen_id TEXT, origen TEXT, conexion_id INTEGER, cuenta_id TEXT, cuenta TEXT,
+                campaign_id TEXT, adset_id TEXT, por TEXT,
+                creado TEXT NOT NULL, visto TEXT, listo TEXT
+            );
             CREATE TABLE IF NOT EXISTS conjuntos_origen (
                 adset_id TEXT PRIMARY KEY, origen TEXT NOT NULL, creado TEXT NOT NULL, por TEXT
             );

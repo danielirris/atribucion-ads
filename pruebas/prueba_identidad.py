@@ -119,6 +119,10 @@ def caso(que, ok, x=""):
 mundo(NORMAL); r = duplicar()
 MISMA = {"object_story_id": "77_5", "instagram_user_id": "pbia9", "url_tags": "a=b"}
 caso("Conjunto: misma publicación, con la identidad de la página", creados() == [MISMA], (r, creados()))
+fichas = {f["nivel"]: f for f in db.filas("SELECT * FROM preparacion")}
+caso("La copia queda anotada con su original y su anuncio adentro", set(fichas) == {"adset", "ad"}
+     and fichas["adset"]["id"] == str(r["exitosas"][0]["id"]) and fichas["adset"]["origen_id"] == "s1"
+     and fichas["ad"]["adset_id"] == fichas["adset"]["id"] and not fichas["adset"]["fallo"], fichas)
 caso("Todo nace en pausa", all(c.get("status") == "PAUSED" for q, c in POSTS if q in ("act_1/ads", "act_1/adsets")), POSTS)
 caso("Si la página ya tiene identidad, no se crea otra", ("POST", "77/page_backed_instagram_accounts") not in PEDIDOS)
 mundo(NORMAL); r = duplicar("ad", "a0", 2)

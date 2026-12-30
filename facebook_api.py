@@ -35,6 +35,7 @@ import db
 import flujochat_source
 import identidad
 import parejas
+import preparacion
 import pixeles
 import numeros
 
@@ -569,6 +570,7 @@ def cargar_todo(abrir_periodos: bool = True) -> dict:
     errores = []
     # Lo que no se pudo leer no se marca como apagado: no saber no es lo mismo que apagado.
     cuentas_leidas, cuentas_sin_leer, conexiones_sin_leer = set(), set(), set()
+    conocidos = {str(a["ad_id"]): a.get("activo") for a in db.obtener_anuncios()}
 
     for con in cons:
         try:
@@ -631,11 +633,13 @@ def cargar_todo(abrir_periodos: bool = True) -> dict:
             # de hacer en esta cuenta. Sin ese dato, se conserva el presupuesto guardado.
             limites = []
             sin_extras = bool(_pausa(con, cta, "presupuestos"))
+            preparacion.sin_fallar(preparacion.del_listado, con, cta,
+                                   [ad for ad in ads if not _borrado(ad)], conocidos)
             for ad in ads:
                 ad_id = ad.get(Ad.Field.id)
                 if _borrado(ad):
                     continue        # su campaña o su conjunto se eliminó: queda apagado abajo
-                if ad.get(Ad.Field.effective_status) in _EN_REVISION:
+                if ad.get(Ad.Field.effective_status) in _EN_REVISION and ad_id in conocidos:
                     ids_vistos.append(ad_id)    # sigue existiendo: se deja como estaba
                     continue
                 nombre = ad.get(Ad.Field.name) or f"Anuncio {ad_id}"
@@ -1602,6 +1606,8 @@ YA_NO_EXISTE = "Ya no existe en Facebook: allá se eliminó o se archivó. No es
 _BORRADOS = {"DELETED", "ARCHIVED"}
 # Recién creados o editados: Facebook todavía no dice si quedan encendidos.
 _EN_REVISION = {"PENDING_REVIEW", "IN_PROCESS", "PREAPPROVED"}
+# Facebook los tiene parados por un problema: salen apagados, con su motivo.
+_CON_PROBLEMA = {"DISAPPROVED", "WITH_ISSUES", "PENDING_BILLING_INFO"}
 
 
 def _borrado(obj) -> bool:
@@ -1924,7 +1930,7 @@ def _leer_anuncios(api, act_id: str) -> list:
     def pedir(conjunto):
         return list(AdAccount(act_id, api=api).get_ads(
             params={"effective_status": ["ACTIVE", "PAUSED", "ADSET_PAUSED",
-                                         "CAMPAIGN_PAUSED", *sorted(_EN_REVISION)],
+                                         "CAMPAIGN_PAUSED", *sorted(_EN_REVISION | _CON_PROBLEMA)],
                     "limit": 500},
             fields=["id", "name", "adset_id", "campaign_id", "effective_status", "created_time",
                     "campaign{name,effective_status}", f"adset{{{conjunto}}}"]))
@@ -2309,7 +2315,7 @@ def duplicar_anuncio(ad_id: str, num_copias: int, presupuesto: float,
                      activar: bool = False, conexion_id: Optional[int] = None,
                      cuenta_id: Optional[str] = None,
                      cuenta_nombre: Optional[str] = None,
-                     reutilizar_post: bool = True, dry_run: bool = False) -> dict:
+                     reutilizar_post: bool = True, dry_run: bool = False, fichas=()) -> dict:
     """Duplica un ANUNCIO N veces de forma MANUAL (sin /copies): crea cada copia con la
     MISMA publicación, así conserva su prueba social (likes, comentarios, compartidos), y con
     la identidad de Instagram de su página. Las copias van al MISMO conjunto y
@@ -2367,6 +2373,7 @@ def duplicar_anuncio(ad_id: str, num_copias: int, presupuesto: float,
             if not nuevo_ad_id:
                 raise RuntimeError("Facebook no devolvió el ad_id de la copia.")
             resultado["post_reutilizado"] += 0 if post_nuevo else 1
+            preparacion.sin_fallar(preparacion.creada, fichas, i, nuevo_ad_id, nombre_copia)
             db.upsert_anuncio(nuevo_ad_id, nombre_copia, adset_id=adset_id,
                               activo=1 if activar else 0, effective_status=status,
                               conexion_id=conexion_id, cuenta_id=cuenta_id,
@@ -2447,6 +2454,10 @@ def copia_exacta(origen_id: str, nombre: str, presupuesto: float, conexion_id, c
                     return {"estado": "tarde", "motivo": "Llegaron las 12:00."}
                 nuevo = str(_a_dict(_crear_adset_manual(api, _act_id(cuenta_id), src, presupuesto, "PAUSED",
                                                         moneda=moneda, nombre=nombre))["id"])
+                preparacion.sin_fallar(
+                    preparacion.adentro, "adset", nuevo, nombre, conexion_id=conexion_id, cuenta_id=cuenta_id,
+                    cuenta=cuenta_nombre, campaign_id=src.get("campaign_id"), origen_id=str(origen_id),
+                    origen=origen.get("name"), por="Reglas")
             al_crear(nuevo)
         copia = _a_dict(_con_backoff(lambda: AdSet(nuevo, api=api).api_get(fields=_ADSET_FIELDS)))
         if numero:
@@ -2663,8 +2674,15 @@ def duplicar_objeto(nivel: str, obj_id: str, num_copias: int, presupuesto: float
                     numeros: Optional[dict] = None) -> dict:
     """Duplica (`_duplicar`) y anota el resultado en la bitácora. `numeros`: el WhatsApp elegido
     para cada conjunto origen {adset_id: número}; sin él se usa el que tenga el original."""
-    res = _duplicar(nivel, obj_id, num_copias, presupuesto, activar, conexion_id, cuenta_id,
-                    cuenta_nombre, reutilizar_post, dry_run, moneda, numeros or {})
+    fichas = [] if dry_run else preparacion.sin_fallar(
+        preparacion.pedir_copias, nivel, obj_id, num_copias, conexion_id, cuenta_id, cuenta_nombre) or []
+    try:
+        res = _duplicar(nivel, obj_id, num_copias, presupuesto, activar, conexion_id, cuenta_id,
+                        cuenta_nombre, reutilizar_post, dry_run, moneda, numeros or {}, fichas)
+    except Exception as e:
+        preparacion.sin_fallar(preparacion.cerrar, fichas, {"fallidas": [{"error": str(e)}]})
+        raise
+    preparacion.sin_fallar(preparacion.cerrar, fichas, res)
     if not dry_run:
         _anotar_duplicado(nivel, obj_id, cuenta_nombre, max(1, min(int(num_copias), 10)), res)
     return res
@@ -2674,7 +2692,7 @@ def _duplicar(nivel: str, obj_id: str, num_copias: int, presupuesto: float,
               activar: bool = False, conexion_id: Optional[int] = None,
               cuenta_id: Optional[str] = None, cuenta_nombre: Optional[str] = None,
               reutilizar_post: bool = True, dry_run: bool = False, moneda=None,
-              numeros: Optional[dict] = None) -> dict:
+              numeros: Optional[dict] = None, fichas=()) -> dict:
     """Duplica de forma MANUAL (sin /copies) según el NIVEL de la vista:
       - 'ad'       → duplica el ANUNCIO con la misma publicación (prueba social).
       - 'adset'    → reconstruye el CONJUNTO + recrea sus anuncios (mismas publicaciones).
@@ -2684,7 +2702,7 @@ def _duplicar(nivel: str, obj_id: str, num_copias: int, presupuesto: float,
     """
     if nivel == "ad":
         return duplicar_anuncio(obj_id, num_copias, presupuesto, activar, conexion_id,
-                                cuenta_id, cuenta_nombre, reutilizar_post, dry_run)
+                                cuenta_id, cuenta_nombre, reutilizar_post, dry_run, fichas)
 
     resultado = {"exitosas": [], "fallidas": [], "error_global": None, "nivel": nivel}
     if not SDK_DISPONIBLE:
@@ -2739,6 +2757,9 @@ def _duplicar(nivel: str, obj_id: str, num_copias: int, presupuesto: float,
                 nid = _a_dict(_crear_ad_manual(api, act, a["name"], nuevo_id, a["listo"],
                                                st)).get("id")
                 creados += 1
+                preparacion.sin_fallar(preparacion.adentro, "ad", nid, a["name"], conexion_id=conexion_id,
+                                       cuenta_id=cuenta_id, cuenta=cuenta_nombre, campaign_id=camp_id,
+                                       adset_id=nuevo_id)
                 db.upsert_anuncio(nid, a["name"], adset_id=nuevo_id, activo=1 if encendido else 0,
                                   effective_status=st, conexion_id=conexion_id,
                                   cuenta_id=cuenta_id, cuenta_nombre=cuenta_nombre,
@@ -2771,6 +2792,7 @@ def _duplicar(nivel: str, obj_id: str, num_copias: int, presupuesto: float,
                 if not nuevo_adset_id:
                     raise RuntimeError("No se pudo crear el conjunto nuevo.")
                 db.anotar_origen(nuevo_adset_id, obj_id, "Duplicar")
+                preparacion.sin_fallar(preparacion.creada, fichas, i, nuevo_adset_id, nombre_conj)
                 comprobado = _comprobar_copia(api, nuevo_adset_id, numero, src)
                 avisos = [] if comprobado else [SIN_COMPROBAR.format(numero)]
                 encendido = bool(activar and comprobado)
@@ -2803,6 +2825,7 @@ def _duplicar(nivel: str, obj_id: str, num_copias: int, presupuesto: float,
                 nueva_camp_id = _a_dict(nueva_camp).get("id")
                 if not nueva_camp_id:
                     raise RuntimeError("No se pudo crear la campaña nueva.")
+                preparacion.sin_fallar(preparacion.creada, fichas, i, nueva_camp_id, cp["name"])
                 nuevos, avisos, fallos_ad = [], [], []
                 for asrc, numero in fuentes:
                     nombre_as = f"{asrc.get('name') or 'Conjunto'} — copia"[:390]
@@ -2813,6 +2836,10 @@ def _duplicar(nivel: str, obj_id: str, num_copias: int, presupuesto: float,
                     if not nuevo_as_id:
                         avisos.append(f"Facebook no creó el conjunto «{nombre_as}».")
                         continue
+                    preparacion.sin_fallar(
+                        preparacion.adentro, "adset", nuevo_as_id, nombre_as, conexion_id=conexion_id,
+                        cuenta_id=cuenta_id, cuenta=cuenta_nombre, campaign_id=nueva_camp_id,
+                        origen_id=str(asrc.get("id") or "") or None, origen=asrc.get("name"))
                     comprobado = _comprobar_copia(api, nuevo_as_id, numero, asrc)
                     if not comprobado:
                         avisos.append(SIN_COMPROBAR.format(numero))
