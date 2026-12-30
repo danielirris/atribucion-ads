@@ -175,7 +175,7 @@ def traer(*v):
 r, hay = traer({**venta, "valida": True})
 caso("Una venta sin monto legible cuenta, con valor 0", r["insertadas"] == 1 and hay["v1"][1] == 0, hay)
 r, hay = traer({**venta, "valida": True, "monto": 8000, "moneda": "COP", "montoUsd": 2.05})
-caso("Si después llega el monto, se corrige", hay["v1"][1:] == (2.05, "USD") and len(hay) == 1, hay)
+caso("Si después llega el monto, se corrige", hay["v1"][1:3] == (2.05, "USD") and len(hay) == 1, hay)
 r, hay = traer({**venta, "valida": False, "monto": 8000, "moneda": "COP"})
 caso("Un dudoso no cuenta", hay == {}, hay)
 

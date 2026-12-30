@@ -277,6 +277,7 @@ def init_db() -> None:
     # Moneda de CADA venta (VES, PEN, COP, CLP…). Permite convertir a USD con la tasa
     # correcta por venta (no una sola tasa para todas).
     _asegurar_columna("ventas", "moneda", "TEXT")
+    _preparar_ventas()
     # Gasto acumulado (lifetime) de Facebook al momento en que se abrió el período.
     # Sirve para calcular el gasto REAL desde el cambio: gasto_actual - gasto_snapshot.
     _asegurar_columna("periodos", "gasto_snapshot", "REAL")
@@ -588,6 +589,60 @@ def periodos_abiertos() -> dict:
                WHERE hora_fin IS NULL ORDER BY hora_inicio, id""")}
 
 
+def _preparar_ventas() -> None:
+    """Un comprobante de FlujoChat es UNA fila, aunque dos procesos lo lean a la vez (al desplegar
+    conviven el viejo y el nuevo). Y `ventas_que_cuentan` es lo único que suman las pantallas: con
+    FlujoChat conectado, sus comprobantes y las ventas de Supabase (las de antes de FlujoChat), que
+    se le mandan para que su Resumen sume lo mismo (flujochat_source.otras_ventas)."""
+    solo = " WHERE hoja_origen IN ('FlujoChat','Supabase')" if config.flujochat_configurado() else ""
+    vista = f"CREATE VIEW ventas_que_cuentan AS SELECT * FROM ventas{solo}"
+    with _LOCK, _conn() as conn:
+        conn.execute("""DELETE FROM ventas WHERE hoja_origen = 'FlujoChat' AND ext_id IS NOT NULL
+                        AND id NOT IN (SELECT MIN(id) FROM ventas WHERE hoja_origen = 'FlujoChat'
+                                       GROUP BY ext_id)""")
+        conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS uq_ventas_flujochat ON ventas(ext_id)
+                        WHERE hoja_origen = 'FlujoChat' AND ext_id IS NOT NULL""")
+        ya = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'ventas_que_cuentan'").fetchone()
+        if not ya or ya["sql"] != vista:
+            conn.execute("DROP VIEW IF EXISTS ventas_que_cuentan")
+            conn.execute(vista)
+        conn.commit()
+
+
+def _tabla_ventas(fuente: Optional[str]) -> str:
+    """Con una fuente elegida a mano, esa; con «todas», las que cuentan."""
+    return "ventas" if _fuente_cond(fuente)[0] else "ventas_que_cuentan"
+
+
+def ventas_de_supabase() -> list:
+    """[{ad_id, dia, moneda, num, total}] de las ventas de Supabase, por anuncio y día."""
+    with _conn() as conn:
+        return [dict(r) for r in conn.execute(
+            """SELECT TRIM(COALESCE(ad_id,'')) AS ad_id, substr(hora_venta,1,10) AS dia,
+                      COALESCE(NULLIF(TRIM(moneda),''),'?') AS moneda, COUNT(*) AS num,
+                      COALESCE(SUM(valor_venta),0) AS total
+               FROM ventas_que_cuentan WHERE hoja_origen = 'Supabase' GROUP BY 1, 2, 3 ORDER BY 2, 1""")]
+
+
+def ventas_que_no_suman(desde: Optional[datetime] = None, hasta: Optional[datetime] = None) -> dict:
+    """{fuente: {num, por_moneda}} de lo guardado que las pantallas no suman."""
+    cond, args = ["id NOT IN (SELECT id FROM ventas_que_cuentan)"], []
+    if desde is not None:
+        cond.append("hora_venta >= ?"); args.append(a_texto(desde))
+    if hasta is not None:
+        cond.append("hora_venta < ?"); args.append(a_texto(hasta))
+    out = {}
+    with _conn() as conn:
+        for r in conn.execute(
+                f"""SELECT COALESCE(hoja_origen,'—') AS f, COALESCE(NULLIF(TRIM(moneda),''),'?') AS mon,
+                           COUNT(*) AS num, COALESCE(SUM(valor_venta),0) AS total
+                    FROM ventas WHERE {' AND '.join(cond)} GROUP BY f, mon""", args):
+            x = out.setdefault(r["f"], {"num": 0, "por_moneda": {}})
+            x["num"] += r["num"]
+            x["por_moneda"][r["mon"]] = float(r["total"])
+    return out
+
+
 def ventas_desde_cambio(fuente: Optional[str] = "todas") -> dict:
     """{ad_id: {num, por_moneda}} de las ventas de cada anuncio desde que empezó su período
     abierto."""
@@ -597,7 +652,7 @@ def ventas_desde_cambio(fuente: Optional[str] = "todas") -> dict:
         for r in conn.execute(
                 f"""SELECT v.ad_id, COALESCE(NULLIF(TRIM(v.moneda),''),'?') AS mon, COUNT(*) AS num,
                            COALESCE(SUM(v.valor_venta),0) AS total
-                    FROM ventas v JOIN (SELECT ad_id, MAX(hora_inicio) AS h FROM periodos
+                    FROM {_tabla_ventas(fuente)} v JOIN (SELECT ad_id, MAX(hora_inicio) AS h FROM periodos
                                         WHERE hora_fin IS NULL GROUP BY ad_id) p ON p.ad_id = v.ad_id
                     WHERE v.hora_venta >= p.h{' AND ' + fsql if fsql else ''}
                     GROUP BY v.ad_id, mon""", fargs):
@@ -667,6 +722,7 @@ def insertar_venta(ad_id: str, valor_venta: float, hora_venta: datetime,
                 (ad_id, valor_venta, hora_venta, periodo_id, hoja_origen, ext_id,
                  producto, pais, moneda)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT DO NOTHING
             """,
             (str(ad_id), float(valor_venta), a_texto(hora_venta), periodo_id,
              hoja_origen, ext_id, producto, pais, moneda),
@@ -689,7 +745,7 @@ def ventas_por_pais(cutoff: Optional[datetime] = None,
         rows = conn.execute(
             f"""SELECT pais, COALESCE(NULLIF(TRIM(moneda),''),'?') AS mon,
                        COUNT(*) AS num, COALESCE(SUM(valor_venta),0) AS total
-                FROM ventas{where} GROUP BY pais, mon""", args)
+                FROM ventas_que_cuentan{where} GROUP BY pais, mon""", args)
         out = {}
         for r in rows:
             d = out.setdefault(r["pais"], {"num": 0, "ingreso_nat": 0.0, "por_moneda": {}})
@@ -948,7 +1004,7 @@ def resumen_ventas_periodo(periodo_id: int) -> dict:
         r = conn.execute(
             """
             SELECT COUNT(*) AS num, COALESCE(SUM(valor_venta), 0) AS total
-            FROM ventas WHERE periodo_id = ?
+            FROM ventas_que_cuentan WHERE periodo_id = ?
             """,
             (periodo_id,),
         ).fetchone()
@@ -993,7 +1049,7 @@ def ventas_agg_por_ad(cutoff: Optional[datetime] = None,
         rows = conn.execute(
             f"""SELECT ad_id, COALESCE(NULLIF(TRIM(moneda),''),'?') AS mon,
                        COUNT(*) AS num, COALESCE(SUM(valor_venta),0) AS total
-                FROM ventas{where} GROUP BY ad_id, mon""", args)
+                FROM {_tabla_ventas(fuente)}{where} GROUP BY ad_id, mon""", args)
         out = {}
         for r in rows:
             d = out.setdefault(r["ad_id"], {"num_ventas": 0, "ingreso_total": 0.0,
@@ -1022,11 +1078,12 @@ def borrar_venta_ext(hoja_origen: str, ext_id: str) -> int:
 
 
 def ventas_por_ext(hoja_origen: str) -> dict:
-    """{ext_id: (ad_id, valor_venta, moneda)} de lo ya importado de una fuente."""
+    """{ext_id: (ad_id, valor_venta, moneda, hora_venta)} de lo ya importado de una fuente."""
     with _conn() as conn:
-        return {r["ext_id"]: (r["ad_id"], r["valor_venta"], r["moneda"]) for r in conn.execute(
-            "SELECT ext_id, ad_id, valor_venta, moneda FROM ventas "
-            "WHERE hoja_origen = ? AND ext_id IS NOT NULL", (hoja_origen,))}
+        return {r["ext_id"]: (r["ad_id"], r["valor_venta"], r["moneda"], r["hora_venta"])
+                for r in conn.execute(
+                    "SELECT ext_id, ad_id, valor_venta, moneda, hora_venta FROM ventas "
+                    "WHERE hoja_origen = ? AND ext_id IS NOT NULL", (hoja_origen,))}
 
 
 _EXCEL_COND = "hoja_origen NOT IN ('GoogleSheets','Supabase','FlujoChat','Manual')"
@@ -1207,7 +1264,7 @@ def ventas_sin_adid_por_fuente(cutoff: Optional[datetime] = None,
             f"""SELECT COALESCE(hoja_origen,'—') fuente,
                        COALESCE(NULLIF(TRIM(moneda),''),'?') AS mon,
                        COUNT(*) num, COALESCE(SUM(valor_venta),0) total
-                FROM ventas{where} GROUP BY fuente, mon""", args)
+                FROM ventas_que_cuentan{where} GROUP BY fuente, mon""", args)
         out = {}
         for r in rows:
             d = out.setdefault(r["fuente"], {"num": 0, "ingreso_nat": 0.0, "por_moneda": {}})
@@ -1305,7 +1362,7 @@ def ventas_suma(ad_ids: list, desde: Optional[datetime] = None) -> dict:
         rows = conn.execute(
             f"""SELECT COALESCE(NULLIF(TRIM(moneda),''),'?') AS mon,
                        COUNT(*) num, COALESCE(SUM(valor_venta),0) total
-                FROM ventas WHERE ad_id IN ({ph}){cond} GROUP BY mon""", args)
+                FROM ventas_que_cuentan WHERE ad_id IN ({ph}){cond} GROUP BY mon""", args)
         out = {"num": 0, "ingreso_nat": 0.0, "por_moneda": {}}
         for r in rows:
             out["num"] += r["num"]
@@ -1324,7 +1381,7 @@ def ventas_diarias(ad_ids: list, desde: datetime) -> dict:
             f"""SELECT substr(hora_venta,1,10) AS dia,
                        COALESCE(NULLIF(TRIM(moneda),''),'?') AS mon, COUNT(*) num,
                        COALESCE(SUM(valor_venta),0) total
-                FROM ventas WHERE ad_id IN ({ph}) AND hora_venta >= ?
+                FROM ventas_que_cuentan WHERE ad_id IN ({ph}) AND hora_venta >= ?
                 GROUP BY dia, mon ORDER BY dia""",
             [*[str(a) for a in ad_ids], a_texto(desde)])
         out = {}
@@ -1356,7 +1413,7 @@ def ingresos_diarios_por_ad(desde: datetime,
             f"""SELECT ad_id, substr(hora_venta,1,10) AS dia,
                        COALESCE(NULLIF(TRIM(moneda),''),'?') AS mon,
                        COALESCE(SUM(valor_venta),0) AS total
-                FROM ventas{where}
+                FROM ventas_que_cuentan{where}
                 GROUP BY ad_id, dia, mon""", args)
         for r in rows:
             out.setdefault(r["ad_id"], {}).setdefault(r["dia"], {})[r["mon"]] = float(r["total"])
@@ -1378,7 +1435,7 @@ def ventas_por_producto(cutoff: Optional[datetime] = None,
         rows = conn.execute(
             f"""SELECT TRIM(producto) AS p, COALESCE(NULLIF(TRIM(moneda),''),'?') AS mon,
                        COUNT(*) num, COALESCE(SUM(valor_venta),0) total
-                FROM ventas{where} GROUP BY p, mon""", args)
+                FROM ventas_que_cuentan{where} GROUP BY p, mon""", args)
         out = {}
         for r in rows:
             d = out.setdefault(r["p"], {"num": 0, "ingreso_nat": 0.0, "por_moneda": {}})
@@ -1431,7 +1488,7 @@ def ventas_por_hora(cutoff: datetime, hasta: Optional[datetime] = None,
         rows = conn.execute(
             f"""SELECT substr(hora_venta,12,2) AS h, COALESCE(NULLIF(TRIM(moneda),''),'?') AS mon,
                        COUNT(*) num, COALESCE(SUM(valor_venta),0) total
-                FROM ventas{where} GROUP BY h, mon""", args)
+                FROM ventas_que_cuentan{where} GROUP BY h, mon""", args)
         out = {}
         for r in rows:
             d = out.setdefault(r["h"], {"num": 0, "ingreso_nat": 0.0, "por_moneda": {}})
@@ -1459,7 +1516,7 @@ def ventas_diarias_totales(desde: datetime, hasta: Optional[datetime] = None,
         rows = conn.execute(
             f"""SELECT substr(hora_venta,1,10) AS dia, COALESCE(NULLIF(TRIM(moneda),''),'?') AS mon,
                        COUNT(*) num, COALESCE(SUM(valor_venta),0) total
-                FROM ventas{where} GROUP BY dia, mon ORDER BY dia""", args)
+                FROM ventas_que_cuentan{where} GROUP BY dia, mon ORDER BY dia""", args)
         out = {}
         for r in rows:
             d = out.setdefault(r["dia"], {"num": 0, "ingreso_nat": 0.0, "por_moneda": {}})
@@ -1478,7 +1535,7 @@ def ventas_en_rango(cutoff: datetime, hasta: Optional[datetime] = None) -> list:
     where = " WHERE " + " AND ".join(cond)
     with _conn() as conn:
         rows = conn.execute(
-            f"SELECT * FROM ventas{where} ORDER BY hora_venta DESC, id DESC", args)
+            f"SELECT * FROM ventas_que_cuentan{where} ORDER BY hora_venta DESC, id DESC", args)
         return [dict(r) for r in rows]
 
 

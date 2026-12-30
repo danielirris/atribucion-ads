@@ -12,12 +12,15 @@ Cada pedido va firmado (cabecera x-flujochat-firma, ver apps/api/src/ads-sales.t
 con una clave derivada aparte: la firma de ventas no sirve como permiso de entrada.
 
 Se leen los últimos 45 días cada vez: así una venta que FlujoChat deja de dar por válida
-(rechazada después) se quita, y una corregida (otro monto o anuncio) se actualiza.
+(rechazada después) se quita, una corregida (otro monto o anuncio) se actualiza, y un comprobante
+que allá eliminaron (ya no viene en la lista) también se quita. Lo guardado aquí queda igual a lo
+que suma el Resumen de FlujoChat: una venta por comprobante, en un solo anuncio.
 """
 import hashlib
 import hmac
 import json
 import os
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -30,6 +33,7 @@ import db
 HOJA = "FlujoChat"
 DIAS = 45
 MAX_PAGINAS = 20
+_CANDADO = threading.Lock()     # el botón y el hilo no leen a la vez
 
 
 def _clave() -> str:
@@ -85,19 +89,39 @@ def _todas() -> tuple:
     return ventas, False
 
 
+def _ventana() -> datetime:
+    return db.ahora() - timedelta(days=DIAS) + timedelta(hours=1)
+
+
+def _distintas(ventas: list) -> int:
+    """Cuántos comprobantes no quedaron aquí igual que en FlujoChat: el mismo id, monto y anuncio."""
+    borde = db.a_texto(_ventana())
+    aqui = {i: (ad, round(float(valor), 2)) for i, (ad, valor, _m, hora)
+            in db.ventas_por_ext(HOJA).items() if hora >= borde}
+    alla = {str(v["id"]): ((v.get("adId") or "").strip() or "(sin anuncio)",
+                           round(float(v.get("montoUsd") or 0), 2))
+            for v in ventas if v.get("valida")
+            and db.a_texto(_hora_local(v.get("hora") or "") or db.ahora()) >= borde}
+    return sum(aqui.get(i) != alla.get(i) for i in {*aqui, *alla})
+
+
 def sincronizar() -> dict:
     """Importa, actualiza y quita ventas de FlujoChat y anota si la lectura fue completa."""
     if not config.flujochat_configurado():
         return {"ok": False, "insertadas": 0, "error": "FlujoChat no configurado "
                 "(faltan FLUJOCHAT_API_URL o FLUJOCHAT_SSO_SECRET)."}
     try:
-        r = _sincronizar()
+        with _CANDADO:
+            r = _sincronizar()
     except Exception as e:
         # Los RuntimeError de _traer ya dicen qué revisar y no llevan direcciones ni claves.
         motivo = str(e) if isinstance(e, RuntimeError) else db.motivo_lectura(e)
         db.marcar_lectura_ventas(HOJA, False, motivo)
         return {"ok": False, "insertadas": 0, "error": str(e)}
-    if r["completo"]:
+    if r["completo"] and r["distintas"]:
+        # No debería pasar: si pasa, se dice, y las reglas esperan en vez de decidir con eso.
+        db.marcar_lectura_ventas(HOJA, False, f"{r['distintas']} venta(s) no cuadran con FlujoChat")
+    elif r["completo"]:
         db.marcar_lectura_ventas(HOJA, True)
     else:
         db.marcar_lectura_ventas(HOJA, False, f"solo entregó {r['leidas']} ventas: pueden "
@@ -108,8 +132,9 @@ def sincronizar() -> dict:
 
 
 def _sincronizar() -> dict:
-    ventas, completo = _todas()
+    # Lo guardado se mira ANTES de preguntar: así nada que llegue mientras tanto parece eliminado.
     ya = db.ventas_por_ext(HOJA)
+    ventas, completo = _todas()
     insertadas = actualizadas = quitadas = sin_valor = sin_periodo = 0
     for v in ventas:
         ext_id = str(v["id"])
@@ -139,7 +164,16 @@ def _sincronizar() -> dict:
                           producto=v.get("producto") or v.get("bot"), pais=pais, moneda=moneda)
         if not guardado:
             insertadas += 1
-    return {"ok": True, "insertadas": insertadas, "actualizadas": actualizadas,
+    if completo and ventas:
+        # Eliminados en FlujoChat (por ejemplo, una foto repetida). Una lista vacía no se cree: sería
+        # borrar todo por un fallo de allá. La primera hora no se mira: es el borde de lo que se pide.
+        borde = db.a_texto(_ventana())
+        vienen = {str(v["id"]) for v in ventas}
+        for ext_id, (_ad, _valor, _moneda, hora) in ya.items():
+            if ext_id not in vienen and hora >= borde:
+                quitadas += db.borrar_venta_ext(HOJA, ext_id)
+    return {"distintas": _distintas(ventas) if completo and ventas else 0,
+            "ok": True, "insertadas": insertadas, "actualizadas": actualizadas,
             "quitadas": quitadas, "sin_valor": sin_valor, "sin_periodo": sin_periodo,
             "leidas": len(ventas), "completo": completo, "error": None}
 
@@ -366,6 +400,22 @@ def _gasto_anuncios(ctx, f) -> list:
 MAX_LISTA = 3000
 
 
+MAX_OTRAS = 2000
+
+
+def otras_ventas() -> list:
+    """Las ventas de Supabase por anuncio y día, en US$: FlujoChat no las tiene y las suma en su
+    Resumen, para que diga lo mismo que esta plataforma."""
+    import fx
+    filas = {}
+    for v in db.ventas_de_supabase():
+        ad_id = "" if v["ad_id"] == "(sin anuncio)" else v["ad_id"][:40]
+        f = filas.setdefault((v["dia"], ad_id), {"dia": v["dia"], "adId": ad_id, "ventas": 0, "usd": 0.0})
+        f["ventas"] += v["num"]
+        f["usd"] += v["total"] * (fx.tasa_a_usd("USD" if v["moneda"] == "?" else v["moneda"]) or 0)
+    return [{**f, "usd": round(f["usd"], 4)} for _, f in sorted(filas.items())][-MAX_OTRAS:]
+
+
 def _cambio(p) -> dict:
     """Lo que lleva desde su último cambio de presupuesto, en US$. Sin movimiento no se manda."""
     if not p or not (p["gasto"] or p["ventas"]):
@@ -527,6 +577,7 @@ def armar_resumen(estado: dict) -> dict:
     extra.update(_interaccion())
     import parejas
     extra["parejas"] = parejas.para_flujochat()
+    extra["otrasVentas"] = otras_ventas()
     lista = reglas._ULTIMOS.get("lista")
     if lista is not None:
         extra["anuncios"] = {"cuando": _iso(reglas._ULTIMOS["ahora"]), "lista": lista}

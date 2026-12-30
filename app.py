@@ -64,7 +64,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v208 · 2026-12-30"
+APP_VERSION = "v209 · 2026-12-30"
 
 # Límites para pintar las filas y para avisar al duplicar. Se cambian en Configuración →
 # Límites y colores; estos son los que trae la app. Montos en US$.
@@ -1825,6 +1825,11 @@ def seccion_vista_general():
         fechas = " a ".join(dict.fromkeys(
             d.strftime("%d/%m/%Y") for d in (cutoff, hasta_dt - timedelta(days=1))))
     _render_totales(totales, sin_adid, fechas, desde=desde, con_filtros=acota)
+    if fuente == "todas" and not suyo:
+        for fnt, d in db.ventas_que_no_suman(cutoff, hasta_dt).items():
+            usd = sum(v * fx.tasa_a_usd("USD" if m == "?" else m) for m, v in d["por_moneda"].items())
+            st.caption(f"Aparte hay {d['num']} venta(s) de {fnt} por {_usd(usd)} que no "
+                       "se suman aquí ni en el Resumen.")
 
     if suyo:
         st.caption("Aquí cuentan las ventas que llegaron por sus anuncios. Las que llegaron sin "
@@ -5883,7 +5888,8 @@ def _panel_moneda():
                "mismas ventas están en varias fuentes.")
     actual = db.get_config("fuente_ventas", "todas")
     op = {"excel": "Solo Excel", "gsheets": "Solo Google Sheets", "supabase": "Solo Supabase",
-          "todas": "Todas mis fuentes (Excel + Sheets + Supabase)",
+          "todas": ("FlujoChat y Supabase: las mismas ventas del Resumen" if config.flujochat_configurado()
+                    else "Todas mis fuentes (Excel + Sheets + Supabase)"),
           "meta": "Meta (compras del pixel)"}
     sel_o = st.radio("Fuente de ventas", list(op.keys()),
                      index=list(op.keys()).index(actual) if actual in op else 3,
