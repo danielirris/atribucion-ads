@@ -314,6 +314,32 @@ def chats_por_anuncio(max_seg: int = 300) -> Optional[dict]:
     return datos
 
 
+_POR_DIA = {"cuando": 0.0, "datos": None}
+
+
+def chats_por_dia(max_seg: int = 120) -> Optional[dict]:
+    """{ad_id: {día: personas nuevas}} de los últimos 8 días, según FlujoChat. None si no contesta o si su
+    API aún no lo sabe decir. Solo totales: nada de clientes."""
+    if _POR_DIA["datos"] is not None and time.time() - _POR_DIA["cuando"] <= max_seg:
+        return _POR_DIA["datos"]
+    if not config.flujochat_configurado():
+        return None
+    try:
+        cuerpo = json.dumps({"porDia": True}).encode()
+        r = requests.post(f"{config.FLUJOCHAT_API_URL}/ads/chats", data=cuerpo, timeout=20,
+                          headers={"content-type": "application/json",
+                                   "x-flujochat-firma": firmar_producto(cuerpo)})
+        if r.status_code != 200:
+            return None
+        datos = {}
+        for x in r.json()["porDia"]:
+            datos.setdefault(str(x["anuncio"]), {})[str(x["dia"])] = int(x["chats"])
+    except (requests.RequestException, ValueError, KeyError, TypeError):
+        return None
+    _POR_DIA.update(cuando=time.time(), datos=datos)
+    return datos
+
+
 def anuncios_de_producto(producto_id: str) -> dict:
     """{"nombre", "ids", "otros"} de un producto (`otros`: {id: nombre} de los demás del mismo
     dueño; vacío si FlujoChat aún no los manda). Si no se puede saber, lanza RuntimeError con el motivo:

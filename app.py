@@ -36,6 +36,7 @@ import flujochat_source
 import foto
 import excel_watcher as watcher
 import supabase_source as supa
+import vista_automaticas
 import vista_horarias
 import gsheets as gs
 import horarias
@@ -64,7 +65,7 @@ def _favicon():
 st.set_page_config(page_title="Ads Command Center", layout="wide", page_icon=_favicon())
 
 # Marcador de versión: sirve para confirmar que el redeploy tomó el código nuevo.
-APP_VERSION = "v209 · 2026-12-30"
+APP_VERSION = "v210 · 2026-12-31"
 
 # Límites para pintar las filas y para avisar al duplicar. Se cambian en Configuración →
 # Límites y colores; estos son los que trae la app. Montos en US$.
@@ -6669,22 +6670,26 @@ _VEREDICTOS = {
 
 
 def pagina_reglas():
-    """Las reglas de cada hora (horarias.py). Las anteriores quedan en su propia pestaña."""
+    """Las reglas por conjunto (automaticas.py) y las de cada hora (horarias.py). Las anteriores quedan
+    en su propia pestaña."""
     _top_tabs("reglas")
     suyo = _producto_fc()
-    vista_horarias.estado(solo_ver=bool(suyo))
     if suyo:
         st.caption("Las reglas son las mismas para todos tus productos: se cambian en **Todos**. Aquí ves "
                    "lo que hicieron en este.")
-    vistas = ["Historial", "Reglas anteriores"] if suyo else ["Reglas", "Conjuntos", "Historial",
-                                                              "Reglas anteriores"]
+    vistas = ["Historial", "Reglas anteriores"] if suyo else ["Automáticas", "Cada hora", "Conjuntos",
+                                                              "Historial cada hora", "Reglas anteriores"]
     vista = st.segmented_control("Sección", vistas, default=vistas[0], key="hr_vista_p" if suyo else "hr_vista",
                                  label_visibility="collapsed") or vistas[0]
-    if vista == "Reglas":
+    if vista == "Automáticas":
+        vista_automaticas.pagina()
+        return
+    vista_horarias.estado(solo_ver=bool(suyo))
+    if vista == "Cada hora":
         vista_horarias.tarjetas()
     elif vista == "Conjuntos":
         vista_horarias.conjuntos()
-    elif vista == "Historial":
+    elif vista in ("Historial", "Historial cada hora"):
         vista_horarias.historial(suyo["nombre"] if suyo else None)
     elif horarias.en_real():
         st.info("Desde que las reglas de cada hora están en modo real, estas ya no avisan ni actúan. Aquí "

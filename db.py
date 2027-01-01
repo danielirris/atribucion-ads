@@ -224,6 +224,34 @@ def init_db() -> None:
                 campaign_id TEXT, adset_id TEXT, por TEXT,
                 creado TEXT NOT NULL, visto TEXT, listo TEXT
             );
+            -- Reglas por conjunto (automaticas.py). Dinero en la moneda de la cuenta.
+            CREATE TABLE IF NOT EXISTS auto_reglas (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                orden INTEGER NOT NULL, activa INTEGER NOT NULL DEFAULT 0,
+                datos TEXT NOT NULL, creado TEXT NOT NULL, cambiado TEXT
+            );
+            CREATE TABLE IF NOT EXISTS auto_corridas (
+                turno TEXT PRIMARY KEY, inicio TEXT, fin TEXT, estado TEXT NOT NULL, resumen TEXT
+            );
+            CREATE TABLE IF NOT EXISTS auto_acciones (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL, dia TEXT NOT NULL,
+                regla_id INTEGER, regla TEXT NOT NULL,
+                tipo TEXT NOT NULL,          -- apagar | encender | bajar | subir | duplicar
+                adset_id TEXT NOT NULL, nombre TEXT, campana TEXT, cuenta TEXT, cuenta_id TEXT, moneda TEXT,
+                objeto TEXT NOT NULL,        -- donde vive el presupuesto: conjunto o campaña
+                familia TEXT NOT NULL,       -- el anuncio original del que salieron las copias
+                antes REAL, despues REAL, copias INTEGER,
+                valores TEXT NOT NULL,       -- JSON: las cifras con las que se decidió
+                que TEXT, estado TEXT NOT NULL,      -- simulada | frenada
+                detalle TEXT,
+                real_presupuesto REAL, real_activo INTEGER   -- cómo estaba de verdad en Facebook
+            );
+            CREATE INDEX IF NOT EXISTS idx_auto_dia ON auto_acciones(dia);
+            -- La ganancia de hoy en la revisión anterior, para saber si sube o baja.
+            CREATE TABLE IF NOT EXISTS auto_ganancia (
+                adset_id TEXT PRIMARY KEY, dia TEXT NOT NULL, ts TEXT NOT NULL, ganancia REAL NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS conjuntos_origen (
                 adset_id TEXT PRIMARY KEY, origen TEXT NOT NULL, creado TEXT NOT NULL, por TEXT
             );
@@ -904,6 +932,14 @@ def anotar_origen(adset_id, origen, por: str) -> None:
     """De qué conjunto salió una copia creada desde aquí."""
     ejecutar("INSERT OR IGNORE INTO conjuntos_origen VALUES (?, ?, ?, ?)",
              [str(adset_id), str(origen), a_texto(ahora()), por])
+
+
+def anotar_origenes(origenes: dict) -> None:
+    """Lo mismo para las copias hechas en Facebook: {conjunto: de cuál salió}. Solo escribe las nuevas."""
+    ya = {r["adset_id"] for r in filas("SELECT adset_id FROM conjuntos_origen")} if origenes else set()
+    for adset_id, origen in origenes.items():
+        if adset_id not in ya:
+            anotar_origen(adset_id, origen, "Facebook")
 
 
 # --- Reglas para crecer (crecer.py) ------------------------------------------ #

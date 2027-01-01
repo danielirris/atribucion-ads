@@ -449,12 +449,28 @@ def _offset_moneda(moneda) -> int:
     return 1 if str(moneda or "").upper() in _MONEDAS_SIN_CENTAVOS else 100
 
 
+def _minimo_de(cuenta) -> Optional[float]:
+    """El presupuesto diario más bajo que Facebook acepta en esa cuenta, en su moneda."""
+    try:
+        return float(cuenta.get("min_daily_budget")) / _offset_moneda(cuenta.get("currency")) or None
+    except (TypeError, ValueError):
+        return None
+
+
+_MINIMOS: dict = {}            # {"act_…": presupuesto diario mínimo}, de la última lista de cuentas
+
+
+def minimo_diario(act_id) -> Optional[float]:
+    return _MINIMOS.get(str(act_id))
+
+
 def _descubrir_cuentas(api, env_account: Optional[str] = None) -> list:
     """
     Devuelve [{"act_id","account_id","name"}] accesibles por el token.
     Si env_account está dado (conexión .env), usa solo esa cuenta.
     """
-    campos = ["account_id", "name", "business_country_code", "currency", "timezone_name"]
+    campos = ["account_id", "name", "business_country_code", "currency", "timezone_name",
+              "min_daily_budget"]
     if env_account:
         try:
             acc = AdAccount(env_account, api=api).api_get(fields=campos)
@@ -462,7 +478,8 @@ def _descubrir_cuentas(api, env_account: Optional[str] = None) -> list:
                      "account_id": acc.get("account_id"),
                      "name": acc.get("name") or env_account,
                      "pais": acc.get("business_country_code"),
-                     "moneda": acc.get("currency"), "zona": acc.get("timezone_name")}]
+                     "moneda": acc.get("currency"), "zona": acc.get("timezone_name"),
+                     "minimo": _minimo_de(acc)}]
         except Exception:
             return [{"act_id": env_account, "account_id": env_account.replace("act_", ""),
                      "name": env_account, "pais": None, "moneda": None}]
@@ -476,7 +493,8 @@ def _descubrir_cuentas(api, env_account: Optional[str] = None) -> list:
         cuentas.append({"act_id": act_id, "account_id": acc_id,
                         "name": a.get("name") or act_id,
                         "pais": a.get("business_country_code"),
-                        "moneda": a.get("currency"), "zona": a.get("timezone_name")})
+                        "moneda": a.get("currency"), "zona": a.get("timezone_name"),
+                        "minimo": _minimo_de(a)})
     return cuentas
 
 
@@ -497,6 +515,7 @@ def _cuentas_de(con, api, renovar: bool = False) -> list:
         e = _CUENTAS.get(clave)
         if renovar or not e or time.time() - e[0] >= CUENTAS_SEG:
             cuentas = _descubrir_cuentas(api, con.get("env_account"))
+            _MINIMOS.update({str(c["act_id"]): c["minimo"] for c in cuentas if c.get("minimo")})
             e = (time.time(), cuentas)
             if cuentas:
                 _CUENTAS[clave] = e
@@ -629,6 +648,9 @@ def cargar_todo(abrir_periodos: bool = True) -> dict:
                 continue
 
             cuentas_leidas.add(cta["act_id"])
+            db.anotar_origenes({str(ad.get("adset_id")): str(_a_dict(ad.get("adset")).get("source_adset_id"))
+                                for ad in ads
+                                if str(_a_dict(ad.get("adset")).get("source_adset_id") or "0") != "0"})
             # Lecturas extra de presupuesto (una por campaña CBO): al primer límite se dejan
             # de hacer en esta cuenta. Sin ese dato, se conserva el presupuesto guardado.
             limites = []
@@ -897,11 +919,12 @@ CUENTAS_A_LA_VEZ = max(1, int(os.getenv("FB_CUENTAS_A_LA_VEZ", "6")))
 _TURNOS = threading.BoundedSemaphore(CUENTAS_A_LA_VEZ * 2)    # entre TODAS las descargas a la vez
 
 
-def _descargar_por_cuenta(leer, consulta: str) -> dict:
+def _descargar_por_cuenta(leer, consulta: str, solo=None) -> dict:
     """Recorre todas las conexiones y cuentas, y devuelve cada cuenta POR SEPARADO junto
     con lo que falló. Así, si una cuenta falla, se sabe cuál es y no se confunde con
     "no gastó nada". `leer(cuenta_api, cta)` hace la consulta y lee TODAS sus páginas.
-    `consulta`: su nombre, para las pausas por límite de uso (ver _PAUSAS).
+    `consulta`: su nombre, para las pausas por límite de uso (ver _PAUSAS). `solo`: los act_id que se
+    piden; sin eso, todas.
 
     {"partes": {(conexion_id, act_id): {"nombre", "datos"}},
      "fallos": [{"con", "act", "nombre", "motivo"}]}      (act=None: falló la conexión)"""
@@ -957,7 +980,7 @@ def _descargar_por_cuenta(leer, consulta: str) -> dict:
                 _ZONAS.update({str(c.get("account_id")): c.get("zona") for c in cuentas})
                 frenada = []
                 tareas += [(con, cta, ex.submit(_cuenta, con, api, cta, frenada))
-                           for cta in cuentas]
+                           for cta in cuentas if solo is None or cta["act_id"] in solo]
             for con, cta, tarea in tareas:
                 datos, motivo = tarea.result()
                 if motivo:
@@ -1299,16 +1322,17 @@ def _serie_por_hora(obj, zona: str, desde: str, hasta: str) -> list:
     return [{"date": d, "spend": g} for d, g in sorted(dias.items())]
 
 
-def descargar_filas(desde: str, hasta: str) -> dict:
+def descargar_filas(desde: str, hasta: str, solo=None) -> dict:
     """La materia prima de la foto (foto.py): una fila por anuncio y día (o por hora, en cuentas de
     otra zona) entre dos días LOCALES. SOLO LECTURA. Los datos de cada cuenta son
-    {"moneda", "filas": [{"dia", "ad_id", "adset_id", "campaign_id", "spend", "conv", …}]}."""
+    {"moneda", "filas": [{"dia", "ad_id", "adset_id", "campaign_id", "spend", "conv", …}]}. `solo`:
+    los act_id que se piden; sin eso, todas."""
     def leer(cuenta, cta):
         filas = _filas_locales(cuenta, cta, desde, hasta, por_dia="todos", reciente=0)
         if filas is None:            # Facebook no dio sus horas: quedan los días de la cuenta
             filas = [f for dia in _leer_dias(cuenta, desde, hasta).values() for f in dia]
         return {"moneda": cta.get("moneda"), "filas": filas}
-    return _descargar_por_cuenta(leer, "foto")
+    return _descargar_por_cuenta(leer, "foto", solo)
 
 
 def descargar_interaccion(desde: str, hasta: str) -> dict:
