@@ -191,8 +191,59 @@ caso("ni del mínimo que diga Meta", a_las(9)[0][4] == 4200)
 solo(regla("pause", ("spend", "gte", 1)))
 au.guardar_grupo("Cuentas USD", ["act_1", "act_2", "act_cop"], G["USD"])
 mundo(conj(act="act_cop", moneda="COP", gasto=(9000,)))
-caso("una regla en dólares no toca una cuenta en pesos", a_las(9) == [])
+caso("una regla en dólares sí mira una cuenta en pesos", [x[1:3] for x in a_las(9)] == [("apagar", "A")])
 au.guardar_grupo("Cuentas USD", ["act_1", "act_2"], G["USD"])
+
+# ---- reglas en dólares sobre cuentas en otra moneda (1 US$ = 4.000 COP = 20 MXN) ----
+PESOS = dict(act="act_cop", moneda="COP")
+fb._MINIMOS.pop("act_cop")
+T = dict(grupo=au.TODAS)
+mundo(conj(gasto=(16000,), ventas=((2, 10),), presupuesto=20000, **PESOS), chats={"ad-A": {dia(): 4}})
+c_cop = au.leer({"act_cop"}, RELOJ[0], 0)["conjuntos"][0]
+m = au.medir_para(regla("pause"), c_cop, RELOJ[0], {})
+caso("todo lo de dinero se ve en dólares", [round(m[k], 6) for k in (
+    "spend", "sales", "profitLoss", "costPerConversation", "cpm", "dailyBudget", "profit7d")] == [4, 10, 6, 1, 4, 5, 6], m)
+caso("ROAS, ventas y conversaciones no se convierten", (m["roas"], m["salesCount"], m["conversations"]) == (2.5, 2, 4), m)
+solo(regla("pause", ("spend", "gte", 5), **T))
+caso("16.000 pesos son 4 dólares: «más de 5» no se cumple", a_las(9) == [])
+solo(regla("pause", ("spend", "gte", 4), ("spend", "lt", 4.01), **T))
+mundo(conj("A", gasto=(16000,), **PESOS), conj("B", gasto=(4,)), conj("C", act="act_mx", moneda="MXN", gasto=(80,)))
+caso("la misma regla decide igual en las tres monedas", sorted(x[2] for x in a_las(9)) == ["A", "B", "C"])
+solo(regla("set_budget", ("spend", "gte", 1), valor=10, **T))
+mundo(conj(gasto=(16000,), presupuesto=20000, **PESOS))
+caso("dejar en 10 dólares pone 40.000 pesos", a_las(9)[0][3:5] == (20000, 40000)
+     and au.acciones(dia(), dia())[0]["que"] == "Subir de 5 US$ (20.000 COP) a 10 US$ (40.000 COP)",
+     au.acciones(dia(), dia()))
+solo(regla("increase_budget_pct", ("spend", "gte", 1), valor=400, max=20, **T))
+mundo(conj(gasto=(16000,), presupuesto=20000, **PESOS))
+caso("el máximo de la regla también va en dólares", a_las(9)[0][4] == 80000)
+solo(regla("decrease_budget_pct", ("spend", "gte", 1), valor=90, min=0.5, **T))
+mundo(conj(gasto=(16000,), presupuesto=20000, **PESOS))
+caso("y nunca baja de 3.500 pesos", a_las(9)[0][4] == 3500)
+solo(regla("duplicate", ("spend", "gte", 1), valor=10, copias=2, **T))
+mundo(conj(gasto=(16000,), presupuesto=20000, **PESOS))
+caso("cada copia de 10 dólares nace con 40.000 pesos", a_las(9)[0][4] == 40000)
+BAJA5 = regla("decrease_budget_pct", ("dailyBudget", "gt", 5), valor=50, **T)
+solo(BAJA5, regla("set_budget", ("spend", "gte", 1), valor=5, nombre="fija", **T))
+TASA["COP"] = 0.000251
+mundo(conj(gasto=(16000,), presupuesto=20000, **PESOS))
+caso("si el dólar se mueve un poco, 5 dólares siguen siendo 5", a_las(9) == [])
+TASA["COP"] = 0.0002517
+au.guardar_topes(tope_conjunto=20, tope_campana=100)
+solo(regla("set_budget", ("spend", "gte", 1), valor=20, **T))
+mundo(conj(gasto=(16000,), presupuesto=20000, **PESOS))
+r = a_las(9)
+caso("el redondeo a pesos no choca con el tope de 20 dólares", r[0][4:] == (round(20 / 0.0002517), "simulada"), r)
+TASA["COP"] = 0.00025
+au.guardar_topes(**RICO)
+TASA["PKR"] = 1.0                                  # sin cotización, fx devuelve 1
+solo(regla("pause", ("spend", "gte", 1), **T))
+mundo(conj(act="act_raro", moneda="PKR", gasto=(9000,)), conj("B", act="act_sin", moneda="", gasto=(9000,)))
+caso("sin saber la moneda o su cambio, no se juzga", a_las(9) == [] and len(
+    au.leer({"act_raro", "act_sin"}, RELOJ[0], 0)["sin_revisar"]) >= 1)
+mundo(conj(gasto=(4,)), conj("Q", act="act_quieta", gasto=(0, 5), estado="ADSET_PAUSED"))
+a_las(9)
+caso("a una cuenta sin nada encendido no se le pregunta", PEDIDAS == [(dia(), dia(), ("act_1",))], PEDIDAS)
 
 # ---- intervalo por conjunto, prioridad y memoria de lo simulado ----
 SUBE = lambda n, **x: regla("increase_budget_pct", ("roas", "gte", 1.2), valor=100, max=500, cada=60, nombre=n, **x)
@@ -303,12 +354,27 @@ caso("conserva horario, acción, seguros y el «o»", (r["dias"], r["desde"], r[
 caso("no guarda datos de la otra plataforma", "secreto-x" not in json.dumps(db.filas("SELECT * FROM auto_reglas")))
 caso("importar dos veces no repite", au.importar(json.dumps(ARCHIVO).encode(), "USD")["ya"] == 1)
 caso("el juego en pesos queda aparte", au.importar(json.dumps(ARCHIVO).encode(), "COP")["nuevas"] == 1
-     and {x["grupo"] for x in au.lista_reglas()} == set(G.values()))
+     and {x["grupo"] for x in au.lista_reglas()} == {au.TODAS})
 try:
     au.importar(b"{}", "USD")
     caso("un archivo que no sirve", False)
 except ValueError:
     caso("un archivo que no sirve", True)
+
+# ---- el cambio de una sola vez ----
+db.ejecutar("DELETE FROM auto_reglas")
+for n, pr in (("uno", True), ("dos", False)):
+    au.activar(au.guardar(regla("pause", ("spend", "gte", 1), nombre=n)), pr)
+mio = au.guardar_grupo("Mis tres cuentas", ["act_1"])
+au.guardar(regla("pause", ("spend", "gte", 1), nombre="tres", grupo=mio))
+au.todas_en_dolares()
+ya = [(x["nombre"], x["grupo"], x["activa"]) for x in au.lista_reglas()]
+caso("las que ya estaban pasan a todas las cuentas, sin encenderse", ya ==
+     [("uno", au.TODAS, True), ("dos", au.TODAS, False), ("tres", mio, False)], ya)
+caso("se quita el grupo por moneda y queda el propio", [g["id"] for g in au.grupos()] == [mio], au.grupos())
+au.guardar({**au.lista_reglas()[0], "grupo": mio})
+au.todas_en_dolares()
+caso("solo lo hace una vez", au.lista_reglas()[0]["grupo"] == mio)
 
 print(f"\n{len(malas)} fallas" if malas else "\nTodo bien")
 sys.exit(bool(malas))

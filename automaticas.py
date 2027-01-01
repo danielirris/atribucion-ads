@@ -1,13 +1,14 @@
 """
 automaticas.py
 Reglas por conjunto de anuncios: cada 5 minutos se revisa cada regla encendida, dentro de su horario,
-contra los conjuntos de su grupo de cuentas.
+contra los conjuntos de sus cuentas: todas, o las de un grupo.
 
 ESTA VERSIÓN SOLO SIMULA. Lee, decide y anota qué habría hecho. Aquí no hay ninguna llamada que
 cambie algo en Facebook: ni apagar, ni encender, ni presupuestos, ni copias.
 
 Cómo decide:
-  - El dinero va en la moneda de la cuenta. Una regla en dólares no mira cuentas en pesos.
+  - Una regla sirve para cuentas de cualquier moneda. Lo de cada conjunto se convierte a la moneda de
+    la regla para comparar, y el presupuesto que pondría, a la de la cuenta.
   - Gasto y presupuesto salen de Meta; ventas, ingresos y conversaciones, de FlujoChat.
   - Un dato que no se puede calcular (dividir por 0, una lectura que falló) no cumple ninguna condición.
   - Una sola acción por conjunto en cada revisión: primero apagar, luego bajar, encender, subir y duplicar.
@@ -35,7 +36,10 @@ CADA_MIN = 5
 VENTANAS = (1, 2, 3, 7)
 MAX_CONDICIONES, MAX_COPIAS = 12, 50
 DIAS_FAMILIA = 3
+TODAS = "todas"                           # el grupo con todas las cuentas, también las que se agreguen
+HOLGURA = 0.02                            # lo que se mueve el dólar de un día a otro no es un cambio
 EPS = 1e-6
+CENTAVO = 0.01                            # el redondeo al pasar de una moneda a otra
 MINIMOS = {"COP": 3500.0}                 # el piso que pidió el usuario, aunque Facebook no lo diga
 
 # dato: (nombre, tipo). «dinero» va en la moneda de la regla.
@@ -91,6 +95,8 @@ def grupos() -> list:
 
 
 def grupo(ident):
+    if ident == TODAS:
+        return {"id": TODAS, "nombre": "Todas las cuentas", "cuentas": sorted(cuentas())}
     return next((g for g in grupos() if g["id"] == ident), None)
 
 
@@ -111,6 +117,21 @@ def borrar_grupo(ident) -> bool:
         return False
     db.set_config("auto_grupos", json.dumps([g for g in grupos() if g["id"] != ident], ensure_ascii=False))
     return True
+
+
+def todas_en_dolares() -> None:
+    """Una sola vez: las reglas que ya estaban pasan a mirar todas las cuentas, y se quitan los grupos por
+    moneda que creaba la importación. Siguen apagadas o encendidas como estaban."""
+    if db.get_config("auto_todas_v1"):
+        return
+    de_moneda = {g["id"] for g in grupos() if g["nombre"] in ("Cuentas USD", "Cuentas COP", "Cuentas MXN")}
+    for x in lista_reglas():
+        # Un juego en pesos junto a otro en dólares era el mismo repetido: los dos mirarían todo.
+        if x["grupo"] in de_moneda and x["moneda"] == "USD":
+            guardar({**x, "grupo": TODAS})
+    for g in de_moneda:
+        borrar_grupo(g)
+    db.set_config("auto_todas_v1", "1")
 
 
 def cuentas() -> dict:
@@ -136,7 +157,7 @@ def regla(ident):
 
 
 def nueva(moneda="USD") -> dict:
-    return {"id": None, "nombre": "", "detalle": "", "moneda": moneda, "grupo": None,
+    return {"id": None, "nombre": "", "detalle": "", "moneda": moneda, "grupo": TODAS,
             "dias": list(range(7)), "desde": "07:00", "hasta": "22:00", "cada": 60, "ventana": 1,
             "accion": "pause", "valor": None, "copias": 1, "quitar": [], "min": None, "max": None,
             "condiciones": [{"dato": "spend", "op": "gte", "valor": 1.0}]}
@@ -224,14 +245,14 @@ def _condicion(c: dict) -> dict:
     return sale
 
 
-def desde_archivo(x: dict, moneda: str, grupo_id) -> dict:
-    """Una regla del archivo de la otra plataforma, al modo de aquí: por conjunto y con su moneda."""
+def desde_archivo(x: dict, moneda: str) -> dict:
+    """Una regla del archivo de la otra plataforma, al modo de aquí: por conjunto y para todas las cuentas."""
     s, a, seg = x["schedule"], x["action"], x.get("safeguards") or {}
     conds = [_condicion(c) for c in x["conditions"]]
     if x.get("conditionMatch") == "any" and len(conds) > 1:
         conds = [{**conds[0], "o": [*(conds[0].get("o") or []), *conds[1:]]}]
     return {**nueva(moneda), "nombre": f"{str(x['name']).strip()} [{moneda}]",
-            "detalle": str(x.get("description") or "")[:600], "grupo": grupo_id,
+            "detalle": str(x.get("description") or "")[:600],
             "dias": [int(d) for d in s["activeDays"]], "desde": s["startTime"], "hasta": s["endTime"],
             "cada": int(s["minIntervalMinutes"]), "ventana": int(x.get("evaluationWindowDays") or 1),
             "accion": a["type"], "valor": float(a["value"]) if a.get("value") is not None else None,
@@ -241,7 +262,7 @@ def desde_archivo(x: dict, moneda: str, grupo_id) -> dict:
 
 
 def importar(contenido: bytes, moneda: str) -> dict:
-    """Carga un archivo de reglas, TODAS apagadas. {"nuevas", "ya", "malas": [texto], "grupo"}.
+    """Carga un archivo de reglas, TODAS apagadas. {"nuevas", "ya", "malas": [texto]}.
     Las que ya están (mismo nombre) no se repiten."""
     try:
         d = json.loads(contenido)
@@ -249,13 +270,10 @@ def importar(contenido: bytes, moneda: str) -> dict:
         assert isinstance(filas, list) and filas
     except (ValueError, KeyError, AssertionError, UnicodeDecodeError):
         raise ValueError("Ese archivo no trae reglas.") from None
-    nombre = f"Cuentas {moneda}"
-    g = next((x["id"] for x in grupos() if x["nombre"] == nombre), None) or guardar_grupo(
-        nombre, [c for c, x in cuentas().items() if x["moneda"] == moneda])
-    hay, res = {r["nombre"] for r in lista_reglas()}, {"nuevas": 0, "ya": 0, "malas": [], "grupo": g}
+    hay, res = {r["nombre"] for r in lista_reglas()}, {"nuevas": 0, "ya": 0, "malas": []}
     for i, x in enumerate(filas, 1):
         try:
-            r = desde_archivo(x, moneda, g)
+            r = desde_archivo(x, moneda)
             malos = problemas(r)
         except (KeyError, TypeError, ValueError, AttributeError):
             r, malos = {"nombre": f"Regla {i}"}, ["No se entiende su formato."]
@@ -390,6 +408,10 @@ def leer(actos: set, ahora: datetime, max_edad: float = 60) -> dict:
     import horarias
     avisos, hoy = [], ahora.date().isoformat()
     f = foto.actual((ahora.date() - timedelta(days=foto.ATRAS_CORTA)).isoformat())
+    # A las cuentas sin nada encendido ni gasto de hoy no se les pregunta: no hay qué revisar.
+    con_algo = {str(a.get("cuenta_id")) for a in db.obtener_anuncios() if reglas.es_activo(a)}
+    con_algo |= {str(act) for act, _p, _i, a in foto.anuncios(f) if (a["dias"].get(hoy) or {}).get("spend")}
+    actos = actos & con_algo
     de_hoy, motivos = _leer_hoy(actos, hoy, max_edad)
     nombres = cuentas()
     for act, motivo in sorted(motivos.items()):
@@ -444,6 +466,7 @@ def leer(actos: set, ahora: datetime, max_edad: float = 60) -> dict:
         a, ids = ads[0], [str(x["ad_id"]) for x in ads]
         act, moneda = str(a.get("cuenta_id") or ""), (a.get("cuenta_moneda") or "USD").upper()
         t, activo = tasa(moneda), any(map(reglas.es_activo, ads))
+        sin_tasa = not a.get("cuenta_moneda") or (moneda != "USD" and t == 1.0)
         dias = defaultdict(lambda: {"gasto": 0.0, "impr": 0.0, "conv": 0.0, "ventas": 0, "ingresos": 0.0})
         for i in ids:
             for d, m in medidas.get(i, {}).get("dias", {}).items():
@@ -466,6 +489,7 @@ def leer(actos: set, ahora: datetime, max_edad: float = 60) -> dict:
         numero = next((x["whatsapp"] for x in ads if x.get("whatsapp")), "")
         producto = flujochat_source.producto_de_numero(numero) if numero not in ("", "no") else ""
         motivo = ("Está en «No tocar»" if ident in no_tocar else
+                  "No se sabe la moneda de su cuenta o a cómo está el dólar" if sin_tasa else
                   "Facebook no entregó su gasto" if act not in de_hoy else
                   a.get("wa_alerta") or (
                       "No manda a WhatsApp" if numero == "no" else
@@ -524,6 +548,23 @@ def _familia(miembros, hoy) -> dict:
         return _entre_dos(sum(p["ingresos"] * t for p, t in partes), sum(p["gasto"] * t for p, t in partes))
     return {"roas": roas(0, 0), "roas_prev": roas(DIAS_FAMILIA, 1), "copias": len(miembros),
             "ventas": sum(_entre(c, hoy, 0)["ventas"] for c in miembros)}
+
+
+def _cambio(r, c) -> float:
+    """Por cuánto se multiplica lo de la cuenta para verlo en la moneda de la regla."""
+    return 1.0 if c["moneda"] == r["moneda"] else c["tasa"] / (fx.tasa_a_usd(r["moneda"]) or 1.0)
+
+
+def medir_para(r, c, ahora, previa) -> dict:
+    """medir(), con el dinero en la moneda de la regla."""
+    m, k = medir(c, r["ventana"], ahora, previa), _cambio(r, c)
+    if k == 1.0:
+        return m
+    m = {d: v * k if v is not None and DATOS[d][1] == "dinero" else v for d, v in m.items()}
+    b = m["dailyBudget"]
+    if b and round(b) and abs(b - round(b)) <= round(b) * HOLGURA:
+        m["dailyBudget"] = float(round(b))        # 20.000 COP son «5 dólares», aunque hoy den 5,02
+    return m
 
 
 def medir(c: dict, ventana: int, ahora: datetime, previa: dict) -> dict:
@@ -590,7 +631,12 @@ def _redondo(v, moneda) -> float:
 def efecto(r, c, campanas, aj, ahora):
     """Qué haría la regla con ese conjunto: {"tipo", "antes", "despues", "copias", "que", "freno"}.
     None si no hay nada que cambiar (ya está apagado, ya tiene ese presupuesto…)."""
-    a, m, antes = r["accion"], c["moneda"], c["presupuesto"]
+    a, m, antes, k = r["accion"], c["moneda"], c["presupuesto"], _cambio(r, c)
+    de_regla = lambda v: float(v or 0) / k                       # a la moneda de la cuenta
+
+    def ver(v):
+        """En la moneda de la regla y, si la cuenta usa otra, lo que va en Facebook."""
+        return dinero(v, m) if k == 1.0 else f"{dinero(round(v * k, 2), r['moneda'])} ({dinero(v, m)})"
     sale = {"tipo": "", "antes": None, "despues": None, "copias": None, "freno": ""}
     if a == "activate":
         if c["activo"]:
@@ -609,40 +655,41 @@ def efecto(r, c, campanas, aj, ahora):
     tarde = f"Después de las {limite}:00 no se sube ni se duplica" if limite < 24 and ahora.hour >= limite else ""
     de_la_campana = campanas.get(c["campana_id"], 0.0)
     if a == "duplicate":
-        cada, n = _redondo(max(float(r["valor"]), c["minimo"]), m), int(r["copias"])
+        cada, n = _redondo(max(de_regla(r["valor"]), c["minimo"]), m), int(r["copias"])
         freno = tarde or ("El presupuesto está en la campaña: las copias no tendrían el suyo" if c["en_campana"]
                           else "")
-        if not freno and usd(cada) > aj["tope_conjunto"] + EPS:
+        if not freno and usd(cada) > aj["tope_conjunto"] + CENTAVO:
             freno = f"Cada copia pasa de tu tope de {dinero(aj['tope_conjunto'], 'USD')} por conjunto"
-        elif not freno and de_la_campana + usd(cada) * n > aj["tope_campana"] + EPS:
+        elif not freno and de_la_campana + usd(cada) * n > aj["tope_campana"] + CENTAVO:
             freno = (f"La campaña quedaría en {dinero(de_la_campana + usd(cada) * n, 'USD')} al día: tu tope "
                      f"es {dinero(aj['tope_campana'], 'USD')}")
         return {**sale, "tipo": "duplicar", "antes": antes, "despues": cada, "copias": n, "freno": freno,
-                "que": f"Crear {n} copias de {dinero(cada, m)}"
+                "que": f"Crear {n} copias de {ver(cada)}"
                        + (f", sin {', '.join(r['quitar'])}" if r.get("quitar") else "")}
     if antes is None or antes <= 0:
         return None
     v = float(r["valor"])
-    nuevo = v if a == "set_budget" else antes * (1 + (v if a == "increase_budget_pct" else -v) / 100)
+    nuevo = de_regla(v) if a == "set_budget" else antes * (1 + (v if a == "increase_budget_pct" else -v) / 100)
     if r.get("max"):
         # Si ya pasa del máximo, «subir» no lo baja.
-        nuevo = min(nuevo, float(r["max"])) if a == "set_budget" else min(nuevo, max(float(r["max"]), antes)) \
+        tope = de_regla(r["max"])
+        nuevo = min(nuevo, tope) if a == "set_budget" else min(nuevo, max(tope, antes)) \
             if a == "increase_budget_pct" else nuevo
-    nuevo = _redondo(max(nuevo, float(r.get("min") or 0), c["minimo"]), m)
-    if abs(nuevo - antes) < 0.005 or (a == "decrease_budget_pct" and nuevo > antes):
+    nuevo = _redondo(max(nuevo, de_regla(r.get("min")), c["minimo"]), m)
+    if abs(nuevo - antes) < (0.005 if k == 1.0 else antes * HOLGURA) or (a == "decrease_budget_pct" and nuevo > antes):
         return None
     sube, freno = nuevo > antes, ""
     if sube:
         freno = tarde
         tope = aj["tope_campana"] if c["en_campana"] else aj["tope_conjunto"]
-        if not freno and usd(nuevo) > tope + EPS:
+        if not freno and usd(nuevo) > tope + CENTAVO:
             freno = (f"Pasa de tu tope de {dinero(tope, 'USD')} por "
                      f"{'campaña' if c['en_campana'] else 'conjunto'}")
-        elif not freno and not c["en_campana"] and de_la_campana + usd(nuevo - antes) > aj["tope_campana"] + EPS:
+        elif not freno and not c["en_campana"] and de_la_campana + usd(nuevo - antes) > aj["tope_campana"] + CENTAVO:
             freno = (f"La campaña quedaría en {dinero(de_la_campana + usd(nuevo - antes), 'USD')} al día: tu "
                      f"tope es {dinero(aj['tope_campana'], 'USD')}")
     return {**sale, "tipo": "subir" if sube else "bajar", "antes": antes, "despues": nuevo, "freno": freno,
-            "que": f"{'Subir' if sube else 'Bajar'} de {dinero(antes, m)} a {dinero(nuevo, m)}"
+            "que": f"{'Subir' if sube else 'Bajar'} de {ver(antes)} a {ver(nuevo)}"
                    + (" (en la campaña)" if c["en_campana"] else "")}
 
 
@@ -674,9 +721,7 @@ def probar(r: dict, ahora=None) -> dict:
     {"cumplen": [{"c", "efecto", "valores"}], "cerca": [{"c", "falta", "valores"}], "total", "avisos",
     "sin_revisar", "en_horario"}"""
     ahora = ahora or db.ahora()
-    g = grupo(r["grupo"])
-    monedas = {c: x["moneda"] for c, x in cuentas().items()}
-    suyas = {c for c in (g or {}).get("cuentas", []) if monedas.get(c) == r["moneda"]}
+    suyas = set((grupo(r["grupo"]) or {}).get("cuentas", []))
     d = leer(suyas, ahora) if suyas else {"conjuntos": [], "avisos": [], "sin_revisar": [], "conv_de": ""}
     previa, aj, campanas = _previa(), topes(), _campanas(d["conjuntos"])
     res = {"cumplen": [], "cerca": [], "total": 0, "avisos": d["avisos"], "sin_revisar": d["sin_revisar"],
@@ -686,7 +731,7 @@ def probar(r: dict, ahora=None) -> dict:
         if c["activo"] == (r["accion"] == "activate"):
             continue
         res["total"] += 1
-        m = medir(c, r["ventana"], ahora, previa)
+        m = medir_para(r, c, ahora, previa)
         ok = cumplidas(r, m)
         if all(ok) and e:
             res["cumplen"].append({"c": c, "efecto": e, "valores": _valores(r, m)})
@@ -744,7 +789,7 @@ def _anotar(r, c, e, m, ahora, estado) -> dict:
     campos = {"ts": db.a_texto(ahora), "dia": ahora.date().isoformat(), "regla_id": r["id"],
               "regla": r["nombre"], "tipo": e["tipo"], "adset_id": c["id"], "nombre": c["nombre"],
               "campana": c["campana"], "cuenta": c["cuenta"], "cuenta_id": c["cuenta_id"],
-              "moneda": c["moneda"], "objeto": c["objeto"], "familia": c["familia"], "antes": e["antes"],
+              "moneda": r["moneda"], "objeto": c["objeto"], "familia": c["familia"], "antes": e["antes"],
               "despues": e["despues"], "copias": e["copias"],
               "valores": json.dumps(_valores(r, m), ensure_ascii=False), "que": e["que"], "estado": estado,
               "detalle": e["freno"] if estado == "frenada" else "",
@@ -756,9 +801,8 @@ def _anotar(r, c, e, m, ahora, estado) -> dict:
 
 def revisar(tocan: list, ahora: datetime) -> dict:
     """Revisa esas reglas y anota lo que harían. Devuelve el resumen."""
-    de_grupo = {g["id"]: set(g["cuentas"]) for g in grupos()}
-    monedas = {c: x["moneda"] for c, x in cuentas().items()}
-    actos = {c for r in tocan for c in de_grupo.get(r["grupo"], ()) if monedas.get(c) == r["moneda"]}
+    de_grupo = {g: set((grupo(g) or {}).get("cuentas", [])) for g in {r["grupo"] for r in tocan}}
+    actos = set().union(*de_grupo.values())
     d = leer(actos, ahora)
     dia, previa, aj = ahora.date().isoformat(), _previa(), topes()
     # El intervalo puede venir de anoche: se miran dos días. Lo simulado solo vale para hoy.
@@ -780,12 +824,12 @@ def revisar(tocan: list, ahora: datetime) -> dict:
     for c in conjuntos:
         opciones = []
         for r in tocan:
-            if c["cuenta_id"] not in de_grupo.get(r["grupo"], ()) or c["moneda"] != r["moneda"]:
+            if c["cuenta_id"] not in de_grupo[r["grupo"]]:
                 continue
             e = efecto(r, c, campanas, aj, ahora)
             if not e:
                 continue
-            m = medir(c, r["ventana"], ahora, previa)
+            m = medir_para(r, c, ahora, previa)
             clave = (e["tipo"], _clave(e["tipo"], c))
             # Medio minuto de gracia: dos vueltas seguidas no caen en el mismo segundo.
             if all(cumplidas(r, m)) and clave[1] not in usados and hace(ultima.get(clave)) >= r["cada"] - 0.5:
@@ -817,7 +861,7 @@ def revisar(tocan: list, ahora: datetime) -> dict:
 
 def les_toca(ahora) -> list:
     """Las encendidas que están en su horario y tienen cuentas."""
-    con_cuentas = {g["id"] for g in grupos() if g["cuentas"]}
+    con_cuentas = {g["id"] for g in (*grupos(), grupo(TODAS)) if g["cuentas"]}
     return [r for r in lista_reglas() if r["activa"] and r["grupo"] in con_cuentas and en_horario(r, ahora)]
 
 
@@ -863,6 +907,7 @@ def _bucle() -> None:
 
 def iniciar() -> None:
     global _HILO
+    todas_en_dolares()
     if not (_HILO and _HILO.is_alive()):
         _PARAR.clear()
         _HILO = threading.Thread(target=_bucle, name="automaticas", daemon=True)

@@ -71,7 +71,7 @@ def _estado() -> None:
 
 # ---- las reglas ----
 def _reglas() -> None:
-    lista, grupos = au.lista_reglas(), {g["id"]: g for g in au.grupos()}
+    lista, grupos = au.lista_reglas(), {g["id"]: g for g in (au.grupo(au.TODAS), *au.grupos())}
     with st.container(horizontal=True, gap="small"):
         if st.button("Nueva regla", icon=":material/add:", key="au_nueva"):
             _abrir(au.nueva())
@@ -143,7 +143,8 @@ def _dialogo_importar():
     sugerida = 1 if "cop" in archivo.name.lower() or "peso" in archivo.name.lower() else 0
     moneda = st.radio("¿En qué moneda están sus valores?", MONEDAS, index=sugerida, horizontal=True,
                       key=f"au_mon_{archivo.name}")
-    st.caption(f"Se les pone [{moneda}] al final del nombre y solo miran las cuentas en {moneda}.")
+    st.caption(f"Se les pone [{moneda}] al final del nombre. Revisan todas tus cuentas: lo que esté en otra moneda se "
+               f"convierte a {moneda}.")
     if st.button("Importar", type="primary", key="au_imp_si", width="stretch"):
         try:
             res = au.importar(archivo.getvalue(), moneda)
@@ -154,9 +155,7 @@ def _dialogo_importar():
                    + (f" {res['ya']} ya estaban." if res["ya"] else ""))
         for m in res["malas"]:
             st.warning(_seguro(m))
-        g = au.grupo(res["grupo"])
-        st.markdown(f"Usan el grupo **{_seguro(g['nombre'])}**, con {_cuantas(len(g['cuentas']), 'cuenta', 'cuentas')}. "
-                    "Puedes cambiarlo en **Cuentas y topes**.")
+        st.markdown("Revisan **todas tus cuentas**. Si quieres que una mire solo algunas, edítala.")
         if st.button("Listo", key="au_imp_fin"):
             st.rerun()
 
@@ -181,7 +180,7 @@ def _dialogo_probar(r):
     with st.spinner("Leyendo el gasto de hoy y las ventas…"):
         p = au.probar(r)
     if p["sin_cuentas"]:
-        st.warning(f"Su grupo no tiene cuentas en {r['moneda']}. Elígelas en **Cuentas y topes**.")
+        st.warning("Su grupo no tiene cuentas. Elígelas en **Cuentas y topes**.")
         return
     for a in p["avisos"]:
         st.warning(_seguro(a) + ".")
@@ -240,11 +239,12 @@ def _de_tabla(tabla) -> list:
 def _dialogo_regla(r, n):
     d = {**r}
     d["nombre"] = st.text_input("Nombre", r["nombre"], key=f"au_f_nom_{n}", max_chars=120)
-    grupos = {g["id"]: g["nombre"] for g in au.grupos()}
+    grupos = {g["id"]: g["nombre"] for g in (au.grupo(au.TODAS), *au.grupos())}
     c = st.columns(3)
-    d["moneda"] = c[0].selectbox("Moneda de los valores", MONEDAS, MONEDAS.index(r["moneda"]), key=f"au_f_mon_{n}")
+    d["moneda"] = c[0].selectbox("Moneda de los valores", MONEDAS, MONEDAS.index(r["moneda"]), key=f"au_f_mon_{n}",
+                                 help="Lo de las cuentas en otra moneda se convierte a esta.")
     opciones = list(grupos)
-    d["grupo"] = c[1].selectbox("Grupo de cuentas", opciones, key=f"au_f_gru_{n}", placeholder="Elige uno",
+    d["grupo"] = c[1].selectbox("Qué cuentas revisa", opciones, key=f"au_f_gru_{n}", placeholder="Elige uno",
                                 index=opciones.index(r["grupo"]) if r["grupo"] in opciones else None,
                                 format_func=lambda g: grupos[g])
     d["ventana"] = c[2].selectbox("Con los datos de", au.VENTANAS, au.VENTANAS.index(r["ventana"]),
@@ -305,13 +305,16 @@ def _dialogo_regla(r, n):
 # ---- grupos y topes ----
 def _grupos() -> None:
     st.subheader("Grupos de cuentas")
-    st.caption("Cada regla revisa solo las cuentas de su grupo, y solo las que están en su moneda.")
+    st.caption("Las reglas revisan todas tus cuentas, en pesos o en dólares, y lo convierten todo a la moneda de la "
+               "regla. Crea un grupo solo si quieres que alguna mire menos cuentas.")
     cuentas, lista = au.cuentas(), au.grupos()
     nombre = lambda c: (f"{cuentas[c]['nombre']} ({cuentas[c]['moneda'] or 'sin moneda'})" if c in cuentas
                         else f"Sin acceso …{c[-4:]}")
     usan = {}
     for r in au.lista_reglas():
-        usan.setdefault(r["grupo"], []).append(r["moneda"])
+        usan[r["grupo"]] = usan.get(r["grupo"], 0) + 1
+    st.markdown(f"**Todas las cuentas** ({len(cuentas)}): "
+                f"{_cuantas(usan.get(au.TODAS, 0), 'regla', 'reglas')}.")
     for g in lista:
         i = g["id"]
         with st.container(border=True, key=f"hr_t_gr_{i}"):
@@ -321,11 +324,8 @@ def _grupos() -> None:
             opciones = sorted({*cuentas, *g["cuentas"]}, key=lambda c: nombre(c).lower())
             st.multiselect("Cuentas", opciones, default=g["cuentas"], key=f"au_gc_{i}", format_func=nombre,
                            placeholder="Elige las cuentas", on_change=guardar)
-            suyas = usan.get(i, [])
-            st.caption(f"Lo usan {_cuantas(len(suyas), 'regla', 'reglas')}." if suyas else "Ninguna regla lo usa.")
-            ajenas = [c for c in g["cuentas"] if suyas and cuentas.get(c, {}).get("moneda") not in suyas]
-            if ajenas:
-                st.warning(f"No se revisan, porque están en otra moneda: {_seguro(', '.join(map(nombre, ajenas)))}.")
+            suyas = usan.get(i, 0)
+            st.caption(f"Lo usan {_cuantas(suyas, 'regla', 'reglas')}." if suyas else "Ninguna regla lo usa.")
             if not suyas and st.button("Borrar grupo", key=f"au_gb_{i}", icon=":material/delete:"):
                 au.borrar_grupo(i)
                 st.rerun()
